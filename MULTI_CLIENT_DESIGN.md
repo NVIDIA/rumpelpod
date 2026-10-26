@@ -2,8 +2,9 @@
 
 Proposal: make the Docker host authoritative for pod identity and creation
 metadata, and keep each client daemon's database as a cache plus local connection
-state. A checkout discovers an unknown pod on demand. Commands using an already
-connected pod keep their existing path without another remote request.
+state. Discover unknown pods on explicit inventory sync or after a creation
+name conflict. Commands using an already connected pod keep their existing path
+without another remote request.
 
 Two checkouts named `widget` on the same Docker engine share the same pod
 namespace, even when their parent directories, machines, or Git remotes differ.
@@ -73,63 +74,92 @@ one daemon is optional and must not be necessary for correctness.
 
 ## Discovery and the connection path
 
-Introduce a common resolver used by enter, Claude, Codex, exec, cp, connect,
-ports, stop, delete, recreate, and fork. Give it an explicit policy such as
-`ExistingOnly`, `StartExisting`, or `CreateIfMissing`, so a missing pod never
-implicitly grants permission to create one.
+Keep ordinary commands on local state and their existing connection paths.
+Do not insert inventory refresh or name-existence checks before enter, Claude,
+Codex, or successful creation. Use a shared import path for explicit sync and
+creation-conflict recovery, with separate policies for connecting to existing
+pods, starting them, and authorizing creation.
 
 | Situation | Action |
 | --- | --- |
 | Matching prepared connection is alive | Return it from local state. No discovery, inspect, metadata read, or new health request. |
 | Local record exists, connection is cold | Reuse the normal reconnect inspection to validate the instance and load missing metadata. |
-| Pod is unknown locally | Inspect its deterministic name on the selected engine; validate labels and import metadata before connecting. |
-| Explicit create with no matching pod | Discover first, then create only after confirmed absence and creation authorization. |
-| `rumpel list` | Refresh the selected engine's inventory by repository label, including stopped containers, and merge with cached state. |
-| `rumpel list --offline` | Return cached inventory without contacting the host. |
-| Background UI polling or completion | Use cached inventory. An explicit refresh requests discovery. |
-| Existing connection fails | Invalidate that route and rediscover on the recovery path. Do not replay an execution that might already have run. |
+| Pod is unknown locally, creation is authorized | Attempt creation without a preflight existence lookup. Docker's unique name detects a conflict. |
+| Pod is unknown locally, creation is not authorized | Report that it is not known locally; offer explicit sync or the existing creation confirmation flow. Do not assert remote absence. |
+| Creation reports a name conflict | Inspect that name, validate its identity, and import existing pod metadata before returning an error that directs the user to retry. |
+| `rumpel list` | Return cached inventory and status; do not initiate remote discovery. |
+| `rumpel list --sync` | Connect to the selected engine if needed, refresh its repo inventory, and retain existing Git-ref synchronization for connected pods. |
+| Background UI polling or completion | Use cached inventory. An explicit sync requests discovery. |
+| Existing connection fails | Invalidate that route and reconcile the instance on the recovery path. Do not replay an execution that might already have run. |
 
-Keep the existing cached daemon list mode for callers that need it; make normal
-CLI listing request inventory refresh. The current `--sync` can retain its
-additional ref synchronization behavior. Listing must resolve the configured
-host even when there are no local pod records. Never enumerate other hosts or
-open a connection to every pod just to list them.
+Use the existing `--sync` flag; do not add a separate `--refresh`. Add `--host`
+to list with the same target syntax and precedence as other commands. With no
+override, resolve the host from `.rumpelpod.json` or the normal localhost default.
+`--host` selects a target; `--sync` requests connection and refresh:
 
-For single-container Docker pods, named lookup needs one inspect, followed by a
-metadata read only when importing or changing instances. Inventory uses a
-label-filtered container list and a batched inspect if necessary. List metadata
-can remain lazy until first attachment. No polling loop or Docker event watcher
-is needed for correctness: pods created elsewhere appear on the next list or
-named cache miss, not spontaneously in a cached view.
+```sh
+rumpel list
+rumpel list --sync
+rumpel list --host ssh://build-machine --sync
+```
 
-Every explicit list refresh checks the inventory, even if this daemon has
-already listed that engine. Do not use the current warmed-host optimization
-for that request. Do not retain negative name lookups across user requests:
-if B previously found no `fix-login`, a later `enter fix-login` must discover
-the pod that A created meanwhile. An explicit refresh can coalesce concurrent
-requests, but a previously completed list is not evidence of current absence.
-Discovery imports metadata; it does not fetch Git branches, start agents, or
-register every listed pod for commit synchronization. Those happen on attach
-or through an explicit ref-sync request.
+Explicit sync must work with an empty local database and an entirely disconnected
+host. Establish the selected host connection rather than enumerating only hosts
+found in local pod records or skipping SSH hosts without an existing connection.
+Query only the selected engine and repository namespace, not arbitrary hosts.
+Without `--sync`, `--host` filters the cached view and must not establish a
+connection. Show when no pods are known locally and point to `--sync`; an empty
+cache does not mean no pods exist remotely.
 
-Only an explicit backend not-found result means absence. Unreachable hosts,
-authorization errors, invalid metadata, unsupported schema versions, and
-incomplete creation are errors, not invitations to create. A successful list
-can mark missing instances gone; a failed list leaves cached inventory stale
-and reports the failure instead of removing records.
+The current cached list implementation can query a backend to warm container
+IDs after daemon startup. Move that work out of ordinary list into connection
+recovery or explicit sync, so cached listing is predictable. Explicit sync uses
+a label-filtered container list and, where needed, a batched inspect. It includes
+stopped pods and can leave detailed creation metadata lazy until attachment.
+Do not start pods, agents, or per-pod tunnels just to discover inventory.
 
-Restructure the current creation confirmation flow. Today
-`confirm_pod_creation` lists before `launch_pod`, and launch reads the local
-devcontainer before reaching the daemon. Resolve the named pod and host first;
-only a confirmed absence enters configuration loading and the creation prompt.
-Return the imported record from resolution so confirmation and launch do not
-repeat the same discovery. Concurrent creation after that check may still fail.
+Save imported inventory before the existing Git-ref sync step. Preserve that
+step's behavior of requesting pushes only from eligible already-connected pods;
+do not attach every discovered pod or enroll it in automatic commit sync.
+Report inventory errors and per-pod Git sync errors distinctly. A Git push error
+must not roll back a successful inventory import. Every explicit sync refreshes
+the inventory, even if the host was previously warmed. A failed backend query
+leaves cached records stale rather than deleting them. Neither stale cache nor
+a previous not-found result can suppress an explicit sync or conflict import.
+
+For example, A creates `fix-login` while B is unaware. B can run `list --sync`
+and then enter it normally. Alternatively, B authorizes creation of `fix-login`;
+Docker rejects the duplicate name, B imports the existing pod, and that command
+fails with an actionable message. B's next enter or Claude command follows the
+known-pod reconnect path using the stored metadata. Only that conflict path pays
+for discovery; successful creation does not add a preflight roundtrip.
+
+This deliberately accepts wasted image preparation or host initialization before
+a conflict is reported. Do not add a preliminary reservation container for plain
+Docker pods solely to avoid that work. A client whose current devcontainer is
+invalid may fail before reaching Docker creation; explicit `list --sync` is how
+it discovers an existing pod without loading its local creation configuration.
+If the conflicting pod is still initializing or lacks a valid manifest, report
+that condition and offer sync/retry; do not mark it ready or run its setup again.
+
+Restructure `confirm_pod_creation`, which currently performs a synchronous list
+before launch. Use the local scoped record instead and word confirmation as
+creation of a pod not known locally. Keep existing creation authorization, but
+remove the unconditional backend list even when `--create` is passed. A known
+pod uses its stored settings before reading the checkout's devcontainer. A
+reconnect or import error must not silently fall through to creating a duplicate.
+Only a recognized name conflict enters conflict recovery; unrelated failures
+remain errors. Validate labels before importing, and never modify an unrelated
+container that happens to occupy the deterministic name.
 
 Extend existing prepared-connection requests with the locally resolved scope;
 do not insert a separate daemon RPC ahead of a prepared hit. The performance
-contract is **zero additional network exchanges for an already connected pod**,
-including exchanges to Docker, SSH, or the pod server. Adding fields to an
-existing request or event greeting is allowed.
+contract is zero additional network exchanges for an already connected pod and
+no existence preflight for a new creation. Adding fields to existing requests or
+event greetings is allowed. There is no background polling requirement: pods
+created elsewhere appear after explicit sync or conflict recovery, while cached
+views can remain stale. Automatic inventory updates can be considered separately
+without adding work to foreground command paths.
 
 ## Metadata that travels with the pod
 
@@ -356,9 +386,10 @@ for agents sharing one home directory. Use distinct pods for that isolation.
 ## Creation races and lifecycle operations
 
 Docker's unique deterministic container name arbitrates single-container
-creation. Discover before building, then let create fail on a name conflict.
-The loser reports that another client created the pod and can retry attachment.
-It must not delete or reinitialize the winner. Failed cleanup uses only resource
+creation. Attempt create without a discovery preflight and let a name conflict
+trigger targeted import. After successful import, the loser reports that another
+client created the pod and the next command can attach. It must not delete or
+reinitialize the winner. Failed cleanup uses only resource
 IDs belonging to the loser's own instance. No distributed lock service or
 cross-client build coordination is needed.
 
@@ -411,9 +442,10 @@ Implement in this order, with integration tests at each step:
    tunnels and Git/SSH routing support multiple registered clients. Move agent
    initialization authority into the pod and decouple connection readiness from
    the primary client's availability.
-3. Add the common discovery/import path and route CLI confirmation through it.
-   Preserve `prepared_connection`, `exec_connection`, and existing agent fast
-   paths. Add fresh CLI inventory without changing cached UI reads.
+3. Add explicit inventory sync and creation-conflict import, and remove the
+   synchronous list from creation confirmation. Preserve `prepared_connection`,
+   `exec_connection`, and existing agent fast paths. Add list host selection and
+   ensure explicit sync connects even without any local pod records.
 4. Cover stop, delete, fork, recreate, and Compose reservations, and expose
    inspection and primary-client selection. Update user documentation to explain
    namespace collisions and Git routing.
@@ -424,8 +456,9 @@ the same daemon, since that exposes token-routing and connection ownership bugs.
 
 Required cases include:
 
-- B lists, connects, enters, runs Claude/Codex, copies files, and receives pod
-  commits without A's database, with A still attached and with A offline.
+- After explicit list sync or creation-conflict import, B connects, enters,
+  runs Claude/Codex, copies files, and receives pod commits without A's database,
+  with A still attached and with A offline.
 - Same basename matches across paths; an override joins differently named
   directories; different names and different engines stay separate. Long names
   that share a sanitized prefix do not collide. Cover host overrides on warm
@@ -433,10 +466,16 @@ Required cases include:
 - B has missing, invalid, or changed devcontainer configuration and different
   environment values. Running, stopped, and restarted pods retain creation-time
   user, workspace, mounts, lifecycle configuration, and agent state.
-- Default list discovers new pods after a previous list; offline/cached reads
-  do not contact Docker. Failed discovery never creates, deletes, or forgets a pod.
-  A previous not-found lookup does not hide a pod created by another client.
-  Listing alone does not subscribe that checkout to automatic commit sync.
+- Plain list and cached UI reads never contact Docker, including after daemon
+  restart. Explicit `list --sync` discovers new pods with an empty database and
+  disconnected host, honors `--host`, and refreshes a previously warmed host.
+  Failed discovery never creates, deletes, or forgets a pod; failed Git sync
+  preserves imported inventory. Listing does not enroll pods in commit sync.
+- Unknown-pod creation makes no existence lookup. A recognized name conflict
+  imports the existing pod and returns an error; the next command reconnects
+  without another creation attempt. Invalid local creation config can be
+  bypassed by explicit inventory sync. Unrelated creation errors do not import
+  or modify arbitrary containers. Creation confirmation no longer lists pods.
 - A and B attach simultaneously, keep distinct tunnels, and synchronize refs to
   the intended checkout. Primary loss and explicit transfer have the specified
   Git/SSH behavior. Reconnecting an old session cannot unregister its replacement.
@@ -452,7 +491,9 @@ Required cases include:
   containers and Compose anchors, including failed cleanup.
 - Instrument executor/transport calls after readiness: repeated enter, exec,
   cp, Claude, and Codex prepared paths issue no discovery/inspect/metadata/probe
-  calls beyond their current work. Test RPC/exchange counts, not just timings.
+  calls beyond their current work. Count creation calls too, to prove that
+  successful creation adds no existence preflight. Test RPC/exchange counts,
+  not just timings.
 
 Run tests through `cargo pipeline`: the prescribed smoke filters first, then
 feature filters, then the full pipeline for binary changes. Repeat new

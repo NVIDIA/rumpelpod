@@ -12,3 +12,7 @@ the creating client's database or disrupt an existing connection.
 Qualify client branches by hostname, with a clientName override, while
 keeping host tied to an explicitly selected primary checkout. Fetches
 remain predictable as other clients connect and disconnect.
+
+Keep list cached and use list --sync, with optional host selection, for
+explicit discovery. Import existing pods after creation name conflicts
+so successful creation needs no preliminary existence request.
