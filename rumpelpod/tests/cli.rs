@@ -47,6 +47,8 @@ mod k8s;
 mod list;
 #[path = "cli/merge.rs"]
 mod merge;
+#[path = "cli/multi_client.rs"]
+mod multi_client;
 #[path = "cli/network.rs"]
 mod network;
 #[path = "cli/pi/mod.rs"]

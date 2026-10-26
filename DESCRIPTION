@@ -1,18 +1,13 @@
-Share pods without slowing connected clients
+Let checkouts use pods without a creator database
 
-Use checkout directory names, with a repoName override, to let clients
-on the same Docker engine discover a shared pod namespace. Keep creation
-configuration with each pod so another checkout can reconnect without
-reinterpreting its current devcontainer settings.
+Identify pods by repository name on the selected container engine so
+checkouts at different paths can reach the same workspace. Persist
+creation metadata with each pod so reconnect uses its original settings.
 
-Specify discovery timing, local cache boundaries, multiple Git routes,
-agent initialization, and lifecycle races so sharing does not depend on
-the creating client's database or disrupt an existing connection.
+Keep connected commands and cached listing free of discovery requests.
+Use list --sync for explicit discovery and import an existing pod after
+a creation name conflict so the next command can connect.
 
-Qualify client branches by hostname, with a clientName override, while
-keeping host tied to an explicitly selected primary checkout. Fetches
-remain predictable as other clients connect and disconnect.
-
-Keep list cached and use list --sync, with optional host selection, for
-explicit discovery. Import existing pods after creation name conflicts
-so successful creation needs no preliminary existence request.
+Give clients independent Git routes and hostname-qualified refs. Sync
+pod branches to connected checkouts while keeping host tied to an
+explicitly selected primary client, without overwriting agent state.

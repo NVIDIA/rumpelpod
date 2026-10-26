@@ -752,6 +752,25 @@ pub struct Project {
 }
 
 impl Project {
+    pub fn from_manifest(
+        manifest: &crate::pod_metadata::Manifest,
+        host: &Host,
+        docker_socket: Option<&Path>,
+    ) -> Result<Self> {
+        Ok(Self {
+            name: manifest.compose_project.clone(),
+            model: Model::parse(manifest.compose_config.clone())?,
+            override_yaml: manifest.compose_override.clone(),
+            host: host.clone(),
+            docker_socket: docker_socket.map(Path::to_path_buf),
+            client_env: HashMap::new(),
+        })
+    }
+
+    pub fn override_yaml(&self) -> &str {
+        &self.override_yaml
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         name: &str,
@@ -823,8 +842,13 @@ impl Project {
         Ok(())
     }
 
-    pub fn down(&self) -> Result<()> {
-        crate::async_runtime::block_on(self.down_async())
+    pub async fn delete_instance(
+        &self,
+        executor: &crate::executor::Executor,
+        instance: &str,
+    ) -> Result<()> {
+        self.down_async().await?;
+        executor.delete_creation_async(instance).await
     }
 
     pub async fn down_async(&self) -> Result<()> {

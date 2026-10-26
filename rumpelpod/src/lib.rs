@@ -42,6 +42,8 @@ mod llm;
 mod merge;
 mod pi;
 mod pod;
+mod pod_clients;
+mod pod_metadata;
 mod port_file;
 mod ports;
 mod prepared_image;
@@ -123,8 +125,8 @@ pub fn run() -> Result<u8> {
         Command::Daemon => {
             daemon::run_daemon()?;
         }
-        Command::TunnelServer => {
-            tunnel::run_tunnel_server();
+        Command::TunnelServer { client } => {
+            tunnel::run_tunnel_server(serde_json::from_str(&client)?);
         }
         Command::TcpProxy { port } => {
             tcp_proxy::run_tcp_proxy(port);

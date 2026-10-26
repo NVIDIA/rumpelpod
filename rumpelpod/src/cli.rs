@@ -132,6 +132,9 @@ pub struct Cli {
 
 #[derive(Args, Debug)]
 pub struct ListCommand {
+    /// Select the container host; --sync connects to it when needed.
+    #[arg(long)]
+    pub host: Option<String>,
     /// Refresh live pod state before printing.
     #[arg(long)]
     pub sync: bool,
@@ -348,7 +351,10 @@ pub enum Command {
 
     /// Run the in-pod tunnel server (internal, started by daemon via kubectl exec)
     #[command(hide = true)]
-    TunnelServer,
+    TunnelServer {
+        #[arg(long)]
+        client: String,
+    },
 
     /// Bridge stdin/stdout to a TCP connection (internal, started by daemon via exec)
     #[command(hide = true)]
@@ -562,6 +568,9 @@ pub struct RecreateCommand {
 
 #[derive(Args)]
 pub struct ConnectCommand {
+    /// Use this checkout for the pod's default host remote and SSH agent.
+    #[arg(long)]
+    pub make_primary: bool,
     /// Name of the pod to connect
     #[arg(value_parser = validate_pod_name, add = PodNameCompleter::candidates())]
     pub name: String,

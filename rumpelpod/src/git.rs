@@ -132,7 +132,7 @@ pub(crate) fn prepare_lfs_for_new_ref(
         return Ok(false);
     }
 
-    let bases = remote_tracking_ancestors(repo_path, newvalue)?;
+    let bases = remote_tracking_ancestors(repo_path, newvalue, remote)?;
     if bases.is_empty() {
         return Ok(false);
     }
@@ -147,32 +147,26 @@ pub(crate) fn prepare_lfs_for_new_ref(
 /// the same batch.  Return true only when every new destination ref has
 /// fetched bases we can compare against; the caller can then skip Git LFS'
 /// full-history pre-push scan for the batch.
-pub(crate) fn prepare_lfs_for_rumpelpod_push(repo_path: &Path, pod_name: &str) -> Result<bool> {
-    if !git_lfs_available(repo_path)? {
-        return Ok(false);
-    }
-
+pub(crate) fn prepare_lfs_for_rumpelpod_push(
+    repo_path: &Path,
+    pod_name: &str,
+    remote: &str,
+) -> Result<bool> {
     let primary = primary_branch(repo_path)?;
     let mut prepared_new_ref = false;
     for (branch, newvalue, _upstream) in local_branch_heads(repo_path)? {
-        let tracking = format!("refs/remotes/rumpelpod/{branch}@{pod_name}");
-        let shortcut = format!("refs/remotes/rumpelpod/{pod_name}");
-        let new_namespaced_ref = rev_parse_optional(repo_path, &tracking)?.is_none();
-        let new_shortcut_ref =
-            branch == primary && rev_parse_optional(repo_path, &shortcut)?.is_none();
-        if !new_namespaced_ref && !new_shortcut_ref {
+        let tracking = format!("refs/remotes/{remote}/{branch}@{pod_name}");
+        let shortcut = format!("refs/remotes/{remote}/{pod_name}");
+        let new_ref = rev_parse_optional(repo_path, &tracking)?.is_none();
+        let new_shortcut = branch == primary && rev_parse_optional(repo_path, &shortcut)?.is_none();
+        if !new_ref && !new_shortcut {
             continue;
         }
-
-        let bases = remote_tracking_ancestors(repo_path, &newvalue)?;
-        if bases.is_empty() {
+        if !prepare_lfs_for_new_ref(repo_path, remote, &newvalue)? {
             return Ok(false);
         }
-        let oids = lfs_oids_for_ref_update(repo_path, &bases, &newvalue)?;
-        upload_lfs_oids(repo_path, "rumpelpod", &oids)?;
         prepared_new_ref = true;
     }
-
     Ok(prepared_new_ref)
 }
 
@@ -475,9 +469,18 @@ fn local_branch_heads(repo_path: &Path) -> Result<Vec<(String, String, Option<St
     Ok(branches)
 }
 
-fn remote_tracking_ancestors(repo_path: &Path, newvalue: &str) -> Result<Vec<String>> {
+fn remote_tracking_ancestors(
+    repo_path: &Path,
+    newvalue: &str,
+    remote: &str,
+) -> Result<Vec<String>> {
     let output = Command::new("git")
-        .args(["for-each-ref", "--format=%(objectname)", "refs/remotes/"])
+        .args(["for-each-ref", "--format=%(objectname)"])
+        .arg(format!("refs/remotes/{remote}/"))
+        .arg(match remote.strip_prefix("rumpelpod@") {
+            Some(client) => format!("refs/host/*@{client}"),
+            None => "refs/remotes/host/".to_string(),
+        })
         .current_dir(repo_path)
         .output()
         .context("listing remote-tracking refs")?;

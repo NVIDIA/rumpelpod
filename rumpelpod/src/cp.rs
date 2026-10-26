@@ -195,7 +195,7 @@ pub fn cp(cmd: &CpCommand) -> Result<()> {
     };
 
     let repo_root = get_repo_root()?;
-    let (connection, client) = match enter::prepared_pod_connection(pod_name, &repo_root)? {
+    let (connection, client) = match enter::prepared_pod_connection(pod_name, &repo_root, None)? {
         Some(prepared) => prepared,
         None => {
             let socket_path = daemon::socket_path()?;

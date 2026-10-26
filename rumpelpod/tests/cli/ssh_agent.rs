@@ -157,6 +157,7 @@ fn register_reconnect_context(
         repo_path: repo.path().to_path_buf(),
         pod_name: pod_name.to_string(),
         client_context: ClientContext {
+            host: None,
             ssh_auth_sock: Some(socket_path.to_path_buf()),
         },
     })

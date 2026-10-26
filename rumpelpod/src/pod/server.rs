@@ -9,7 +9,9 @@
 //! Implements filesystem, git, environment, and command execution
 //! operations in Rust instead of composing shell scripts via docker exec.
 
+use nix::fcntl::{Flock, FlockArg};
 use std::collections::HashMap;
+use std::fs::OpenOptions;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -112,8 +114,7 @@ pub struct PodServerState {
     /// resolved remoteEnv.  Used for lifecycle commands, Claude, and Codex.
     pub resolved_env: std::sync::Arc<std::sync::Mutex<HashMap<String, String>>>,
     /// If a foreground lifecycle command failed during startup, the
-    /// error message is stored here.  The first /events connection
-    /// takes and reports it; subsequent connections see None.
+    /// error remains visible to every client attaching to this instance.
     pub lifecycle_error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     /// Progress messages from the startup setup task (env probe, git,
     /// lifecycle).  The /events handler subscribes and forwards these
@@ -145,6 +146,22 @@ pub fn run_container_server(
     git_setup: Option<GitSetupParams>,
     test_mode: bool,
 ) -> ! {
+    std::fs::write(
+        crate::pod_clients::WORKSPACE_FILE,
+        serde_json::to_vec(&repo_path).expect("encoding pod workspace"),
+    )
+    .expect("recording pod workspace");
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open("/opt/rumpelpod/server.lock")
+        .expect("opening pod server lock");
+    let _server_lock = match Flock::lock(lock_file, FlockArg::LockExclusiveNonblock) {
+        Ok(lock) => lock,
+        Err((_, nix::errno::Errno::EWOULDBLOCK)) => std::process::exit(0),
+        Err((_, error)) => panic!("locking pod server: {error}"),
+    };
     // Drop from root to the container user recorded at image build
     // time.  Sets uid, gid, supplementary groups, and $HOME/$USER.
     if let Err(e) = crate::switch_user::switch_user() {
@@ -157,7 +174,11 @@ pub fn run_container_server(
     let tunnel_port_path = Path::new(crate::port_file::TUNNEL_PORT_FILE);
     let tunnel_port =
         crate::port_file::read_required(tunnel_port_path).expect("reading tunnel port file");
-    let tunnel_base_url = format!("http://127.0.0.1:{tunnel_port}");
+    let primary_route = crate::pod_clients::primary_route().expect("reading primary client route");
+    let (tunnel_base_url, git_token) = match primary_route {
+        Some(route) => (route.base_url, route.client.token),
+        None => (format!("http://127.0.0.1:{tunnel_port}"), token.clone()),
+    };
 
     // -- Build server state and bind immediately --
     //
@@ -168,7 +189,7 @@ pub fn run_container_server(
 
     let ssh_relay_config = SshRelayConfig {
         url: tunnel_base_url.clone(),
-        token: token.clone(),
+        token: git_token.clone(),
     };
 
     let (setup_progress_tx, _) = tokio::sync::broadcast::channel::<String>(256);
@@ -226,6 +247,8 @@ pub fn run_container_server(
         )
         .route("/git/push", post(git_push_handler))
         .route("/gateway/refresh", post(gateway_refresh_handler))
+        .route("/clients", post(register_client_handler))
+        .route("/clients/primary", post(make_primary_handler))
         .route("/state", get(state_handler))
         .route(
             "/agent-files/{agent}",
@@ -342,7 +365,7 @@ pub fn run_container_server(
                     &local_env,
                     git_setup,
                     &tunnel_base_url,
-                    &token,
+                    &git_token,
                     &post_start_ran,
                     &resolved_env,
                     &lifecycle_config,
@@ -350,9 +373,19 @@ pub fn run_container_server(
                     &setup_progress_tx,
                     &slow_tx,
                 );
+                for registration in
+                    crate::pod_clients::registrations().expect("reading pod clients")
+                {
+                    crate::pod_clients::register(&repo_path, &pod_name, &registration)
+                        .expect("restoring pod client remotes");
+                }
                 // Shell access must remain available to repair a broken Codex config.
                 if let Err(error) = block_on(super::codex::restore_daemon(&state, &repo_path)) {
                     eprintln!("codex: failed to restore native daemon: {error:#}");
+                }
+                if lifecycle_error.lock().unwrap().is_none() {
+                    crate::pod_metadata::mark_initialized()
+                        .expect("persisting pod setup completion");
                 }
                 let _ = setup_progress_tx.send("setup complete.".to_string());
                 let _ = setup_done_tx.send(true);
@@ -631,6 +664,66 @@ async fn refresh_gateway_base_url(state: &PodServerState, base_url: String) -> R
     Ok(())
 }
 
+async fn make_primary_handler(
+    State(state): State<PodServerState>,
+    Json(request): Json<PrimaryClientRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
+    let repo = state
+        .repo_path
+        .lock()
+        .await
+        .clone()
+        .ok_or_else(|| err_json(anyhow::anyhow!("workspace unavailable")))?;
+    let pod = state.pod_name.clone();
+    let route = tokio::task::spawn_blocking(move || {
+        crate::pod_clients::make_primary(&repo, &pod, &request.id)
+    })
+    .await
+    .expect("primary selection task panicked")
+    .map_err(err_json)?;
+    *state.ssh_relay.lock().await = Some(SshRelayConfig {
+        url: route.base_url,
+        token: route.client.token,
+    });
+    ok_json(serde_json::json!({}))
+}
+
+async fn register_client_handler(
+    State(state): State<PodServerState>,
+    Json(request): Json<RegisterClientRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
+    let mut ready = state.setup_done.clone();
+    while !*ready.borrow_and_update() {
+        ready
+            .changed()
+            .await
+            .map_err(|error| err_json(error.into()))?;
+    }
+    let repo = state
+        .repo_path
+        .lock()
+        .await
+        .clone()
+        .ok_or_else(|| err_json(anyhow::anyhow!("pod workspace not ready")))?;
+    let pod = state.pod_name.clone();
+    let registration = request.clone();
+    let primary = tokio::task::spawn_blocking(move || {
+        crate::pod_clients::register(&repo, &pod, &registration)
+    })
+    .await
+    .expect("client registration task panicked")
+    .map_err(err_json)?;
+    if primary {
+        let mut relay = state.ssh_relay.lock().await;
+        *relay = Some(SshRelayConfig {
+            url: request.base_url,
+            token: request.client.token,
+        });
+    }
+    queue_recover_push(state);
+    ok_json(serde_json::json!({}))
+}
+
 async fn gateway_refresh_handler(
     State(state): State<PodServerState>,
     Json(req): Json<RefreshGatewayRequest>,
@@ -759,6 +852,7 @@ fn sse_event(event_type: &str, data: &str) -> String {
 /// that failed while the gateway was down leaves a remote-tracking ref
 /// behind the branch, which is exactly the condition this detects.
 /// Reads only local refs; no network call.
+#[cfg(test)]
 fn needs_push(repo_path: &Path, pod_name: &str) -> Result<bool> {
     let primary = primary_branch(repo_path)?;
     let output = Command::new("git")
@@ -796,6 +890,7 @@ fn needs_push(repo_path: &Path, pod_name: &str) -> Result<bool> {
     Ok(false)
 }
 
+#[cfg(test)]
 fn primary_branch(repo_path: &Path) -> Result<String> {
     let output = Command::new("git")
         .args(["config", "--get", "rumpelpod.pod-name"])
@@ -816,6 +911,7 @@ fn primary_branch(repo_path: &Path) -> Result<String> {
     Ok(primary.to_string())
 }
 
+#[cfg(test)]
 fn ref_matches(repo_path: &Path, refname: &str, sha: &str) -> Result<bool> {
     let output = Command::new("git")
         .args(["rev-parse", "--verify", "--quiet", refname])
@@ -840,30 +936,7 @@ fn ref_matches(repo_path: &Path, refname: &str, sha: &str) -> Result<bool> {
 /// gateway is behind. Returning failures lets initial setup fail explicitly
 /// while background refreshes can log them for later retry.
 fn recover_push(repo_path: &Path, pod_name: &str) -> Result<()> {
-    if !needs_push(repo_path, pod_name)? {
-        return Ok(());
-    }
-    let skip_lfs_pre_push = crate::git::prepare_lfs_for_rumpelpod_push(repo_path, pod_name)?;
-    let mut command = Command::new("git");
-    command
-        .args(["push", "rumpelpod", "--force", "--quiet"])
-        .current_dir(repo_path)
-        .env("GIT_HTTP_LOW_SPEED_LIMIT", "1")
-        .env("GIT_HTTP_LOW_SPEED_TIME", "10")
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    if skip_lfs_pre_push {
-        command.env("GIT_LFS_SKIP_PUSH", "1");
-    }
-    let output = command.output().context("running gateway recovery push")?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let status = output.status;
-        return Err(anyhow::anyhow!(
-            "git push rumpelpod exited {status}: {stderr}"
-        ));
-    }
-    Ok(())
+    crate::pod_clients::sync(repo_path, pod_name, None)
 }
 
 fn queue_recover_push(state: PodServerState) {
@@ -934,10 +1007,8 @@ async fn events_handler(State(state): State<PodServerState>) -> Response {
             }
         }
 
-        // Take the lifecycle error so only the first /events caller
-        // sees it.  Subsequent connections (re-entry) get None and
-        // succeed, matching the old behavior.
-        let lifecycle_error = state_for_task.lifecycle_error.lock().unwrap().take();
+        // Each client must observe the same setup outcome.
+        let lifecycle_error = state_for_task.lifecycle_error.lock().unwrap().clone();
 
         // Send state greeting.
         let current_claude = *state_for_task.claude_state.borrow();
@@ -1305,6 +1376,7 @@ fn build_state_response(repo_path: &Path) -> Result<StateResponse> {
         .success()
         .context("listing local branches")?;
     let branches_text = String::from_utf8(branches_out).context("for-each-ref output utf8")?;
+    let git_config = git2::Repository::open(repo_path)?.config()?;
     let mut branches = Vec::new();
     for line in branches_text.lines() {
         let mut parts = line.split('\0');
@@ -1314,10 +1386,31 @@ fn build_state_response(repo_path: &Path) -> Result<StateResponse> {
         if name.is_empty() || sha.is_empty() {
             continue;
         }
-        let upstream = if upstream_raw.is_empty() {
-            None
-        } else {
-            Some(upstream_raw)
+        let upstream = match git_config.get_string(&format!("branch.{name}.remote")) {
+            Ok(remote) if remote == "host" => {
+                let merge = git_config.get_string(&format!("branch.{name}.merge"))?;
+                Some(format!(
+                    "host/{}",
+                    merge
+                        .strip_prefix("refs/heads/")
+                        .context("invalid host upstream")?
+                ))
+            }
+            Ok(_) => {
+                if upstream_raw.is_empty() {
+                    None
+                } else {
+                    Some(upstream_raw)
+                }
+            }
+            Err(error) if error.code() == git2::ErrorCode::NotFound => {
+                if upstream_raw.is_empty() {
+                    None
+                } else {
+                    Some(upstream_raw)
+                }
+            }
+            Err(error) => return Err(error.into()),
         };
         branches.push(BranchInfo {
             name,
@@ -1390,6 +1483,7 @@ fn build_state_response(repo_path: &Path) -> Result<StateResponse> {
 /// `extra_host_fetch` needs them present.
 async fn git_push_handler(
     State(state): State<PodServerState>,
+    headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     let repo_path = state
         .repo_path
@@ -1399,24 +1493,13 @@ async fn git_push_handler(
         .ok_or_else(|| err_json(anyhow::anyhow!("repo_path not set yet")))?;
     let pod_name = state.pod_name.clone();
 
+    let client_id = headers
+        .get("X-Rumpelpod-Client")
+        .map(|value| value.to_str().map(str::to_string))
+        .transpose()
+        .map_err(|error| err_json(error.into()))?;
     tokio::task::spawn_blocking(move || {
-        let skip_lfs_pre_push = crate::git::prepare_lfs_for_rumpelpod_push(&repo_path, &pod_name)
-            .context("preparing git lfs for new refs")?;
-        let mut command = Command::new("git");
-        command
-            .args(["push", "rumpelpod", "--force", "--quiet"])
-            .current_dir(&repo_path)
-            .env("GIT_HTTP_LOW_SPEED_LIMIT", "1")
-            .env("GIT_HTTP_LOW_SPEED_TIME", "10");
-        if skip_lfs_pre_push {
-            command.env("GIT_LFS_SKIP_PUSH", "1");
-        }
-        let output = command.output().context("spawning git push")?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(anyhow::anyhow!("git push rumpelpod failed: {stderr}"));
-        }
-        Ok::<_, anyhow::Error>(())
+        crate::pod_clients::sync(&repo_path, &pod_name, client_id.as_deref())
     })
     .await
     .expect("git push task panicked")
@@ -1560,16 +1643,27 @@ fn resolve_pod_env(
 
     // Read the baked devcontainer.json.  This is the literal file from
     // the host repo, baked into the prepared image by the daemon.
-    let dc: DevContainer = match std::fs::read_to_string(DEVCONTAINER_CONFIG_PATH) {
-        Ok(json) => json5::from_str(&json).unwrap_or_else(|e| {
-            eprintln!("warning: failed to parse {DEVCONTAINER_CONFIG_PATH}: {e:#}");
-            DevContainer::default()
-        }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => DevContainer::default(),
-        Err(e) => {
-            eprintln!("warning: failed to read {DEVCONTAINER_CONFIG_PATH}: {e:#}");
-            DevContainer::default()
+    let dc: DevContainer = match std::fs::read(crate::pod_metadata::MANIFEST_PATH) {
+        Ok(bytes) => {
+            serde_json::from_slice::<crate::pod_metadata::Manifest>(&bytes)
+                .expect("invalid pod creation metadata")
+                .devcontainer
         }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let dc: DevContainer = match std::fs::read_to_string(DEVCONTAINER_CONFIG_PATH) {
+                Ok(json) => json5::from_str(&json).unwrap_or_else(|e| {
+                    eprintln!("warning: failed to parse {DEVCONTAINER_CONFIG_PATH}: {e:#}");
+                    DevContainer::default()
+                }),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => DevContainer::default(),
+                Err(e) => {
+                    eprintln!("warning: failed to read {DEVCONTAINER_CONFIG_PATH}: {e:#}");
+                    DevContainer::default()
+                }
+            };
+            dc
+        }
+        Err(error) => panic!("reading pod creation metadata: {error}"),
     };
 
     // The server receives the resolved container path. Re-evaluating
@@ -2124,12 +2218,23 @@ async fn agent_files_put_handler(
 
 fn agent_files_put_impl(
     agent: &str,
-    reader: impl std::io::Read,
+    mut reader: impl std::io::Read,
     pod_name: &str,
     permission_hook: Option<bool>,
     test_mode: bool,
 ) -> Result<()> {
     let home = server_home()?;
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(home.join(format!(".rumpelpod-{agent}-config.lock")))?;
+    let _lock = Flock::lock(lock_file, FlockArg::LockExclusive).map_err(|(_, error)| error)?;
+    let initialized = home.join(".rumpelpod-claude-config-ready");
+    if agent == "claude" && permission_hook.is_some() && initialized.try_exists()? {
+        std::io::copy(&mut reader, &mut std::io::sink())?;
+        return Ok(());
+    }
     let preserve_codex_credentials = agent == "codex" && super::codex::preserve_credentials(&home)?;
     let mut codex_snapshot_source = None;
 
@@ -2227,6 +2332,9 @@ fn agent_files_put_impl(
         _ => return Err(anyhow::anyhow!("unknown agent: {agent}")),
     }
 
+    if agent == "claude" {
+        std::fs::write(initialized, b"ready")?;
+    }
     Ok(())
 }
 

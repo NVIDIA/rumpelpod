@@ -508,6 +508,10 @@ pub struct KubernetesConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct JsonConfig {
+    /// Checkouts with this name share pods on the selected engine.
+    pub repo_name: Option<String>,
+    /// Distinguishes Git sources when several checkouts attach to one pod.
+    pub client_name: Option<String>,
     #[serde(default)]
     pub build: BuildConfig,
 

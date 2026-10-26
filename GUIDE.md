@@ -83,7 +83,10 @@ fails before the exit status arrives, the outcome is unknown. Disconnection
 triggers best-effort termination on the pod, but cannot undo side effects.
 Use `enter` to create, start, or reconnect a pod before using `exec`.
 
-Other useful commands: `rumpel list` shows all pods for the current repository, `rumpel delete` removes a pod and its container, and `rumpel prune` deletes all stopped pods for the current repository.
+Other useful commands: `rumpel list` shows locally known pods for the current repository, `rumpel delete` removes a pod and its container, and `rumpel prune` deletes all stopped pods for the current repository.
+Use `rumpel list --sync` to connect to the configured host, discover pods, and synchronize refs from already connected pods.
+`rumpel list --host ssh://dev-box --sync` selects another host explicitly.
+Without `--sync`, listing uses local state and does not connect to the host.
 
 If a pod's host or Kubernetes cluster is permanently gone, use
 `rumpel delete --forget NAME [NAME ...]` to remove its local tracking without
@@ -333,8 +336,39 @@ Secondary branches (any branch whose name differs from the pod name) are availab
 Inside a pod, the local repository's branches are visible as the `host` remote, and other pods' branches are visible as the `rumpelpod` remote under the same naming scheme as on the local machine.
 A pod can fetch another pod's work with `git fetch rumpelpod`.
 
-Synchronization goes through the local machine, so remote pods cannot push or see each other's branches while the local machine is offline.
-Rumpel automatically restores pod connections when connectivity returns.
+Synchronization goes through connected client checkouts. Rumpel automatically
+restores their connections when connectivity returns.
+
+### Using a pod from several checkouts
+
+Every pod belongs to a repository namespace on its container engine. The
+namespace defaults to the checkout directory name, so two checkouts named
+`widget` on the same Docker host see the same pods. Set `repoName` to join
+differently named checkouts or distinguish unrelated repos with the same name.
+
+On a new client, run `rumpel list --sync`, then use `enter`, `claude`, or `codex`
+normally. Entering an already connected pod adds no discovery request. Creation
+also skips an existence preflight: if Docker reports that the name is taken,
+rumpel imports the existing pod and asks you to retry the command.
+
+Each checkout is named after its client machine's short hostname. Set
+`clientName` when two checkouts would otherwise have the same name. Pod branches
+synchronize independently to every connected checkout, under the existing
+`rumpelpod/<branch>@<pod>` names, without changing checkout working trees.
+
+Inside a pod, fetch a specific client's branches with `git fetch host@thinkpad`
+and refer to them as `host/main@thinkpad`. Qualified refs live under `refs/host/`
+and can be listed with `git for-each-ref refs/host/`.
+The ordinary `host` remote initially points to the creating client.
+Connecting another client does not change it. Run
+`rumpel connect my-pod --make-primary` from a client to select it for `host`
+and the default SSH agent. If the primary client is offline, fetching from
+`host` fails rather than selecting another client's same-named branch.
+
+The pod keeps its creation-time devcontainer configuration. Changes in either
+checkout do not change its workspace path, user, or lifecycle configuration;
+use `rumpel recreate` to apply current configuration. Clients share the pod's
+workspace and agent state, so use distinct pods for independent editing.
 
 ### Forking pods
 
@@ -469,6 +503,21 @@ Where to create the container.
 Accepts `"localhost"` (the default) or `"ssh://[user@]host"`.
 The SSH target is passed to OpenSSH. Configure ports and other SSH-specific settings in `~/.ssh/config`.
 Mutually exclusive with `kubernetes`.
+
+### `repoName` and `clientName`
+
+```json
+{
+  "repoName": "widget",
+  "clientName": "thinkpad-work"
+}
+```
+
+`repoName` selects the pod namespace on the configured engine and defaults to
+the checkout directory name. Names compare exactly, including case.
+`clientName` identifies this checkout's Git source inside pods and defaults to
+the short machine hostname. Keep machine-specific overrides local to that
+checkout. A different checkout cannot claim an already registered client name.
 
 ### `containerEngine`
 

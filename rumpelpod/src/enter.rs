@@ -306,7 +306,7 @@ pub fn find_local_grok_cli() -> Option<PathBuf> {
 pub fn confirm_pod_creation(pod_name: &str, repo_root: &Path, create: bool) -> Result<()> {
     let socket_path = daemon::socket_path()?;
     let client = DaemonClient::new_unix(&socket_path);
-    let pods = client.list_pods(repo_root.to_path_buf(), PodListMode::Sync, false)?;
+    let pods = client.list_pods(repo_root.to_path_buf(), PodListMode::Offline, false)?;
     if pods.iter().any(|p| p.name == pod_name) {
         return Ok(());
     }
@@ -317,11 +317,11 @@ pub fn confirm_pod_creation(pod_name: &str, repo_root: &Path, create: bool) -> R
 
     if !io::stderr().is_terminal() || !io::stdin().is_terminal() {
         return Err(anyhow::anyhow!(
-            "pod '{pod_name}' does not exist (use --create to create it)"
+            "pod '{pod_name}' is not known locally (use list --sync to discover pods, or --create to create it)"
         ));
     }
 
-    eprint!("pod '{pod_name}' does not exist. Create it? [Y/n] ");
+    eprint!("pod '{pod_name}' is not known locally. Attempt creation? [Y/n] ");
     io::stderr().flush()?;
     let mut answer = String::new();
     io::stdin().read_line(&mut answer)?;
@@ -413,13 +413,14 @@ pub(crate) fn launch_pod_with_progress(
 pub fn prepared_pod_connection(
     pod_name: &str,
     repo_root: &Path,
+    host: Option<Host>,
 ) -> Result<Option<(PreparedPodConnection, PodClient)>> {
     let socket_path = daemon::socket_path()?;
     let client = DaemonClient::new_unix(&socket_path);
     let Some(connection) = client.prepared_pod_connection(ConnectPodRequest {
         pod_name: pod_name.to_string(),
         repo_path: repo_root.to_path_buf(),
-        client_context: ClientContext::current(),
+        client_context: ClientContext::for_host(host),
     })?
     else {
         return Ok(None);
@@ -444,22 +445,24 @@ pub fn enter(cmd: &EnterCommand) -> Result<()> {
     let elapsed = t.elapsed();
     trace!("get_repo_root: {elapsed:?}");
 
-    let result = match prepared_pod_connection(&cmd.name, &repo_root)? {
-        Some((connection, _pod)) => connection,
-        None => {
-            let host_override = cmd.container_config.resolve_host()?;
-            confirm_pod_creation(&cmd.name, &repo_root, cmd.create)?;
-            let t = Instant::now();
-            let result = launch_pod(
-                &cmd.name,
-                host_override,
-                cmd.container_config.devcontainer.clone(),
-            )?;
-            let elapsed = t.elapsed();
-            trace!("launch_pod: {elapsed:?}");
-            result.into()
-        }
-    };
+    let result =
+        match prepared_pod_connection(&cmd.name, &repo_root, cmd.container_config.resolve_host()?)?
+        {
+            Some((connection, _pod)) => connection,
+            None => {
+                let host_override = cmd.container_config.resolve_host()?;
+                confirm_pod_creation(&cmd.name, &repo_root, cmd.create)?;
+                let t = Instant::now();
+                let result = launch_pod(
+                    &cmd.name,
+                    host_override,
+                    cmd.container_config.devcontainer.clone(),
+                )?;
+                let elapsed = t.elapsed();
+                trace!("launch_pod: {elapsed:?}");
+                result.into()
+            }
+        };
 
     let status = enter_prepared(
         &result,

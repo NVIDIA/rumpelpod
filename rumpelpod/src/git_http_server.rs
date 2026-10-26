@@ -217,10 +217,17 @@ impl SharedGitServerState {
         drop(conn);
 
         let repo_path = PathBuf::from(&record.repo_path);
-        let git_dir = std::fs::canonicalize(repo_path.join(".git")).with_context(|| {
-            let repo_path = repo_path.display();
-            format!("resolving Git directory for {repo_path}")
-        })?;
+        if !record.manifest.is_empty() {
+            let manifest: crate::pod_metadata::Manifest = serde_json::from_str(&record.manifest)?;
+            if !crate::pod_metadata::owns_refs(&repo_path, &record.name, &manifest.instance)? {
+                return Ok(None);
+            }
+        }
+        let git_dir = std::fs::canonicalize(crate::gateway::resolve_git_dir(&repo_path)?)
+            .with_context(|| {
+                let repo_path = repo_path.display();
+                format!("resolving Git directory for {repo_path}")
+            })?;
         let submodule_git_dirs = crate::gateway::resolve_submodule_git_dirs(&repo_path);
 
         Ok(Some(PodInfo {
@@ -720,7 +727,13 @@ async fn handle_request(State(state): State<SharedGitServerState>, req: Request<
     //   /rumpelpod.git/...                          -> main repo
     //   /submodules/<displaypath>/rumpelpod.git/... -> submodule
     let uri_path = req.uri().path();
-    let served_git_dir = resolve_git_dir_for_request(uri_path, &info);
+    let Some(served_git_dir) = resolve_git_dir_for_request(uri_path, &info) else {
+        return (
+            StatusCode::NOT_FOUND,
+            "repository or submodule is not registered in this checkout",
+        )
+            .into_response();
+    };
 
     // Keep refs/rumpelpod/host-head in sync with HEAD so pods always
     // see the current commit when fetching, even in detached-HEAD state.
@@ -794,36 +807,17 @@ async fn handle_request(State(state): State<SharedGitServerState>, req: Request<
 
 // -- URL routing helpers ------------------------------------------------------
 
-/// Determine the git directory to serve for a given request URL path.
-///
-/// `/rumpelpod.git/...` routes to the main repo's git dir.
-/// `/submodules/<displaypath>/rumpelpod.git/...` routes to the matching
-/// submodule's git dir.  Falls back to the main repo for unrecognized paths.
-fn resolve_git_dir_for_request(uri_path: &str, info: &PodInfo) -> PathBuf {
-    // Extract the displaypath between "/submodules/" and "/rumpelpod.git".
-    let submodule_path = uri_path
-        .strip_prefix("/submodules/")
-        .and_then(|rest| rest.find("/rumpelpod.git").map(|pos| &rest[..pos]));
-
-    match submodule_path {
-        Some(displaypath) => {
-            match info
-                .submodule_git_dirs
-                .iter()
-                .find(|(dp, _)| dp == displaypath)
-            {
-                Some((_, git_dir)) => git_dir.clone(),
-                // Pod requested a submodule the daemon did not register.
-                // This should not happen in normal operation.
-                None => {
-                    warn!("submodule '{displaypath}' not registered, serving main repo");
-                    info.git_dir.clone()
-                }
-            }
-        }
-        // Main repo request (/rumpelpod.git/...) or unrecognized path.
-        None => info.git_dir.clone(),
+/// A missing submodule must never redirect a pod's writes into the root repo.
+fn resolve_git_dir_for_request(uri_path: &str, info: &PodInfo) -> Option<PathBuf> {
+    if uri_path == "/rumpelpod.git" || uri_path.starts_with("/rumpelpod.git/") {
+        return Some(info.git_dir.clone());
     }
+    let rest = uri_path.strip_prefix("/submodules/")?;
+    let (displaypath, _) = rest.split_once("/rumpelpod.git")?;
+    info.submodule_git_dirs
+        .iter()
+        .find(|(path, _)| path == displaypath)
+        .map(|(_, directory)| directory.clone())
 }
 
 /// Rewrite the URL path so git-http-backend finds the repo.

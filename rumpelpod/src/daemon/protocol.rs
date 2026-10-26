@@ -76,12 +76,22 @@ pub struct LaunchResult {
 /// The daemon must not use its service environment for session-specific values.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ClientContext {
+    #[serde(default)]
+    pub host: Option<Host>,
     pub ssh_auth_sock: Option<PathBuf>,
 }
 
 impl ClientContext {
+    pub fn for_host(host: Option<Host>) -> Self {
+        Self {
+            host,
+            ..Self::current()
+        }
+    }
+
     pub fn current() -> Self {
         Self {
+            host: None,
             ssh_auth_sock: std::env::var_os("SSH_AUTH_SOCK")
                 .filter(|value| !value.is_empty())
                 .map(PathBuf::from),
@@ -356,7 +366,7 @@ struct DeleteAllPodsResponse {
 /// Whether listing may contact pod hosts.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub enum PodListMode {
-    /// Use cached status, querying hosts whose container IDs are not cached yet.
+    /// Use local state without contacting the backend.
     Cached,
     /// Refresh container status from every host.
     Sync,
@@ -367,6 +377,8 @@ pub enum PodListMode {
 /// Request body for list_pods endpoint.
 #[derive(Debug, Serialize, Deserialize)]
 struct ListPodsRequest {
+    #[serde(default)]
+    host: Option<Host>,
     repo_path: PathBuf,
     mode: PodListMode,
     sync_refs: bool,
@@ -511,7 +523,7 @@ struct PodReviewChangedRequest {
 }
 
 /// Request body for ensuring a daemon connection to a pod.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConnectPodRequest {
     pub pod_name: String,
     pub repo_path: PathBuf,
@@ -599,6 +611,14 @@ pub trait Daemon: Send + Sync + 'static {
         sync_refs: bool,
     ) -> Result<Vec<PodInfo>>;
 
+    fn list_pods_on_host(
+        &self,
+        repo_path: PathBuf,
+        mode: PodListMode,
+        sync_refs: bool,
+        host: Option<Host>,
+    ) -> Result<Vec<PodInfo>>;
+
     // POST /review
     // Temporary: the unpublished VS Code extension still POSTs here.
     // Remove once that client diffs `rumpelpod/<pod>` itself.
@@ -628,6 +648,7 @@ pub trait Daemon: Send + Sync + 'static {
     // POST /pod/connect
     // Probe the host and pod, restoring only failed or missing connections.
     fn connect_pod(&self, request: ConnectPodRequest) -> Result<()>;
+    fn make_primary(&self, request: ConnectPodRequest) -> Result<()>;
 
     // POST /pod/prepared-connection
     fn prepared_pod_connection(
@@ -939,8 +960,19 @@ impl Daemon for DaemonClient {
         mode: PodListMode,
         sync_refs: bool,
     ) -> Result<Vec<PodInfo>> {
+        self.list_pods_on_host(repo_path, mode, sync_refs, None)
+    }
+
+    fn list_pods_on_host(
+        &self,
+        repo_path: PathBuf,
+        mode: PodListMode,
+        sync_refs: bool,
+        host: Option<Host>,
+    ) -> Result<Vec<PodInfo>> {
         let url = self.url.join("/pod")?;
         let request = ListPodsRequest {
+            host,
             repo_path,
             mode,
             sync_refs,
@@ -1054,6 +1086,19 @@ impl Daemon for DaemonClient {
             .map_err(|e| anyhow::anyhow!("failed to send request: {e}"))?;
 
         let _: serde_json::Value = read_sse_result(response, "connecting to pod")?;
+        Ok(())
+    }
+    fn make_primary(&self, request: ConnectPodRequest) -> Result<()> {
+        let url = self.url.join("/pod/primary")?;
+
+        let response = self
+            .client
+            .post(url)
+            .json(&request)
+            .send()
+            .map_err(|e| anyhow::anyhow!("failed to send request: {e}"))?;
+
+        let _: serde_json::Value = read_sse_result(response, "selecting primary client")?;
         Ok(())
     }
 
@@ -1733,7 +1778,12 @@ async fn list_pods_handler<D: Daemon>(
     Json(request): Json<ListPodsRequest>,
 ) -> Response {
     streaming_result_response("listing pods...".into(), move || {
-        let pods = daemon.list_pods(request.repo_path, request.mode, request.sync_refs)?;
+        let pods = daemon.list_pods_on_host(
+            request.repo_path,
+            request.mode,
+            request.sync_refs,
+            request.host,
+        )?;
         Ok(ListPodsResponse { pods })
     })
 }
@@ -1794,6 +1844,20 @@ async fn connect_pod_handler<D: Daemon>(
         daemon.connect_pod(request)?;
         Ok(serde_json::Value::Null)
     })
+}
+
+async fn make_primary_handler<D: Daemon>(
+    State(daemon): State<Arc<D>>,
+    Json(request): Json<ConnectPodRequest>,
+) -> Response {
+    let name = request.pod_name.clone();
+    streaming_result_response(
+        format!("selecting primary for pod '{name}'..."),
+        move || {
+            daemon.make_primary(request)?;
+            Ok(serde_json::Value::Null)
+        },
+    )
 }
 
 async fn prepared_pod_connection_handler<D: Daemon>(
@@ -2072,6 +2136,7 @@ where
             get(list_ports_handler::<D>).post(add_forwarded_port_handler::<D>),
         )
         .route("/pod/connect", post(connect_pod_handler::<D>))
+        .route("/pod/primary", post(make_primary_handler::<D>))
         .route(
             "/pod/prepared-connection",
             post(prepared_pod_connection_handler::<D>),

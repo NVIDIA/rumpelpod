@@ -334,7 +334,7 @@ fn configure_remotes(repo_path: &Path, remotes: &[GitRemote]) -> Result<()> {
 
     // Remove stale remotes that are not in the host list and not managed.
     for name in &existing {
-        if managed.contains(name) {
+        if managed.contains(name) || name.starts_with("host@") || name.starts_with("rumpelpod@") {
             continue;
         }
         if !remotes.iter().any(|remote| remote.name == *name) {
@@ -350,7 +350,7 @@ fn configure_remotes(repo_path: &Path, remotes: &[GitRemote]) -> Result<()> {
     for remote in remotes {
         let name = remote.name.as_str();
         let url = remote.url.as_str();
-        if managed.contains(&name) {
+        if managed.contains(&name) || name.starts_with("host@") || name.starts_with("rumpelpod@") {
             continue;
         }
         if existing.contains(&name) {

@@ -8,6 +8,7 @@
 //! backend variant is an internal detail.
 
 use std::collections::HashMap;
+use std::io::Cursor;
 use std::os::unix::process::CommandExt as UnixCommandExt;
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
@@ -30,7 +31,7 @@ use crate::CommandExt;
 use super::spec::MountType;
 use super::{
     ExecOutput, ExecRequest, ExecStreams, PodId, PodSpec, LABEL_DOCKER_POD_NAME,
-    LABEL_DOCKER_REPO_PATH, LABEL_K8S_POD_NAME, LABEL_K8S_REPO_HASH,
+    LABEL_K8S_POD_NAME, LABEL_K8S_REPO_HASH,
 };
 
 #[derive(Clone)]
@@ -67,6 +68,120 @@ enum DockerCliTarget {
 }
 
 impl Executor {
+    pub async fn launch_with_manifest(
+        &self,
+        id: &PodId,
+        spec: PodSpec,
+        manifest: &crate::pod_metadata::Manifest,
+    ) -> Result<String> {
+        match &self.inner {
+            Inner::Docker(backend) => {
+                docker_launch_with_manifest(backend, id, spec, Some(manifest), true).await
+            }
+            Inner::Kubernetes(_) => Err(anyhow::anyhow!(
+                "pod metadata is not supported on Kubernetes"
+            )),
+        }
+    }
+
+    pub async fn reserve_with_manifest(
+        &self,
+        id: &PodId,
+        spec: PodSpec,
+        manifest: &crate::pod_metadata::Manifest,
+    ) -> Result<String> {
+        match &self.inner {
+            Inner::Docker(backend) => {
+                docker_launch_with_manifest(backend, id, spec, Some(manifest), false).await
+            }
+            Inner::Kubernetes(_) => Err(anyhow::anyhow!(
+                "Compose reservations require a Docker engine"
+            )),
+        }
+    }
+
+    pub async fn write_manifest(
+        &self,
+        container: &str,
+        manifest: &crate::pod_metadata::Manifest,
+    ) -> Result<()> {
+        match &self.inner {
+            Inner::Docker(backend) => docker_write_manifest(backend, container, manifest).await,
+            Inner::Kubernetes(_) => Err(anyhow::anyhow!(
+                "container metadata copies require a Docker engine"
+            )),
+        }
+    }
+
+    pub async fn read_manifest(
+        &self,
+        container: &str,
+    ) -> Result<(crate::pod_metadata::Manifest, String)> {
+        let backend = match &self.inner {
+            Inner::Docker(backend) => backend,
+            Inner::Kubernetes(_) => {
+                return Err(anyhow::anyhow!(
+                    "pod discovery is not supported on Kubernetes"
+                ))
+            }
+        };
+        let output = backend
+            .command()
+            .args(["inspect", container])
+            .success_async()
+            .await?;
+        let values: Vec<serde_json::Value> = serde_json::from_slice(&output)?;
+        let value = values.first().context("container inspection was empty")?;
+        let labels = value["Config"]["Labels"]
+            .as_object()
+            .context("container has no pod labels")?;
+        let repo = labels
+            .get(crate::pod_metadata::LABEL_REPO)
+            .and_then(|v| v.as_str())
+            .context("container is not a managed pod")?;
+        let name = labels
+            .get(LABEL_DOCKER_POD_NAME)
+            .and_then(|v| v.as_str())
+            .context("missing pod name label")?;
+        let instance = labels
+            .get(super::LABEL_CREATION)
+            .and_then(|v| v.as_str())
+            .context("missing pod instance label")?;
+        let container_id = value["Id"]
+            .as_str()
+            .context("missing container ID")?
+            .to_string();
+        let path = crate::pod_metadata::MANIFEST_PATH;
+        let output = backend
+            .command()
+            .args(["cp", &format!("{container}:{path}"), "-"])
+            .output_async()
+            .await
+            .context("reading pod creation metadata")?;
+        if !output.status.success() {
+            return Err(anyhow::anyhow!(
+                "pod creation metadata unavailable: {}",
+                docker_stderr(&output)
+            ));
+        }
+        let mut archive = tar::Archive::new(Cursor::new(output.stdout));
+        let mut entries = archive.entries()?;
+        let entry = entries.next().context("pod metadata archive was empty")??;
+        let manifest: crate::pod_metadata::Manifest =
+            serde_json::from_reader(entry).context("parsing pod creation metadata")?;
+        manifest.validate(repo, name)?;
+        if manifest.instance != instance {
+            return Err(anyhow::anyhow!(
+                "pod instance label does not match its metadata"
+            ));
+        }
+        if entries.next().is_some() {
+            return Err(anyhow::anyhow!(
+                "unexpected entries in pod metadata archive"
+            ));
+        }
+        Ok((manifest, container_id))
+    }
     /// Connect to a docker daemon over a unix socket.
     pub fn docker(socket: &std::path::Path, engine: ContainerEngine) -> Result<Self> {
         if engine == ContainerEngine::Auto {
@@ -802,6 +917,20 @@ async fn k8s_exec_streaming(
 }
 
 async fn docker_launch(backend: &DockerBackend, id: &PodId, spec: PodSpec) -> Result<String> {
+    docker_launch_with_manifest(backend, id, spec, None, true).await
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("pod name is already in use")]
+pub(crate) struct NameConflict;
+
+async fn docker_launch_with_manifest(
+    backend: &DockerBackend,
+    id: &PodId,
+    spec: PodSpec,
+    manifest: Option<&crate::pod_metadata::Manifest>,
+    start: bool,
+) -> Result<String> {
     let PodSpec {
         image,
         hostname,
@@ -895,15 +1024,57 @@ async fn docker_launch(backend: &DockerBackend, id: &PodId, spec: PodSpec) -> Re
         command.args(cmd);
     }
 
-    let stdout = command
-        .success_async()
-        .await
-        .context("creating container")?;
-    let container_id = String::from_utf8_lossy(&stdout).trim().to_string();
-    docker_start(backend, id.as_str())
-        .await
-        .context("starting container")?;
+    let output = command.output_async().await.context("creating container")?;
+    if !output.status.success() {
+        let error = docker_stderr(&output);
+        if error.contains("is already in use") || error.contains("is already used by") {
+            return Err(NameConflict.into());
+        }
+        return Err(anyhow::anyhow!("creating container: {error}"));
+    }
+    let container_id = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if let Some(manifest) = manifest {
+        docker_write_manifest(backend, &container_id, manifest).await?;
+    }
+    if start {
+        docker_start(backend, &container_id)
+            .await
+            .context("starting container")?;
+    }
     Ok(container_id)
+}
+
+async fn docker_write_manifest(
+    backend: &DockerBackend,
+    container_id: &str,
+    manifest: &crate::pod_metadata::Manifest,
+) -> Result<()> {
+    let bytes = serde_json::to_vec(manifest)?;
+    let mut archive = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_size(bytes.len() as u64);
+    header.set_mode(0o644);
+    header.set_cksum();
+    archive.append_data(&mut header, "manifest.json", bytes.as_slice())?;
+    let bytes = archive.into_inner()?;
+    let mut command = backend.tokio_command();
+    command.args(["cp", "-", &format!("{container_id}:/opt/rumpelpod/")]);
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().context("installing pod metadata")?;
+    let mut stdin = child.stdin.take().context("opening metadata input")?;
+    stdin.write_all(&bytes).await?;
+    drop(stdin);
+    let output = child.wait_with_output().await?;
+    if !output.status.success() {
+        return Err(anyhow::anyhow!(
+            "installing pod metadata: {}",
+            docker_stderr(&output)
+        ));
+    }
+    Ok(())
 }
 
 fn docker_mount_arg(mount: super::Mount) -> String {
@@ -1152,7 +1323,8 @@ fn docker_list_by_repo(
     backend: &DockerBackend,
     repo_path: &Path,
 ) -> Result<HashMap<String, PodBackendInfo>> {
-    let label_filter = format!("{LABEL_DOCKER_REPO_PATH}={}", repo_path.display());
+    let repo_name = crate::pod_metadata::repo_name(repo_path)?;
+    let label_filter = format!("{}={repo_name}", crate::pod_metadata::LABEL_REPO);
     let mut list = backend.command();
     let stdout = list
         .args(["container", "ls", "--all", "--quiet", "--filter"])

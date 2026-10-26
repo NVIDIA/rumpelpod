@@ -1,4 +1,4 @@
-# Shared pods across checkouts
+# Pods across client checkouts
 
 Proposal: make the Docker host authoritative for pod identity and creation
 metadata, and keep each client daemon's database as a cache plus local connection
@@ -289,40 +289,40 @@ as `host/HEAD@thinkpad`. Each remote reaches one checkout; no Git server needs
 to combine object stores or advertise a union of clients' branches. Preserve
 the existing `rumpelpod/<branch>@<pod>` naming for pod branches.
 
-Qualified refs live under `refs/host/`, while the default remote continues to
-use `refs/remotes/host/`. Git resolves both through the agreed `host/...`
-shorthand, but the namespaces do not overlap for fetch or prune. In particular,
-`git fetch --prune host` cannot delete another client's qualified refs. These
-custom qualified refs need explicit enumeration in rumpel's ref views; ordinary
-`git branch -r` only lists the conventional remote-tracking namespace.
-Registration must not overwrite user-defined remotes. Reserve `@` for source
-qualification in the default remote's advertised branch view: branches whose
-names contain `@` remain accessible through the qualified client remote, but
-are not advertised by `host`. Explicitly requesting such a branch from `host`
-returns an error directing the user to the qualified remote. This avoids a
-real branch named `main@macbook` shadowing the generated shorthand, including
-when that branch is created after client registration.
+Qualified refs live under `refs/host/`. Both `host@thinkpad` and, when ThinkPad
+is primary, `host` fetch into `refs/host/*@thinkpad`. The conventional
+`refs/remotes/host/*` refs are symbolic aliases to the selected client's
+qualified refs, so `host/main` keeps working. `git fetch --prune host` can prune
+only that client's qualified refs; it cannot remove MacBook's refs.
+Rumpel's reference-transaction hook refreshes the aliases when the primary's
+qualified refs change. Persist the alias names so dangling refs can be removed
+when a branch is deleted or replaced by a nested branch such as `feature/topic`.
+
+Custom qualified refs need explicit enumeration in rumpel's ref views; ordinary
+`git branch -r` shows the default host aliases. Registration must not overwrite
+user-defined remotes. Branch names containing `@` use their qualified names,
+such as `host/topic@work@thinkpad`; do not create ambiguous default aliases for
+them.
 
 The creator starts as the primary client. `git fetch host main` fetches that
-client's main branch, and ordinary `git fetch host` maintains its unqualified
-tracking refs. Explicit `git fetch host@macbook` maintains the qualified refs
-regardless of which client is primary. Attachment never changes the primary.
-If its route is offline or the requested branch is missing, fail clearly rather
-than choosing another client's same-named branch.
+client's main branch. Explicit `git fetch host@macbook` maintains MacBook's
+qualified refs regardless of which client is primary. Attachment never changes
+the primary. If its route is offline or the requested branch is missing, fail
+clearly rather than choosing another client's same-named branch.
 
-`rumpel connect <pod> --make-primary` selects the invoking checkout. Serialize
-this change with fetches updating unqualified refs so an old in-flight fetch
-cannot publish the previous client's branches afterward. Enforce this inside
-Git, using a managed transport/helper to record the operation's primary
-generation and a reference-transaction guard to reject stale updates. An HTTP
-gateway mutex alone is insufficient because Git updates refs after the network
-exchange. Cover user-invoked fetch and prune as well as daemon-managed fetches;
-this adds local coordination, not another remote discovery request.
-Clear the previous primary's unqualified tracking refs and refresh from the
-selected client before
-reporting success; preserve all qualified refs. A failed refresh leaves those
-unqualified refs unavailable, with an explicit error, rather than displaying
-stale branches as the new primary's. Persist the primary selection in the pod.
+`rumpel connect <pod> --make-primary` fetches the invoking checkout's qualified
+remote before taking the client-state lock. Under that lock, revalidate the
+route, atomically replace the default remote URL and fetch mappings using Git's
+configuration lock, persist the primary identity in the same configuration,
+and rebuild the default aliases. Do not fetch while holding the client-state
+lock: the fetch hook acquires it to refresh aliases.
+
+An in-flight old fetch retains its old client's destination namespace. Its
+completion cannot overwrite the new primary's qualified refs, and the alias
+hook checks the currently selected primary before changing aliases. This needs
+no custom network transport or additional remote check. Preserve the distinction
+between an upstream configured through `host` and one explicitly pinned through
+`host@thinkpad` when taking fork snapshots.
 
 Give each checkout binding a persistent client ID and its own Git route token.
 Use a fresh session generation on reconnect, so an old disconnect cannot remove
@@ -485,7 +485,7 @@ Required cases include:
   removes stale unqualified refs without affecting qualified refs. Cover a
   switch during an active fetch, fetch/prune from the default and qualified
   remotes, and branches containing `@` before and after registration. Verify
-  that stale-generation ref transactions fail after a primary switch.
+  that an old fetch cannot overwrite aliases after a primary switch.
 - Two creators collide safely; incomplete metadata is never adopted as ready;
   a stale delete cannot remove a newly recreated instance. Exercise both plain
   containers and Compose anchors, including failed cleanup.

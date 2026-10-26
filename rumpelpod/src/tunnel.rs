@@ -105,20 +105,21 @@ async fn write_frame<W: AsyncWriteExt + Unpin>(writer: &mut W, frame: &Frame) ->
 /// Run the in-pod tunnel server.  Binds a TCP listener on loopback,
 /// multiplexes accepted connections over stdout, and demultiplexes
 /// host replies from stdin.  Never returns under normal operation.
-pub fn run_tunnel_server() -> ! {
+pub fn run_tunnel_server(client: crate::pod_metadata::ClientRoute) -> ! {
     let rt = tokio::runtime::Runtime::new().expect("creating tokio runtime");
-    rt.block_on(async { run_tunnel_server_async().await });
+    rt.block_on(async { run_tunnel_server_async(client).await });
     std::process::exit(0);
 }
 
-async fn run_tunnel_server_async() {
+async fn run_tunnel_server_async(client: crate::pod_metadata::ClientRoute) {
     let (progress, progress_rx) = tokio::sync::watch::channel(());
     tokio::spawn(async move {
         wait_for_stalled_host(progress_rx, std::time::Duration::from_secs(60)).await;
         eprintln!("tunnel-server: no host input progress; releasing tunnel port");
         std::process::exit(0);
     });
-    let path = std::path::Path::new(crate::port_file::TUNNEL_PORT_FILE);
+    let client_path = format!("/opt/rumpelpod/tunnel-{}", client.id);
+    let path = std::path::Path::new(&client_path);
 
     // Reuse the recorded port so existing gateway URLs survive recovery.
     // An older transport can still own it until its progress lease expires;
@@ -146,9 +147,28 @@ async fn run_tunnel_server_async() {
     if let Err(e) = crate::port_file::write_atomic(path, actual_port) {
         panic!("writing tunnel port file: {e:#}");
     }
-    if let Err(e) = notify_container_server_gateway_port(actual_port).await {
-        panic!("notifying container server of tunnel port: {e:#}");
+    if crate::pod_clients::is_primary(&client).expect("reading primary client") {
+        crate::port_file::write_atomic(
+            std::path::Path::new(crate::port_file::TUNNEL_PORT_FILE),
+            actual_port,
+        )
+        .expect("recording initial primary tunnel");
     }
+    let registration = crate::pod::types::RegisterClientRequest {
+        client,
+        base_url: format!("http://127.0.0.1:{actual_port}"),
+    };
+    if let Err(e) = notify_container_server_gateway_port(&registration).await {
+        panic!("registering pod client: {e:#}");
+    }
+    let route_path = format!("/opt/rumpelpod/client-{}.json", registration.client.id);
+    let temporary = format!("{route_path}.tmp");
+    std::fs::write(
+        &temporary,
+        serde_json::to_vec(&registration).expect("encoding client route"),
+    )
+    .expect("writing client route");
+    std::fs::rename(&temporary, &route_path).expect("publishing client route");
     eprintln!("tunnel listening on port {actual_port}");
 
     let stdout = Arc::new(Mutex::new(tokio::io::stdout()));
@@ -289,7 +309,9 @@ async fn wait_for_stalled_host(
     while let Ok(Ok(())) = tokio::time::timeout(idle_timeout, progress.changed()).await {}
 }
 
-async fn notify_container_server_gateway_port(tunnel_port: u16) -> Result<()> {
+async fn notify_container_server_gateway_port(
+    registration: &crate::pod::types::RegisterClientRequest,
+) -> Result<()> {
     let server_port_path = std::path::Path::new(crate::port_file::SERVER_PORT_FILE);
     let Some(server_port) = crate::port_file::read_preferred(server_port_path)? else {
         return Ok(());
@@ -309,18 +331,16 @@ async fn notify_container_server_gateway_port(tunnel_port: u16) -> Result<()> {
         return Err(anyhow::anyhow!("token file {path} is empty"));
     }
 
-    let base_url = format!("http://127.0.0.1:{tunnel_port}");
-    let server_url = format!("http://127.0.0.1:{server_port}/gateway/refresh");
+    let server_url = format!("http://127.0.0.1:{server_port}/clients");
     let client = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_millis(500))
         .timeout(std::time::Duration::from_secs(5))
         .build()
         .context("building gateway refresh client")?;
-    let request = crate::pod::types::RefreshGatewayRequest { base_url };
     let response = match client
         .post(&server_url)
         .bearer_auth(token)
-        .json(&request)
+        .json(registration)
         .send()
         .await
     {
@@ -563,12 +583,13 @@ pub async fn start_tunnel(
     executor: &Executor,
     container: &str,
     target_addr: &str,
+    client: &crate::pod_metadata::ClientRoute,
 ) -> Result<TunnelHandle> {
     crate::control::bounded("git tunnel setup", async {
     let mut attempt = 0u32;
     loop {
         attempt += 1;
-        match start_tunnel_inner(executor, container, target_addr).await {
+        match start_tunnel_inner(executor, container, target_addr, client).await {
             Ok(handle) => return Ok(handle),
             Err(e) => {
                 log::warn!(
@@ -589,10 +610,11 @@ pub(crate) async fn try_start_tunnel(
     executor: &Executor,
     container: &str,
     target_addr: &str,
+    client: &crate::pod_metadata::ClientRoute,
 ) -> Result<TunnelHandle> {
     crate::control::bounded(
         "git tunnel setup",
-        start_tunnel_inner(executor, container, target_addr),
+        start_tunnel_inner(executor, container, target_addr, client),
     )
     .await
 }
@@ -601,6 +623,7 @@ async fn start_tunnel_inner(
     executor: &Executor,
     container: &str,
     target_addr: &str,
+    client: &crate::pod_metadata::ClientRoute,
 ) -> Result<TunnelHandle> {
     let ExecStreams {
         stdin,
@@ -613,6 +636,8 @@ async fn start_tunnel_inner(
             vec![
                 "/opt/rumpelpod/bin/rumpel".to_string(),
                 "tunnel-server".to_string(),
+                "--client".to_string(),
+                serde_json::to_string(client)?,
             ],
         )
         .await

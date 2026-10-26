@@ -1,0 +1,276 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use anyhow::{Context, Result};
+
+use super::host_connection::HostKey;
+use super::{db, DaemonServer};
+use crate::config::{ContainerEngine, Host};
+use crate::daemon::protocol::PodName;
+use crate::executor::PodBackendInfo;
+use crate::git_http_server::SharedGitServerState;
+use crate::pod_metadata::Manifest;
+
+pub(super) fn matches_host(selected: &Host, stored: &Host) -> bool {
+    let selected = if let (Some(ContainerEngine::Auto), Some(engine)) =
+        (selected.container_engine(), stored.container_engine())
+    {
+        selected.clone().with_container_engine(engine)
+    } else {
+        selected.clone()
+    };
+    HostKey::from_host(&selected) == HostKey::from_host(stored)
+}
+
+impl DaemonServer {
+    pub(super) fn cleanup_local_pod_refs(&self, repo: &Path, name: &PodName) -> Result<()> {
+        let record = db::get_pod(&self.db.lock().unwrap(), repo, &name.0)?;
+        if let Some(record) = record {
+            if record.manifest.is_empty() {
+                super::cleanup_pod_refs(repo, name);
+            } else {
+                crate::pod_metadata::clean_owned_refs(
+                    repo,
+                    &name.0,
+                    &super::creation::id(&record.token),
+                    || super::cleanup_pod_refs(repo, name),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_named_scope(
+        &self,
+        repo: &Path,
+        name: &str,
+        host: Option<Host>,
+    ) -> Result<()> {
+        if let Some(record) = db::get_pod(&self.db.lock().unwrap(), repo, name)? {
+            self.validate_pod_scope(&record, repo, host)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_pod_scope(
+        &self,
+        record: &db::PodRecord,
+        repo: &Path,
+        host: Option<Host>,
+    ) -> Result<()> {
+        let selected = crate::enter::determine_host(repo, host)?;
+        let stored: Host = serde_json::from_str(&record.host)?;
+        if !matches_host(&selected, &stored) {
+            return Err(anyhow::anyhow!("pod '{}' is bound to {stored}; the selected host is {selected}. Choose another pod name for a different host", record.name));
+        }
+        if !record.manifest.is_empty() {
+            let manifest: Manifest = serde_json::from_str(&record.manifest)?;
+            manifest.validate(&crate::pod_metadata::repo_name(repo)?, &record.name)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn client_id(&self, repo: &Path) -> Result<String> {
+        let key = format!("client:{}", repo.display());
+        let conn = self.db.lock().unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO db_meta(key, value) VALUES (?, ?)",
+            rusqlite::params![key, SharedGitServerState::generate_token()],
+        )?;
+        Ok(
+            conn.query_row("SELECT value FROM db_meta WHERE key = ?", [key], |row| {
+                row.get(0)
+            })?,
+        )
+    }
+
+    pub(super) fn client_route(
+        &self,
+        repo: &Path,
+        name: &str,
+    ) -> Result<crate::pod_metadata::ClientRoute> {
+        let record = db::get_pod(&self.db.lock().unwrap(), repo, name)?
+            .context("pod is not known locally")?;
+        let id = self.client_id(repo)?;
+        let primary = if record.manifest.is_empty() {
+            true
+        } else {
+            let manifest: Manifest = serde_json::from_str(&record.manifest)?;
+            manifest.primary_client == id
+        };
+        Ok(crate::pod_metadata::ClientRoute {
+            id,
+            name: crate::pod_metadata::client_name(repo)?,
+            token: if record.git_token.is_empty() {
+                record.token
+            } else {
+                record.git_token
+            },
+            primary,
+        })
+    }
+
+    pub(super) fn save_pod_metadata(
+        &self,
+        id: db::PodId,
+        container: &str,
+        manifest: &Manifest,
+        git_token: &str,
+    ) -> Result<()> {
+        let record = db::get_pod_by_id_internal(&self.db.lock().unwrap(), id)?
+            .context("pod record disappeared")?;
+        let host = serde_json::from_str(&record.host)?;
+        crate::pod_metadata::claim_refs(Path::new(&record.repo_path), &host, manifest)?;
+        self.db.lock().unwrap().execute(
+            "UPDATE pods SET manifest = ?, container_id = ?, git_token = ? WHERE id = ?",
+            rusqlite::params![
+                serde_json::to_string(manifest)?,
+                container,
+                git_token,
+                i64::from(id)
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub(super) async fn import_pod(
+        &self,
+        repo: &Path,
+        host: &Host,
+        container: &str,
+        expected_name: &str,
+    ) -> Result<()> {
+        let executor = self.host_executor_async(host).await?;
+        let (manifest, mut container_id) = executor.read_manifest(container).await?;
+        if !manifest.compose_config.is_empty() && manifest.initialized {
+            let connection = self.connections.get_or_create_host(host)?;
+            let project = crate::compose::Project::from_manifest(
+                &manifest,
+                host,
+                self.engine_cli_socket(&connection)?.as_deref(),
+            )?;
+            container_id = project
+                .one_service_container_async(&manifest.agent_service)
+                .await?;
+        }
+        let repo_name = crate::pod_metadata::repo_name(repo)?;
+        let name = PodName::new(manifest.pod_name.clone()).map_err(anyhow::Error::msg)?;
+        manifest.validate(&repo_name, expected_name)?;
+        crate::pod_metadata::claim_refs(repo, host, &manifest)?;
+        let replaced = {
+            let mut conn = self.db.lock().unwrap();
+            let tx = conn.transaction()?;
+            let existing = db::get_pod(&tx, repo, &name.0)?;
+            if let Some(existing) = existing.as_ref() {
+                let existing_host: Host = serde_json::from_str(&existing.host)?;
+                if existing_host != *host {
+                    return Err(anyhow::anyhow!(
+                        "pod '{}' is already bound to a different host in this checkout",
+                        name.0
+                    ));
+                }
+                if existing.token == manifest.token
+                    && existing.container_id == container_id
+                    && existing.status == db::PodStatus::Ready
+                {
+                    return Ok(());
+                }
+            }
+            let config = serde_json::to_string(&manifest.devcontainer)?;
+            let local_env = super::serialize_local_env(&manifest.local_env);
+            let replaced = existing
+                .as_ref()
+                .is_some_and(|record| record.token != manifest.token);
+            let id = match existing {
+                Some(record) => record.id,
+                None => db::create_pod_with_compose(
+                    &tx,
+                    repo,
+                    &name.0,
+                    host,
+                    &manifest.token,
+                    &manifest.image,
+                    &config,
+                    &manifest.agent_service,
+                    &manifest.compose_config,
+                    &local_env,
+                )?,
+            };
+            let git_token = SharedGitServerState::generate_token();
+            tx.execute(
+                "UPDATE pods SET token = ?, git_token = ?, image = ?, devcontainer_json = ?,
+             agent_service = ?, compose_config = ?, local_env = ?, manifest = ?,
+             container_id = ?, created_at = ?, claude_config_copied = 0 WHERE id = ?",
+                rusqlite::params![
+                    manifest.token,
+                    git_token,
+                    manifest.image,
+                    config,
+                    manifest.agent_service,
+                    manifest.compose_config,
+                    local_env,
+                    serde_json::to_string(&manifest)?,
+                    container_id,
+                    manifest.created_at,
+                    i64::from(id)
+                ],
+            )?;
+            db::update_pod_status(
+                &tx,
+                id,
+                if manifest.initialized {
+                    db::PodStatus::Ready
+                } else {
+                    db::PodStatus::Initializing
+                },
+            )?;
+            tx.commit()?;
+            replaced
+        };
+        if replaced {
+            self.connections.remove_pod(repo, &name.0);
+            self.cleanup_codex_runtime_async(repo, &name.0).await;
+        }
+        self.container_ids
+            .lock()
+            .unwrap()
+            .ids
+            .insert((repo.to_path_buf(), name.0.clone()), container_id);
+        self.emit_status_changed(repo, &name.0);
+        Ok(())
+    }
+
+    pub(super) fn sync_inventory(
+        &self,
+        repo: &Path,
+        host: &Host,
+    ) -> Result<HashMap<String, PodBackendInfo>> {
+        let executor = self.host_executor(host)?;
+        let mut inventory = executor.list_by_repo(repo)?;
+        for (name, info) in &mut inventory {
+            if matches!(host, Host::Kubernetes { .. }) {
+                continue;
+            }
+            let lifecycle = self.lifecycle_locks.for_pod(repo, name);
+            let Ok(_lease) = lifecycle.lease.clone().try_lock_owned() else {
+                continue;
+            };
+            crate::async_runtime::block_on(self.import_pod(repo, host, &info.container_id, name))
+                .with_context(|| format!("importing pod '{name}'"))?;
+            let record = db::get_pod(&self.db.lock().unwrap(), repo, name)?
+                .context("imported pod missing")?;
+            if !record.compose_config.is_empty() {
+                info.container_id = record.container_id;
+                info.status = if record.status == db::PodStatus::Initializing {
+                    crate::daemon::protocol::PodStatus::Starting
+                } else {
+                    executor.status(&info.container_id)?
+                };
+            }
+        }
+        Ok(inventory)
+    }
+}

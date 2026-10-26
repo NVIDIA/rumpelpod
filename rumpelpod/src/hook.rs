@@ -54,8 +54,6 @@ pub fn claude_notify_state() -> Result<()> {
     Ok(())
 }
 
-const ZERO_OID: &str = "0000000000000000000000000000000000000000";
-
 /// Read stdin lines in the git hook format: `oldvalue newvalue refname`.
 fn read_ref_updates() -> Result<Vec<(String, String, String)>> {
     let stdin = std::io::stdin();
@@ -76,15 +74,6 @@ fn read_ref_updates() -> Result<Vec<(String, String, String)>> {
 }
 
 // Host disconnects are routine; automatic sync must not interrupt local work.
-fn run_git(args: &[&str], skip_lfs_pre_push: bool) {
-    let mut command = Command::new("git");
-    command.args(args);
-    if skip_lfs_pre_push {
-        command.env("GIT_LFS_SKIP_PUSH", "1");
-    }
-    let _ = command.output();
-}
-
 // -- Pod repo hooks ----------------------------------------------------------
 
 /// Pod reference-transaction: push branch updates to the host repo.
@@ -93,69 +82,21 @@ pub fn reference_transaction(cmd: &ReferenceTransactionCommand) -> Result<()> {
     if cmd.state != "committed" {
         return Ok(());
     }
-
-    // Read pod name for the primary branch shortcut.
-    let pod_name = Command::new("git")
-        .args(["config", "rumpelpod.pod-name"])
-        .success()
-        .ok()
-        .map(|out| String::from_utf8_lossy(&out).trim().to_string());
-
-    for (oldvalue, newvalue, refname) in read_ref_updates()? {
-        let branch = match refname.strip_prefix("refs/heads/") {
-            Some(b) => b,
-            None => continue,
-        };
-
-        let skip_lfs_pre_push = if newvalue != ZERO_OID && oldvalue == ZERO_OID {
-            match crate::git::prepare_lfs_for_new_ref(Path::new("."), "rumpelpod", &newvalue) {
-                Ok(skip) => skip,
-                Err(_) => continue,
-            }
-        } else {
-            false
-        };
-
-        if newvalue == ZERO_OID {
-            run_git(&["push", "rumpelpod", "--delete", branch, "--quiet"], false);
-        } else {
-            run_git(
-                &["push", "rumpelpod", branch, "--force", "--quiet"],
-                skip_lfs_pre_push,
-            );
-        }
-
-        // Push the primary branch shortcut (refs/rumpelpod/<pod>) so
-        // the host sees a clean rumpelpod/<pod> remote ref.  git push
-        // with multiple push refspecs only uses the first match, so
-        // the hook must push the shortcut explicitly.
-        if pod_name.as_deref() == Some(branch) {
-            if newvalue == ZERO_OID {
-                run_git(
-                    &[
-                        "push",
-                        "rumpelpod",
-                        "--delete",
-                        &format!("refs/rumpelpod/{branch}"),
-                        "--quiet",
-                    ],
-                    false,
-                );
-            } else {
-                run_git(
-                    &[
-                        "push",
-                        "rumpelpod",
-                        &format!("{newvalue}:refs/rumpelpod/{branch}"),
-                        "--force",
-                        "--quiet",
-                    ],
-                    skip_lfs_pre_push,
-                );
-            }
-        }
+    let updates = read_ref_updates()?;
+    crate::pod_clients::refresh_aliases(Path::new("."), &updates)?;
+    if !updates
+        .iter()
+        .any(|(_, _, name)| name.starts_with("refs/heads/"))
+    {
+        return Ok(());
     }
-
+    let pod = Command::new("git")
+        .args(["config", "rumpelpod.pod-name"])
+        .success()?;
+    let pod = String::from_utf8(pod)?;
+    if let Err(error) = crate::pod_clients::sync(Path::new("."), pod.trim(), None) {
+        eprintln!("pod commit sync failed: {error:#}");
+    }
     Ok(())
 }
 

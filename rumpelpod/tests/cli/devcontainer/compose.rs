@@ -39,6 +39,62 @@ fn require_local_compose() -> bool {
     }
 }
 
+#[test]
+fn compose_multi_client_uses_creation_snapshot_after_import() {
+    if !require_local_compose() {
+        return;
+    }
+    let a = TestRepo::new();
+    let b = TestRepo::new();
+    let a_home = TestHome::new();
+    let b_home = TestHome::new();
+    let _executor = ExecutorResources::setup(&a_home);
+    b_home.link_local_bin("docker");
+    let a_daemon = TestDaemon::start(&a_home);
+    let b_daemon = TestDaemon::start(&b_home);
+    write_compose_devcontainer(&a, r#"["sleep", "infinity"]"#, "", "", "");
+    let name = a.path().file_name().unwrap().to_str().unwrap();
+    for (repo, client_name) in [(&a, "laptop"), (&b, "desktop")] {
+        fs::write(
+            repo.path().join(".rumpelpod.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "repoName": name, "clientName": client_name,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    pod_command(&a, &a_daemon)
+        .args(["enter", "--create", "test", "--", "touch", "/tmp/original"])
+        .success()
+        .unwrap();
+    pod_command(&b, &b_daemon)
+        .args(["list", "--sync"])
+        .success()
+        .unwrap();
+    pod_command(&b, &b_daemon)
+        .args(["enter", "test", "--", "test", "-f", "/tmp/original"])
+        .success()
+        .unwrap();
+    pod_command(&b, &b_daemon)
+        .args(["stop", "--wait", "test"])
+        .success()
+        .unwrap();
+    pod_command(&b, &b_daemon)
+        .args(["enter", "test", "--", "test", "-f", "/tmp/original"])
+        .success()
+        .unwrap();
+    pod_command(&b, &b_daemon)
+        .args(["delete", "--wait", "test"])
+        .success()
+        .unwrap();
+    let listed = pod_command(&a, &a_daemon)
+        .args(["list", "--sync"])
+        .success()
+        .unwrap();
+    assert!(String::from_utf8(listed).unwrap().contains("gone"));
+}
+
 fn write_compose_devcontainer(
     repo: &TestRepo,
     agent_command: &str,

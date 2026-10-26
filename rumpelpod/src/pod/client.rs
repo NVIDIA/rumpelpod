@@ -374,17 +374,25 @@ impl PodClient {
 
     /// POST /git/push -- push every local branch to the rumpelpod
     /// remote, so a fresh fork can fetch them via `host`.
-    pub fn git_push(&self) -> Result<()> {
-        crate::async_runtime::block_on(self.git_push_async())
+    pub async fn make_primary(&self, id: &str) -> Result<()> {
+        let _: serde_json::Value = self
+            .post("/clients/primary", &PrimaryClientRequest { id: id.into() })
+            .await?;
+        Ok(())
     }
 
-    pub async fn git_push_async(&self) -> Result<()> {
+    pub fn git_push(&self, client_id: &str) -> Result<()> {
+        crate::async_runtime::block_on(self.git_push_async(client_id))
+    }
+
+    pub async fn git_push_async(&self, client_id: &str) -> Result<()> {
         let base = &self.url;
         let token = &self.token;
         let url = format!("{base}/git/push");
         let response = self
             .client
             .post(&url)
+            .header("X-Rumpelpod-Client", client_id)
             .header("Authorization", format!("Bearer {token}"))
             .send()
             .await

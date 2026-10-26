@@ -13,9 +13,14 @@ pub fn connect(cmd: &ConnectCommand) -> Result<()> {
     let socket_path = daemon::socket_path()?;
     let client = DaemonClient::new_unix(&socket_path);
 
-    client.connect_pod(ConnectPodRequest {
+    let request = ConnectPodRequest {
         pod_name: cmd.name.clone(),
         repo_path,
         client_context: ClientContext::current(),
-    })
+    };
+    if cmd.make_primary {
+        client.make_primary(request)
+    } else {
+        client.connect_pod(request)
+    }
 }

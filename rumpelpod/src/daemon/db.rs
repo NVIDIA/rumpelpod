@@ -81,6 +81,9 @@ pub struct PodRecord {
     pub host: String,
     pub status: PodStatus,
     pub token: String,
+    pub git_token: String,
+    pub container_id: String,
+    pub manifest: String,
     /// Final image tag passed to create_container. Stored so a fork can
     /// reuse the exact same image without re-resolving devcontainer.json
     /// (which may have changed on the host since pod creation).
@@ -126,6 +129,9 @@ const SCHEMA_SQL: &str = indoc! {"
         claude_config_copied INTEGER NOT NULL DEFAULT 0,
         agent_processing INTEGER NOT NULL DEFAULT 0,
         token TEXT NOT NULL,
+        git_token TEXT NOT NULL DEFAULT '',
+        container_id TEXT NOT NULL DEFAULT '',
+        manifest TEXT NOT NULL DEFAULT '',
         image TEXT NOT NULL,
         devcontainer_json TEXT NOT NULL,
         agent_service TEXT NOT NULL,
@@ -418,6 +424,9 @@ fn row_to_pod_record(row: &rusqlite::Row) -> rusqlite::Result<PodRecord> {
         created_at: row.get(11)?,
         updated_at: row.get(12)?,
         agent_processing: row.get(13)?,
+        git_token: row.get(14)?,
+        container_id: row.get(15)?,
+        manifest: row.get(16)?,
     })
 }
 
@@ -427,7 +436,7 @@ pub fn get_pod(conn: &Connection, repo_path: &Path, name: &str) -> Result<Option
 
     let mut stmt = conn
         .prepare(
-            "SELECT id, repo_path, name, host, status, token, image, devcontainer_json, agent_service, compose_config, local_env, created_at, updated_at, agent_processing
+            "SELECT id, repo_path, name, host, status, token, image, devcontainer_json, agent_service, compose_config, local_env, created_at, updated_at, agent_processing, git_token, container_id, manifest
              FROM pods WHERE repo_path = ? AND name = ?",
         )
         .context("failed to prepare query")?;
@@ -443,11 +452,10 @@ pub fn get_pod(conn: &Connection, repo_path: &Path, name: &str) -> Result<Option
 }
 
 /// Get a pod by ID.
-#[cfg(test)]
-pub fn get_pod_by_id(conn: &Connection, id: PodId) -> Result<Option<PodRecord>> {
+pub fn get_pod_by_id_internal(conn: &Connection, id: PodId) -> Result<Option<PodRecord>> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, repo_path, name, host, status, token, image, devcontainer_json, agent_service, compose_config, local_env, created_at, updated_at, agent_processing
+            "SELECT id, repo_path, name, host, status, token, image, devcontainer_json, agent_service, compose_config, local_env, created_at, updated_at, agent_processing, git_token, container_id, manifest
              FROM pods WHERE id = ?",
         )
         .context("failed to prepare query")?;
@@ -466,8 +474,8 @@ pub fn get_pod_by_id(conn: &Connection, id: PodId) -> Result<Option<PodRecord>> 
 pub fn get_pod_by_token(conn: &Connection, token: &str) -> Result<Option<PodRecord>> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, repo_path, name, host, status, token, image, devcontainer_json, agent_service, compose_config, local_env, created_at, updated_at, agent_processing
-             FROM pods WHERE token = ?",
+            "SELECT id, repo_path, name, host, status, token, image, devcontainer_json, agent_service, compose_config, local_env, created_at, updated_at, agent_processing, git_token, container_id, manifest
+             FROM pods WHERE git_token = ?1 OR (git_token = '' AND token = ?1)",
         )
         .context("failed to prepare query")?;
 
@@ -502,7 +510,7 @@ pub fn record_agent_activity(
 pub fn list_pods_by_status(conn: &Connection, status: PodStatus) -> Result<Vec<PodRecord>> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, repo_path, name, host, status, token, image, devcontainer_json, agent_service, compose_config, local_env, created_at, updated_at, agent_processing
+            "SELECT id, repo_path, name, host, status, token, image, devcontainer_json, agent_service, compose_config, local_env, created_at, updated_at, agent_processing, git_token, container_id, manifest
              FROM pods WHERE status = ?
              ORDER BY repo_path ASC, name ASC",
         )
@@ -526,7 +534,7 @@ pub fn list_pods(conn: &Connection, repo_path: &Path) -> Result<Vec<PodRecord>> 
 
     let mut stmt = conn
         .prepare(
-            "SELECT id, repo_path, name, host, status, token, image, devcontainer_json, agent_service, compose_config, local_env, created_at, updated_at, agent_processing
+            "SELECT id, repo_path, name, host, status, token, image, devcontainer_json, agent_service, compose_config, local_env, created_at, updated_at, agent_processing, git_token, container_id, manifest
              FROM pods WHERE repo_path = ?
              ORDER BY name ASC",
         )
@@ -548,7 +556,7 @@ pub fn list_pods(conn: &Connection, repo_path: &Path) -> Result<Vec<PodRecord>> 
 pub fn list_all_pods(conn: &Connection) -> Result<Vec<PodRecord>> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, repo_path, name, host, status, token, image, devcontainer_json, agent_service, compose_config, local_env, created_at, updated_at, agent_processing
+            "SELECT id, repo_path, name, host, status, token, image, devcontainer_json, agent_service, compose_config, local_env, created_at, updated_at, agent_processing, git_token, container_id, manifest
              FROM pods
              ORDER BY repo_path ASC, name ASC",
         )

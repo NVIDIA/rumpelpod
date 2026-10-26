@@ -1,0 +1,211 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use nix::fcntl::{Flock, FlockArg};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::config::load_json_config;
+use crate::daemon::protocol::PodName;
+use crate::devcontainer::DevContainer;
+use crate::executor::PodId;
+use crate::CommandExt;
+
+pub const LABEL_REPO: &str = "dev.rumpelpod.repo_name";
+pub const LABEL_SCHEMA: &str = "dev.rumpelpod.schema";
+pub const MANIFEST_PATH: &str = "/opt/rumpelpod/manifest.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClientRoute {
+    pub id: String,
+    pub name: String,
+    pub token: String,
+    pub primary: bool,
+}
+
+pub fn client_name(path: &Path) -> Result<String> {
+    let name = match load_json_config(path)?.client_name {
+        Some(name) => name,
+        None => nix::unistd::gethostname()?
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("hostname is not UTF-8; set clientName"))?
+            .split('.')
+            .next()
+            .context("empty hostname")?
+            .to_string(),
+    };
+    if name.is_empty()
+        || name.contains(['@', '/'])
+        || !git2::Reference::is_valid_name(&format!("refs/host/{name}"))
+    {
+        return Err(anyhow::anyhow!("invalid clientName {name:?}"));
+    }
+    Ok(name)
+}
+
+pub fn repo_name(path: &Path) -> Result<String> {
+    let name = match load_json_config(path)?.repo_name {
+        Some(name) => name,
+        None => path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .context("repository needs a UTF-8 directory name or an explicit repoName")?
+            .to_string(),
+    };
+    if name.is_empty()
+        || name.trim() != name
+        || name.contains(['/', '\\'])
+        || name.chars().any(char::is_control)
+    {
+        return Err(anyhow::anyhow!("invalid repoName {name:?}"));
+    }
+    Ok(name)
+}
+
+pub fn pod_id(pod: &PodName, path: &Path) -> Result<PodId> {
+    let name = repo_name(path)?;
+    Ok(crate::executor::pod_id_for(pod, &name))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Manifest {
+    pub initialized: bool,
+    pub schema: u32,
+    pub repo_name: String,
+    pub pod_name: String,
+    pub instance: String,
+    pub created_at: String,
+    pub creator_version: String,
+    pub source_repo_path: PathBuf,
+    pub image: String,
+    pub raw_devcontainer: String,
+    pub devcontainer: DevContainer,
+    pub workspace: PathBuf,
+    pub local_env: HashMap<String, String>,
+    pub token: String,
+    pub agent_service: String,
+    pub compose_config: String,
+    pub compose_project: String,
+    pub compose_override: String,
+    pub primary_client: String,
+}
+
+pub fn mark_initialized() -> Result<()> {
+    let bytes = match fs::read(MANIFEST_PATH) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut manifest: Manifest = serde_json::from_slice(&bytes)?;
+    manifest.initialized = true;
+    let mut file = tempfile::NamedTempFile::new_in("/opt/rumpelpod")?;
+    file.write_all(&serde_json::to_vec(&manifest)?)?;
+    file.as_file().sync_all()?;
+    file.persist(MANIFEST_PATH)?;
+    Ok(())
+}
+
+#[derive(Serialize, Deserialize)]
+struct RefOwner {
+    repo_name: String,
+    host: crate::config::Host,
+    instance: String,
+}
+
+fn ref_owner_path(repo: &Path, pod: &str) -> Result<PathBuf> {
+    let output = std::process::Command::new("git")
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .current_dir(repo)
+        .success()?;
+    let common = PathBuf::from(String::from_utf8(output)?.trim());
+    let directory = common.join("rumpelpod-ref-owners");
+    fs::create_dir_all(&directory)?;
+    Ok(directory.join(pod))
+}
+
+pub fn claim_refs(repo: &Path, host: &crate::config::Host, manifest: &Manifest) -> Result<()> {
+    let path = ref_owner_path(repo, &manifest.pod_name)?;
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path.with_extension("lock"))?;
+    let _lock = Flock::lock(lock, FlockArg::LockExclusive).map_err(|(_, error)| error)?;
+    match fs::read(&path) {
+        Ok(bytes) => {
+            let owner: RefOwner = serde_json::from_slice(&bytes)?;
+            if owner.instance != manifest.instance
+                && (owner.repo_name != manifest.repo_name || owner.host != *host)
+            {
+                return Err(anyhow::anyhow!("pod '{}' refs already belong to another repository namespace or host; choose another pod name or independent clone", manifest.pod_name));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let owner = RefOwner {
+        repo_name: manifest.repo_name.clone(),
+        host: host.clone(),
+        instance: manifest.instance.clone(),
+    };
+    let mut file =
+        tempfile::NamedTempFile::new_in(path.parent().context("missing ref owner directory")?)?;
+    file.write_all(&serde_json::to_vec(&owner)?)?;
+    file.persist(path)?;
+    Ok(())
+}
+
+pub fn owns_refs(repo: &Path, pod: &str, instance: &str) -> Result<bool> {
+    match fs::read(ref_owner_path(repo, pod)?) {
+        Ok(bytes) => Ok(serde_json::from_slice::<RefOwner>(&bytes)?.instance == instance),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub fn clean_owned_refs(
+    repo: &Path,
+    pod: &str,
+    instance: &str,
+    clean: impl FnOnce(),
+) -> Result<()> {
+    let path = ref_owner_path(repo, pod)?;
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path.with_extension("lock"))?;
+    let _lock = Flock::lock(file, FlockArg::LockExclusive).map_err(|(_, error)| error)?;
+    if owns_refs(repo, pod, instance)? {
+        clean();
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+impl Manifest {
+    pub fn validate(&self, repo: &str, pod: &str) -> Result<()> {
+        if self.schema != 1 {
+            return Err(anyhow::anyhow!(
+                "unsupported pod metadata schema {}",
+                self.schema
+            ));
+        }
+        if self.repo_name != repo || self.pod_name != pod {
+            return Err(anyhow::anyhow!(
+                "pod metadata does not match requested repository and name"
+            ));
+        }
+        let instance = hex::encode(Sha256::digest(self.token.as_bytes()));
+        if self.token.is_empty() || self.instance != instance[..32] {
+            return Err(anyhow::anyhow!("invalid pod instance metadata"));
+        }
+        Ok(())
+    }
+}
