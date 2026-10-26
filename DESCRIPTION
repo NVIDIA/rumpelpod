@@ -1,0 +1,10 @@
+Share pods without slowing connected clients
+
+Use checkout directory names, with a repoName override, to let clients
+on the same Docker engine discover a shared pod namespace. Keep creation
+configuration with each pod so another checkout can reconnect without
+reinterpreting its current devcontainer settings.
+
+Specify discovery timing, local cache boundaries, multiple Git routes,
+agent initialization, and lifecycle races so sharing does not depend on
+the creating client's database or disrupt an existing connection.

@@ -1,0 +1,351 @@
+# Shared pods across checkouts
+
+Proposal: make the Docker host authoritative for pod identity and creation
+metadata, and keep each client daemon's database as a cache plus local connection
+state. A checkout discovers an unknown pod on demand. Commands using an already
+connected pod keep their existing path without another remote request.
+
+Two checkouts named `widget` on the same Docker engine share the same pod
+namespace, even when their parent directories, machines, or Git remotes differ.
+They can both attach to the same running workspace and agent sessions. Connecting
+does not clone over that workspace, rebuild its image, or rerun creation hooks.
+
+## Repository identity
+
+Add `repoName` to `.rumpelpod.json`:
+
+```json
+{
+  "repoName": "widget",
+  "host": "ssh://build-machine"
+}
+```
+
+When absent, use the basename of the repository root returned by the existing
+Git root discovery. Thus `/home/alice/widget` and `/work/bob/widget` match;
+`widget-other` can join them by setting `repoName` to `widget`. Git worktrees
+with different directory names need the same explicit override.
+
+Keep this setting in `.rumpelpod.json`: repository discovery must work before
+loading or resolving a devcontainer, including when that file is missing or
+broken in the attaching checkout. Do not use the devcontainer's display name,
+image name, branch, remote URL, or creation configuration as identity.
+
+Compare names exactly and case-sensitively. Reject empty names, non-UTF-8
+basenames, path separators, control characters, and leading/trailing whitespace;
+require an explicit valid override when the default is invalid. Sanitization is
+only for the readable portion of Docker resource names. Include a hash of the
+full, length-delimited `(repoName, podName)` pair in those names, and check the
+full labels on lookup so truncation or a hash collision cannot adopt another pod.
+
+The shared key is `(Docker engine, repoName, podName)`. The engine supplies the
+namespace; its SSH address is not embedded in the resource name. Different SSH
+aliases reaching the same engine therefore discover the same pod. Different
+Docker sockets, rootless stores, and Docker versus Podman are different stores.
+Two unrelated repos named `widget` intentionally collide unless one overrides
+`repoName`; a remote-URL heuristic must not silently change that rule.
+
+Changing `repoName` changes which namespace that checkout selects; it does not
+rename pods. Resolve the selected host and name locally before checking a cached
+connection. An explicit host override must be honored on warm commands too.
+Keep host transport reuse keyed by the existing host connection key; no remote
+host-identity check is added to a warm command. Host alias deduplication within
+one daemon is optional and must not be necessary for correctness.
+
+## Discovery and the connection path
+
+Introduce a common resolver used by enter, Claude, Codex, exec, cp, connect,
+ports, stop, delete, recreate, and fork. Give it an explicit policy such as
+`ExistingOnly`, `StartExisting`, or `CreateIfMissing`, so a missing pod never
+implicitly grants permission to create one.
+
+| Situation | Action |
+| --- | --- |
+| Matching prepared connection is alive | Return it from local state. No discovery, inspect, metadata read, or new health request. |
+| Local record exists, connection is cold | Reuse the normal reconnect inspection to validate the instance and load missing metadata. |
+| Pod is unknown locally | Inspect its deterministic name on the selected engine; validate labels and import metadata before connecting. |
+| Explicit create with no matching pod | Discover first, then create only after confirmed absence and creation authorization. |
+| `rumpel list` | Refresh the selected engine's inventory by repository label, including stopped containers, and merge with cached state. |
+| `rumpel list --offline` | Return cached inventory without contacting the host. |
+| Background UI polling or completion | Use cached inventory. An explicit refresh requests discovery. |
+| Existing connection fails | Invalidate that route and rediscover on the recovery path. Do not replay an execution that might already have run. |
+
+Keep the existing cached daemon list mode for callers that need it; make normal
+CLI listing request inventory refresh. The current `--sync` can retain its
+additional ref synchronization behavior. Listing must resolve the configured
+host even when there are no local pod records. Never enumerate other hosts or
+open a connection to every pod just to list them.
+
+For single-container Docker pods, named lookup needs one inspect, followed by a
+metadata read only when importing or changing instances. Inventory uses a
+label-filtered container list and a batched inspect if necessary. List metadata
+can remain lazy until first attachment. No polling loop or Docker event watcher
+is needed for correctness: pods created elsewhere appear on the next list or
+named cache miss, not spontaneously in a cached view.
+
+Only an explicit backend not-found result means absence. Unreachable hosts,
+authorization errors, invalid metadata, unsupported schema versions, and
+incomplete creation are errors, not invitations to create. A successful list
+can mark missing instances gone; a failed list leaves cached inventory stale
+and reports the failure instead of removing records.
+
+Restructure the current creation confirmation flow. Today
+`confirm_pod_creation` lists before `launch_pod`, and launch reads the local
+devcontainer before reaching the daemon. Resolve the named pod and host first;
+only a confirmed absence enters configuration loading and the creation prompt.
+Return the imported record from resolution so confirmation and launch do not
+repeat the same discovery. Concurrent creation after that check may still fail.
+
+Extend existing prepared-connection requests with the locally resolved scope;
+do not insert a separate daemon RPC ahead of a prepared hit. The performance
+contract is **zero additional network exchanges for an already connected pod**,
+including exchanges to Docker, SSH, or the pod server. Adding fields to an
+existing request or event greeting is allowed.
+
+## Metadata that travels with the pod
+
+Use small Docker labels as an index:
+
+- `dev.rumpelpod.schema`: metadata schema version.
+- `dev.rumpelpod.repo_name`: full logical repository name.
+- `dev.rumpelpod.name`: full logical pod name.
+- `dev.rumpelpod.instance`: fresh random identifier for each creation.
+- `dev.rumpelpod.role`: primary container, Compose anchor, or sidecar.
+
+Store the detailed snapshot outside the checkout, under a reserved directory
+such as `/opt/rumpelpod/state`. It must be pod-specific, not baked into a shared
+image. Reserve both the label prefix and state directory against user runArgs
+and mounts. Large config blobs and tokens do not belong in labels.
+
+| State | Contents and authority |
+| --- | --- |
+| Immutable creation manifest | Schema, names, instance ID, creation time, creator version, source checkout path for diagnostics, source commit and Git identity, image reference and resolved image ID. |
+| Configuration snapshot | Exact raw devcontainer JSON/JSONC bytes and source location; resolved launch configuration, selected user and workspace path, mounts, environment substitutions actually used, ports, lifecycle commands, and relevant rumpelpod creation options. |
+| Compose snapshot | Original Compose inputs and rendered model, project and service names, exact image identities, and resources belonging to this instance. |
+| Private bootstrap state | Pod API bearer token and required secret launch values, separate from ordinary inspect output. |
+| Mutable pod state | Initialization status, lifecycle completion, agent configuration initialization, primary Git client, and client registrations. |
+| Local client state | Checkout bindings, connection endpoints, transport handles, forwarded local ports, SSH sockets, local agent proxies, and inventory freshness. |
+
+Raw configuration alone is insufficient: `${localWorkspaceFolder}`, local
+environment interpolation, default image selection, and relative paths may
+resolve differently on B. Persist the resolved settings consumed by runtime
+code. Preserve original text for inspection; reconnect must not reinterpret
+that text against B's path or environment. Values resolved only at first setup
+(for example user environment probing) go into persisted runtime state.
+
+Configuration can contain secrets. Protect the snapshot and token using the
+existing container-user/root access model, keep sensitive values out of logs
+and default metadata output, and never copy the entire invoking environment.
+Clients with Docker execution access are already within the pod's trust
+boundary. The namespace is a discovery convention, not an authorization policy.
+
+Write the manifest and bootstrap state before initial setup, using temporary
+files and atomic rename. A single-container launch becomes create, install
+state, then start/setup; mark setup complete durably before announcing readiness.
+Persist the setup outcome as well, so every attaching client sees a failure
+instead of the first event subscriber consuming it for everyone else.
+Read state through the Docker archive/copy mechanism when importing, so stopped
+pods can be discovered without starting them. Running pods can return the same
+descriptor in their existing setup/event greeting. Validate the manifest's
+instance and names against labels before accepting it.
+
+The pod owns the API token; a second client reads and caches it rather than
+generating a replacement. Every creation/recreation gets a new instance ID and
+token. Forks preserve the source configuration snapshot but receive new identity,
+tokens, lifecycle state, and client registrations.
+
+Reconnect, server restart, and agent launch consume stored runtime settings.
+Neither A editing its devcontainer nor B having another devcontainer changes an
+existing pod. In particular, replace both the non-Compose reconnect path that
+reloads the host config and pod startup's workspace-based configuration loading.
+Recreate deliberately loads the invoking checkout's current configuration;
+fork defaults to the source snapshot. Historical inputs describe creation,
+but do not guarantee that deleted bind sources or build contexts can be rebuilt.
+
+Expose a read-only `rumpel inspect <pod>` view with creation provenance and raw
+versus resolved configuration, with an explicit option for sensitive values.
+
+## Local storage and shared state
+
+Split the current `(repo_path, name)` database record into a cached remote
+instance and local checkout bindings. A binding connects a canonical checkout
+path to the selected host, repository namespace, and remote instance. Two
+checkouts using the same daemon should share its underlying pod connection
+where the host key matches, while retaining separate Git routes and ports.
+
+Lifecycle locks within a daemon should use remote identity, not checkout path.
+Persist the actual Docker container ID, and target that immutable ID after
+resolution. Verify instance labels when recovering a stale record; never stop
+or delete a replacement container through an old name-based handle. Events
+invalidate only the connection generation they belong to.
+
+The local database must not decide whether shared setup has run. In particular,
+`claude_config_copied` cannot remain authoritative per client: B's empty database
+must not cause it to overwrite A's credentials or conversation state. Serialize
+initialize-if-absent for agent files inside the pod, persist completion there,
+and return it in the existing greeting. Reuse existing agent processes and
+sessions; local Claude/Codex frontends and proxies remain client-owned. Updating
+shared credentials is an explicit action, not a side effect of attaching.
+
+## Git and SSH with several clients
+
+Discovery alone does not make current connections shareable. `tunnel.rs` binds
+one recorded loopback port, and `/gateway/refresh` replaces the global Git and
+SSH route. Starting the current reconnect sequence from B would compete with A.
+The Git HTTP server also maps a pod token to exactly one checkout, which is
+ambiguous when one daemon serves two bindings to the same pod.
+
+Give each checkout binding a persistent client ID and its own Git route token.
+Use a fresh session generation on reconnect, so an old disconnect cannot remove
+a newer route. Register the client ID, tunnel address, and route token with the
+pod during cold attachment. Each reverse tunnel owns its own port/discovery
+record. Separate the shared pod API token from tokens that authorize access to
+one client's Git checkout; change Git HTTP routing accordingly.
+
+Put the stable loopback Git gateway in the pod server. It forwards each Git
+operation over a selected registered route, so attaching B does not rewrite
+shared Git configuration or take A's listening port. Start this server before
+repository setup; accept initial client registration before setup needs Git.
+Serialize server bootstrap with a pod-local process lock so two cold clients
+cannot start competing servers or setup jobs.
+
+Recommended synchronization policy:
+
+- The creator starts as the primary client. `host` fetches and the default SSH
+  agent use that client's route. Attaching another client does not change the
+  primary or merge the clients' host branches.
+- Automatic pod-branch synchronization sends changes to every registered,
+  connected checkout, using the existing restricted `refs/rumpelpod/*`
+  namespaces. A failure on A does not prevent synchronization to B. Track and
+  report failures per client, retry on route recovery, and catch up a newly
+  attached client. Never overwrite either checkout's working tree or normal
+  branches. The pod remains the source of its own branch history.
+- Keep synchronization acknowledgements and remote-tracking refs per client;
+  A receiving a commit cannot mark B synchronized. Catch-up reconciles the
+  complete pod-owned ref set, including branches deleted while a client was
+  offline, without touching another pod's refs.
+- Pin each complete Git operation, including advertisement and subsequent
+  upload-pack/receive-pack exchanges, to one route generation. A primary change
+  affects new operations; loss of the selected route fails the current one.
+  Never retry a partially completed receive-pack against another client.
+  Fanout requires separate Git pushes
+  per destination, including LFS/submodule handling; it cannot duplicate a
+  negotiated Git HTTP byte stream to arbitrary repositories.
+- When the primary is offline, the pod and B's agents remain usable and B still
+  receives commits. `host` fetch and default SSH forwarding report that the
+  primary is unavailable. A proposed `rumpel connect <pod> --make-primary`
+  explicitly selects the invoking checkout; do not silently switch branch or
+  credential sources on disconnect. Publish primary changes to every client
+  over existing event streams.
+- Operations such as merge, review, and fork that need refs on the invoking
+  checkout explicitly synchronize to that binding and wait for that result.
+  Offline clients do not block an operation on B. Shared `rumpelpod` fetches
+  use the primary's view; there is no implicit union of divergent checkouts.
+
+Persist registrations and the primary ID, but treat tunnel addresses and sockets
+as live session state. On pod restart, registrations are offline until clients
+reattach. Reestablishing a route queues catch-up without changing the primary.
+Provide explicit removal of a stale registration; keep synchronization status
+separate from execution connectivity, so A being offline does not mark B's
+otherwise usable connection broken.
+
+This supports simultaneous attachment, including after A disconnects. It does
+not isolate concurrent edits in a shared workspace or create separate identities
+for agents sharing one home directory. Use distinct pods for that isolation.
+
+## Creation races and lifecycle operations
+
+Docker's unique deterministic container name arbitrates single-container
+creation. Discover before building, then let create fail on a name conflict.
+The loser reports that another client created the pod and can retry attachment.
+It must not delete or reinitialize the winner. Failed cleanup uses only resource
+IDs belonging to the loser's own instance. No distributed lock service or
+cross-client build coordination is needed.
+
+A container whose manifest is absent or whose setup is incomplete is visible
+as initializing/broken, not absent. Another client may wait on the existing
+setup stream or return a clear error; it must not run creation hooks itself.
+Recovery of abandoned initialization can be explicit rather than automatic.
+
+Compose needs a reservation before any services are created because a project
+name alone does not make two concurrent `compose up` operations exclusive.
+Use a small stopped anchor container with the deterministic pod name, labels,
+and metadata. Its successful creation reserves the name; services carry its
+instance label. List/import resolves the anchor to the agent service and
+validates that service's instance. Keep the anchor until all service cleanup
+has succeeded. Shared state is mounted into the agent from a per-instance
+volume; the anchor exposes the same metadata for stopped imports. Compose
+reconnect and stop/delete use the stored model, not B's files. The anchor is a
+Compose resource, not a new host-wide service.
+
+Derive the Compose project name and all rumpelpod-owned service, network, and
+volume names from the instance ID. Only the anchor has the deterministic logical
+name. A stale `compose down` must therefore address only the old instance, even
+if a replacement appeared after label validation. Reject fixed `container_name`
+or owned-resource names that defeat this isolation; explicitly external
+resources remain user-managed and must not be deleted by pod cleanup. Target
+the anchor itself by its captured immutable Docker ID.
+
+Stop/delete/recreate affect all attached clients. Normal stream closure
+invalidates their prepared connections; reconnect inspects the remote instance.
+A stale client can fail during concurrent lifecycle changes. Preserve data by
+failing on instance mismatches and conflicting operations rather than trying
+to merge lifecycle actions. Do not add a warm-path inspection to prevent this
+exceptional race. Deleting shared resources cannot clean refs in an offline
+checkout immediately; reconcile those local caches when it next refreshes.
+
+The first implementation targets Docker engines, local and SSH. Keep repository
+identity and descriptors backend-independent, but explicitly reject discovery
+of unsupported backend/schema combinations rather than claiming Kubernetes or
+Podman support before their reservation and metadata paths are verified. No
+legacy path-based pod adoption or database migration is required for this change.
+
+## Implementation and validation
+
+Implement in this order, with integration tests at each step:
+
+1. Add repository scope and immutable instance descriptors in `config.rs`,
+   `executor/mod.rs`, `executor/engine.rs`, `daemon/protocol.rs`, and `daemon/db.rs`.
+   Store creation metadata and consume it consistently even for one client.
+2. Separate pod API credentials from checkout Git credentials; make reverse
+   tunnels and Git/SSH routing support multiple registered clients. Move agent
+   initialization authority into the pod and decouple connection readiness from
+   the primary client's availability.
+3. Add the common discovery/import path and route CLI confirmation through it.
+   Preserve `prepared_connection`, `exec_connection`, and existing agent fast
+   paths. Add fresh CLI inventory without changing cached UI reads.
+4. Cover stop, delete, fork, recreate, and Compose reservations, and expose
+   inspection and primary-client selection. Update user documentation to explain
+   namespace collisions and Git routing.
+
+The main integration fixture uses two separate checkouts named alike, two homes
+and databases, and one Docker host. Also test two checkout bindings served by
+the same daemon, since that exposes token-routing and connection ownership bugs.
+
+Required cases include:
+
+- B lists, connects, enters, runs Claude/Codex, copies files, and receives pod
+  commits without A's database, with A still attached and with A offline.
+- Same basename matches across paths; an override joins differently named
+  directories; different names and different engines stay separate. Long names
+  that share a sanitized prefix do not collide. Cover host overrides on warm
+  commands and multiple SSH aliases without requiring alias deduplication.
+- B has missing, invalid, or changed devcontainer configuration and different
+  environment values. Running, stopped, and restarted pods retain creation-time
+  user, workspace, mounts, lifecycle configuration, and agent state.
+- Default list discovers new pods after a previous list; offline/cached reads
+  do not contact Docker. Failed discovery never creates, deletes, or forgets a pod.
+- A and B attach simultaneously, keep distinct tunnels, and synchronize refs to
+  the intended checkout. Primary loss and explicit transfer have the specified
+  Git/SSH behavior. Reconnecting an old session cannot unregister its replacement.
+- Two creators collide safely; incomplete metadata is never adopted as ready;
+  a stale delete cannot remove a newly recreated instance. Exercise both plain
+  containers and Compose anchors, including failed cleanup.
+- Instrument executor/transport calls after readiness: repeated enter, exec,
+  cp, Claude, and Codex prepared paths issue no discovery/inspect/metadata/probe
+  calls beyond their current work. Test RPC/exchange counts, not just timings.
+
+Run tests through `cargo pipeline`: the prescribed smoke filters first, then
+feature filters, then the full pipeline for binary changes. Repeat new
+integration cases with `--retries 0` and report counts and durations. This patch
+only records the design; it does not change runtime behavior.
