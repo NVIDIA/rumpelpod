@@ -45,6 +45,25 @@ Docker sockets, rootless stores, and Docker versus Podman are different stores.
 Two unrelated repos named `widget` intentionally collide unless one overrides
 `repoName`; a remote-URL heuristic must not silently change that rule.
 
+Pod names are shared within that namespace, not owned by the client that chose
+them. If A creates `fix-login`, B's normal request for `fix-login` connects to
+that pod. B must choose another name for a separate workspace. An explicit
+create-only operation fails if the name is already taken, and simultaneous
+creators rely on Docker name uniqueness rather than creating client-specific
+duplicates. Never automatically append a client hostname to a pod name.
+
+Different Docker engines can each contain `widget/fix-login`; local lookups
+must include the selected engine and must not pick whichever record appears
+first. The existing local `refs/rumpelpod/<branch>@<pod>` namespace cannot hold
+both instances safely. Guard ownership of that ref namespace in the actual
+Git ref store, including shared worktrees. Reject a registration from any
+different logical scope that would claim it, whether the engine or `repoName`
+differs. Recreating the same logical pod transfers ownership to the new instance
+and fences the previous instance's route tokens. Until scope-qualified pod refs
+are designed, use a distinct pod name or independent clone for conflicting
+scopes. Sharing several clients of the same logical pod does not have this
+ambiguity.
+
 Changing `repoName` changes which namespace that checkout selects; it does not
 rename pods. Resolve the selected host and name locally before checking a cached
 connection. An explicit host override must be honored on warm commands too.
@@ -82,6 +101,16 @@ label-filtered container list and a batched inspect if necessary. List metadata
 can remain lazy until first attachment. No polling loop or Docker event watcher
 is needed for correctness: pods created elsewhere appear on the next list or
 named cache miss, not spontaneously in a cached view.
+
+Every explicit list refresh checks the inventory, even if this daemon has
+already listed that engine. Do not use the current warmed-host optimization
+for that request. Do not retain negative name lookups across user requests:
+if B previously found no `fix-login`, a later `enter fix-login` must discover
+the pod that A created meanwhile. An explicit refresh can coalesce concurrent
+requests, but a previously completed list is not evidence of current absence.
+Discovery imports metadata; it does not fetch Git branches, start agents, or
+register every listed pod for commit synchronization. Those happen on attach
+or through an explicit ref-sync request.
 
 Only an explicit backend not-found result means absence. Unreachable hosts,
 authorization errors, invalid metadata, unsupported schema versions, and
@@ -195,6 +224,76 @@ SSH route. Starting the current reconnect sequence from B would compete with A.
 The Git HTTP server also maps a pod token to exactly one checkout, which is
 ambiguous when one daemon serves two bindings to the same pod.
 
+Default each client's readable name to its short machine hostname. Add a
+`clientName` override to `.rumpelpod.json` for two checkouts on the same machine
+or machines with the same hostname:
+
+```json
+{
+  "repoName": "widget",
+  "clientName": "thinkpad-work",
+  "host": "ssh://build-machine"
+}
+```
+
+`host` still selects the Docker host; `clientName` names the invoking checkout.
+Keep a generated persistent checkout ID in local state, outside tracked config,
+so a reconnect can be distinguished from a different checkout claiming the same
+name. A name collision fails with instructions to set `clientName`; it never
+replaces an existing registration. Validate names for use in Git remote names
+and ref suffixes, rejecting ambiguous separators such as `@` and `/`. Renaming
+a registration is explicit and must not leave the old name pointing at another
+checkout. Do not silently rename an existing registration after hostname drift.
+
+Use the existing `<branch>@<source>` convention for fetched client branches:
+
+| Git remote | Fetched ref shorthand for its main branch |
+| --- | --- |
+| `host@thinkpad` | `host/main@thinkpad` |
+| `host@macbook` | `host/main@macbook` |
+| `host` | `host/main`, from the selected primary client |
+
+For example, `host@thinkpad` uses the fetch refspec
+`+refs/heads/*:refs/host/*@thinkpad`. Register each client's HEAD similarly
+as `host/HEAD@thinkpad`. Each remote reaches one checkout; no Git server needs
+to combine object stores or advertise a union of clients' branches. Preserve
+the existing `rumpelpod/<branch>@<pod>` naming for pod branches.
+
+Qualified refs live under `refs/host/`, while the default remote continues to
+use `refs/remotes/host/`. Git resolves both through the agreed `host/...`
+shorthand, but the namespaces do not overlap for fetch or prune. In particular,
+`git fetch --prune host` cannot delete another client's qualified refs. These
+custom qualified refs need explicit enumeration in rumpel's ref views; ordinary
+`git branch -r` only lists the conventional remote-tracking namespace.
+Registration must not overwrite user-defined remotes. Reserve `@` for source
+qualification in the default remote's advertised branch view: branches whose
+names contain `@` remain accessible through the qualified client remote, but
+are not advertised by `host`. Explicitly requesting such a branch from `host`
+returns an error directing the user to the qualified remote. This avoids a
+real branch named `main@macbook` shadowing the generated shorthand, including
+when that branch is created after client registration.
+
+The creator starts as the primary client. `git fetch host main` fetches that
+client's main branch, and ordinary `git fetch host` maintains its unqualified
+tracking refs. Explicit `git fetch host@macbook` maintains the qualified refs
+regardless of which client is primary. Attachment never changes the primary.
+If its route is offline or the requested branch is missing, fail clearly rather
+than choosing another client's same-named branch.
+
+`rumpel connect <pod> --make-primary` selects the invoking checkout. Serialize
+this change with fetches updating unqualified refs so an old in-flight fetch
+cannot publish the previous client's branches afterward. Enforce this inside
+Git, using a managed transport/helper to record the operation's primary
+generation and a reference-transaction guard to reject stale updates. An HTTP
+gateway mutex alone is insufficient because Git updates refs after the network
+exchange. Cover user-invoked fetch and prune as well as daemon-managed fetches;
+this adds local coordination, not another remote discovery request.
+Clear the previous primary's unqualified tracking refs and refresh from the
+selected client before
+reporting success; preserve all qualified refs. A failed refresh leaves those
+unqualified refs unavailable, with an explicit error, rather than displaying
+stale branches as the new primary's. Persist the primary selection in the pod.
+
 Give each checkout binding a persistent client ID and its own Git route token.
 Use a fresh session generation on reconnect, so an old disconnect cannot remove
 a newer route. Register the client ID, tunnel address, and route token with the
@@ -202,14 +301,15 @@ pod during cold attachment. Each reverse tunnel owns its own port/discovery
 record. Separate the shared pod API token from tokens that authorize access to
 one client's Git checkout; change Git HTTP routing accordingly.
 
-Put the stable loopback Git gateway in the pod server. It forwards each Git
-operation over a selected registered route, so attaching B does not rewrite
-shared Git configuration or take A's listening port. Start this server before
-repository setup; accept initial client registration before setup needs Git.
+Put the stable loopback Git gateway in the pod server. It exposes separate
+routes for registered clients and a default route for `host`. Attaching B adds
+its qualified remote without changing A's remote or taking A's listening port.
+Start this server before repository setup; accept initial client registration
+before setup needs Git.
 Serialize server bootstrap with a pod-local process lock so two cold clients
 cannot start competing servers or setup jobs.
 
-Recommended synchronization policy:
+Synchronization policy:
 
 - The creator starts as the primary client. `host` fetches and the default SSH
   agent use that client's route. Attaching another client does not change the
@@ -228,12 +328,12 @@ Recommended synchronization policy:
   upload-pack/receive-pack exchanges, to one route generation. A primary change
   affects new operations; loss of the selected route fails the current one.
   Never retry a partially completed receive-pack against another client.
-  Fanout requires separate Git pushes
-  per destination, including LFS/submodule handling; it cannot duplicate a
-  negotiated Git HTTP byte stream to arbitrary repositories.
+  Fanout requires separate Git pushes per destination, including LFS/submodule
+  handling; it cannot duplicate a negotiated Git HTTP byte stream to arbitrary
+  repositories.
 - When the primary is offline, the pod and B's agents remain usable and B still
   receives commits. `host` fetch and default SSH forwarding report that the
-  primary is unavailable. A proposed `rumpel connect <pod> --make-primary`
+  primary is unavailable. `rumpel connect <pod> --make-primary`
   explicitly selects the invoking checkout; do not silently switch branch or
   credential sources on disconnect. Publish primary changes to every client
   over existing event streams.
@@ -335,9 +435,18 @@ Required cases include:
   user, workspace, mounts, lifecycle configuration, and agent state.
 - Default list discovers new pods after a previous list; offline/cached reads
   do not contact Docker. Failed discovery never creates, deletes, or forgets a pod.
+  A previous not-found lookup does not hide a pod created by another client.
+  Listing alone does not subscribe that checkout to automatic commit sync.
 - A and B attach simultaneously, keep distinct tunnels, and synchronize refs to
   the intended checkout. Primary loss and explicit transfer have the specified
   Git/SSH behavior. Reconnecting an old session cannot unregister its replacement.
+- Hostname defaults and `clientName` overrides produce distinct qualified refs.
+  A different checkout cannot claim an existing client's name. `git fetch host
+  main` keeps selecting the creator until an explicit primary change; switching
+  removes stale unqualified refs without affecting qualified refs. Cover a
+  switch during an active fetch, fetch/prune from the default and qualified
+  remotes, and branches containing `@` before and after registration. Verify
+  that stale-generation ref transactions fail after a primary switch.
 - Two creators collide safely; incomplete metadata is never adopted as ready;
   a stale delete cannot remove a newly recreated instance. Exercise both plain
   containers and Compose anchors, including failed cleanup.

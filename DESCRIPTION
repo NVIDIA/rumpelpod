@@ -8,3 +8,7 @@ reinterpreting its current devcontainer settings.
 Specify discovery timing, local cache boundaries, multiple Git routes,
 agent initialization, and lifecycle races so sharing does not depend on
 the creating client's database or disrupt an existing connection.
+
+Qualify client branches by hostname, with a clientName override, while
+keeping host tied to an explicitly selected primary checkout. Fetches
+remain predictable as other clients connect and disconnect.
