@@ -42,14 +42,18 @@ fn multi_client_default_namespace_and_same_daemon_bindings() {
         r#"{"clientName":"laptop"}"#,
     )
     .unwrap();
-    fs::write(b.join(".rumpelpod.json"), r#"{"clientName":"desktop"}"#).unwrap();
+    fs::write(
+        b.join(".rumpelpod.json"),
+        r#"{"clientName":"desktop","host":"ssh://unavailable.invalid"}"#,
+    )
+    .unwrap();
     pod_command(&a, &daemon)
         .args(["enter", "--create", "test", "--", "touch", "/tmp/original"])
         .success()
         .unwrap();
     pod_command(&a, &daemon)
         .current_dir(&b)
-        .args(["list", "--sync"])
+        .args(["list", "--sync", "--host", "localhost"])
         .success()
         .unwrap();
     pod_command(&a, &daemon)
