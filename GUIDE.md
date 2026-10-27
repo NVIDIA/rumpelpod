@@ -368,6 +368,8 @@ Takeover replaces the visible host branch snapshot, including deleted branches.
 The previous owner continues to receive pod commits. Reconnecting it does not
 reclaim ownership. Delivery failures are reported per checkout and retried on
 reconnection. A successful commit does not mean every checkout received it.
+If a submodule was not initialized when a checkout connected, initialize it and reconnect
+before its branches can sync.
 
 The pod keeps its creation-time devcontainer configuration. Changes in either
 checkout do not change its workspace path, user, or lifecycle configuration;

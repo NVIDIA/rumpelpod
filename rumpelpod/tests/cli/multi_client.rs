@@ -728,17 +728,6 @@ fn multi_client_submodule_lfs_and_deleted_branches_catch_up() {
         .current_dir(b.path())
         .success()
         .unwrap();
-    Command::new("git")
-        .args([
-            "-c",
-            "protocol.file.allow=always",
-            "submodule",
-            "update",
-            "--init",
-        ])
-        .current_dir(b.path())
-        .success()
-        .unwrap();
     let a_home = TestHome::new();
     let b_home = TestHome::new();
     let _executor = ExecutorResources::setup(&a_home);
@@ -785,6 +774,31 @@ fn multi_client_submodule_lfs_and_deleted_branches_catch_up() {
         .args(["list", "--sync"])
         .success()
         .unwrap();
+    pod_command(&b, &b_daemon)
+        .args(["enter", "test", "--", "true"])
+        .success()
+        .unwrap();
+    Command::new("git")
+        .args([
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--init",
+        ])
+        .current_dir(b.path())
+        .success()
+        .unwrap();
+    // A new directory must not start receiving writes under an assumed store
+    // identity. Reconnect registers its actual common Git directory first.
+    let pending = pod_command(&b, &b_daemon)
+        .args(["list", "--sync"])
+        .output()
+        .unwrap();
+    assert!(!pending.status.success());
+    assert!(String::from_utf8_lossy(&pending.stderr).contains("reconnect"));
+    b_daemon.kill();
+    let mut b_daemon = TestDaemon::start(&b_home);
     pod_command(&b, &b_daemon)
         .args(["enter", "test", "--", "true"])
         .success()
@@ -890,6 +904,22 @@ fn multi_client_submodule_lfs_and_deleted_branches_catch_up() {
             .unwrap();
         assert_ne!(String::from_utf8(head).unwrap().trim(), "reconnect");
     }
+    let forbidden = pod_command(&b, &b_daemon)
+        .args([
+            "enter",
+            "test",
+            "--",
+            "git",
+            "-C",
+            "child",
+            "push",
+            "rumpelpod",
+            "HEAD:refs/rumpelpod/another-pod",
+        ])
+        .output()
+        .unwrap();
+    assert!(!forbidden.status.success());
+    assert!(String::from_utf8_lossy(&forbidden.stderr).contains("cannot push"));
     // Explicit takeover updates submodule sources as well as the root source.
     let before = pod_command(&b, &b_daemon)
         .args([

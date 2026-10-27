@@ -3844,7 +3844,10 @@ fn gateway_reconnect_push() {
         .expect("docker exec git commit failed");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "offline commit failed: {stderr}");
-    assert!(stderr.is_empty(), "offline push should be quiet: {stderr}");
+    assert!(
+        stderr.contains("Pod commit delivery failed:"),
+        "offline delivery failure should be reported: {stderr}"
+    );
 
     let rev_output = Command::new("docker")
         .args([

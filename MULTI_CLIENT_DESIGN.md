@@ -307,6 +307,9 @@ Failures identify the destination and leave commits usable. Reconnection retries
 missed work. Local branches and working files in recipients remain untouched.
 Commands such as merge request synchronization to their invoking checkout when
 they need it. There is no separate fetch command to maintain secondary clients.
+A submodule missing from a checkout at registration has a disabled delivery route. After
+initializing it, reconnect to register its actual destination store. Host access
+hooks are installed in initialized submodule stores as well as the root store.
 
 A local Git ref ownership record binds a pod name to an engine, repository
 namespace, and immutable instance. The Git HTTP backend holds the corresponding

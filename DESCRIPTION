@@ -19,3 +19,6 @@ independently on reconnect.
 Hold ref ownership through Git backend completion to prevent stale
 pushes from racing pod replacement. Preserve ownership across worktrees
 and refresh per-instance port state when a replacement is imported.
+
+Require a known destination store before submodule delivery can start,
+and apply the same ref access checks to submodules as to the root repo.

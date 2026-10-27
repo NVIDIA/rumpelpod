@@ -212,12 +212,21 @@ fn register_submodules_locked(
     for submodule in crate::gateway::detect_submodules(repo) {
         let mut route = request.clone();
         route.base_url = format!("{}/submodules/{}", request.base_url, submodule.displaypath);
-        route.client.store_id = request
-            .client
-            .submodule_stores
-            .get(&submodule.displaypath)
-            .cloned()
-            .unwrap_or_else(|| request.client.id.clone());
+        let Some(store) = request.client.submodule_stores.get(&submodule.displaypath) else {
+            let remote = format!("rumpelpod-client-{}", request.client.id);
+            let path = repo.join(&submodule.displaypath);
+            git_config(&path, &format!("remote.{remote}.url"), "PUSH_DISABLED")?;
+            git_config(
+                &path,
+                &format!("remote.{remote}.rumpelpod-unavailable"),
+                &format!(
+                    "Initialize submodule '{}' in this checkout and reconnect.",
+                    submodule.displaypath
+                ),
+            )?;
+            continue;
+        };
+        route.client.store_id.clone_from(store);
         register_locked(&repo.join(&submodule.displaypath), pod, &route)?;
     }
     if is_primary(&request.client)? {
@@ -248,6 +257,7 @@ fn register_locked(repo: &Path, pod: &str, request: &RegisterClientRequest) -> R
     )?;
     git_config(repo, &format!("http.{url}.followRedirects"), "false")?;
     git_config(repo, &format!("remote.{remote}.url"), &url)?;
+    git_config(repo, &format!("remote.{remote}.rumpelpod-unavailable"), "")?;
     git_config(repo, &format!("remote.{remote}.rumpelpod-client"), id)?;
     git_config(
         repo,
@@ -716,6 +726,24 @@ pub fn sync(repo: &Path, pod: &str, client_id: Option<&str>) -> Result<()> {
 }
 
 fn sync_target(repo: &Path, pod: &str, remote: &str) -> Result<()> {
+    let unavailable = Command::new("git")
+        .args([
+            "config",
+            "--get",
+            &format!("remote.{remote}.rumpelpod-unavailable"),
+        ])
+        .current_dir(repo)
+        .output()?;
+    match unavailable.status.code() {
+        Some(0) => {
+            let reason = String::from_utf8(unavailable.stdout)?;
+            if !reason.trim().is_empty() {
+                return Err(anyhow::anyhow!("{}", reason.trim()));
+            }
+        }
+        Some(1) => {}
+        _ => return Err(anyhow::anyhow!("Reading delivery availability failed.")),
+    }
     let git_dir =
         fs::canonicalize(config_path(repo)?.context("pod repository is not initialized")?)?;
     let output = Command::new("git")

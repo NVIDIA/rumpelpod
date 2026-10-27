@@ -207,6 +207,14 @@ pub async fn setup_gateway(repo_path: &Path) -> Result<()> {
 /// not baked into the image via COPY (it references a host-side binary
 /// that does not exist inside the container).
 pub fn install_host_hooks(repo_path: &Path) -> Result<()> {
+    install_host_hooks_in_repo(repo_path)?;
+    for submodule in detect_submodules(repo_path) {
+        install_host_hooks_in_repo(&repo_path.join(submodule.displaypath))?;
+    }
+    Ok(())
+}
+
+fn install_host_hooks_in_repo(repo_path: &Path) -> Result<()> {
     if !is_git_repo(repo_path) {
         return Ok(());
     }
