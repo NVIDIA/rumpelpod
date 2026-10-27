@@ -36,6 +36,7 @@ mod hub;
 pub(crate) mod image;
 mod image_cmd;
 mod initialize;
+mod inspect_cmd;
 mod k8s;
 mod list;
 mod llm;
@@ -191,6 +192,9 @@ pub fn run() -> Result<u8> {
         }
         Command::Connect(ref cmd) => {
             connect_cmd::connect(cmd)?;
+        }
+        Command::Inspect(ref cmd) => {
+            inspect_cmd::inspect(cmd)?;
         }
         Command::Fork(ref cmd) => {
             fork::fork(cmd)?;

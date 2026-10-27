@@ -110,6 +110,7 @@ pub fn setup_git_impl(req: &GitSetupRequest) -> Result<()> {
     let repo_path = &req.repo_path;
     let pod_name = &req.pod_name;
     let token = &req.token;
+    let head_ref = crate::pod_metadata::host_head_ref(token);
     let push_refspec = format!("+refs/heads/*:refs/rumpelpod/*@{pod_name}");
     let repo_url = &req.url;
 
@@ -148,14 +149,14 @@ pub fn setup_git_impl(req: &GitSetupRequest) -> Result<()> {
         ])
         .current_dir(repo_path)
         .success()?;
-    // Also fetch refs/rumpelpod/host-head so we can resolve host/HEAD
+    // A token-scoped HEAD observation keeps worktrees from racing each other.
     // even when the host is in detached-HEAD state.
     Command::new("git")
         .args([
             "config",
             "--add",
             "remote.host.fetch",
-            "+refs/rumpelpod/host-head:refs/remotes/host/HEAD",
+            &format!("+{head_ref}:refs/remotes/host/HEAD"),
         ])
         .current_dir(repo_path)
         .success()?;
@@ -921,6 +922,7 @@ fn configure_submodule(
     pod_name: &str,
     is_first_entry: bool,
 ) -> Result<()> {
+    let head_ref = crate::pod_metadata::host_head_ref(token);
     let sub_path = container_repo_path.join(&sub.displaypath);
     let displaypath = &sub.displaypath;
     let sub_url = format!("{base_url}/submodules/{displaypath}/rumpelpod.git");
@@ -960,7 +962,7 @@ fn configure_submodule(
             "config",
             "--add",
             "remote.host.fetch",
-            "+refs/rumpelpod/host-head:refs/remotes/host/HEAD",
+            &format!("+{head_ref}:refs/remotes/host/HEAD"),
         ])
         .current_dir(&sub_path)
         .success()?;

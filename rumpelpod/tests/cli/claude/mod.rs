@@ -15,6 +15,7 @@ mod fork;
 mod host_session;
 mod install;
 mod lifecycle;
+mod multi_client;
 mod reauth;
 mod reconnect;
 mod smoke;

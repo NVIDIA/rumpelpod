@@ -84,12 +84,13 @@ pub struct PodRecord {
     pub git_token: String,
     pub container_id: String,
     pub manifest: String,
+    pub repo_name: String,
     /// Final image tag passed to create_container. Stored so a fork can
     /// reuse the exact same image without re-resolving devcontainer.json
     /// (which may have changed on the host since pod creation).
     pub image: String,
-    /// Raw devcontainer.json source captured at pod creation. Forks parse
-    /// this for mounts/ports/user instead of re-reading the host file.
+    /// Resolved devcontainer configuration captured at pod creation. Forks
+    /// use these values rather than re-reading the current checkout config.
     pub devcontainer_json: String,
     /// Empty for single-container pods; otherwise the Compose agent service.
     pub agent_service: String,
@@ -132,6 +133,7 @@ const SCHEMA_SQL: &str = indoc! {"
         git_token TEXT NOT NULL DEFAULT '',
         container_id TEXT NOT NULL DEFAULT '',
         manifest TEXT NOT NULL DEFAULT '',
+        repo_name TEXT NOT NULL DEFAULT '',
         image TEXT NOT NULL,
         devcontainer_json TEXT NOT NULL,
         agent_service TEXT NOT NULL,
@@ -175,6 +177,10 @@ const PRE_ACTIVITY_SCHEMA_HASH: &str =
 const PRE_ACTIVITY_MIGRATION_SQL: &str = indoc! {"
     ALTER TABLE pods
         ADD COLUMN agent_processing INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE pods ADD COLUMN git_token TEXT NOT NULL DEFAULT '';
+    ALTER TABLE pods ADD COLUMN container_id TEXT NOT NULL DEFAULT '';
+    ALTER TABLE pods ADD COLUMN manifest TEXT NOT NULL DEFAULT '';
+    ALTER TABLE pods ADD COLUMN repo_name TEXT NOT NULL DEFAULT '';
 "};
 
 const PRE_COMPOSE_MIGRATION_SQL: &str = indoc! {"
@@ -186,6 +192,10 @@ const PRE_COMPOSE_MIGRATION_SQL: &str = indoc! {"
         ADD COLUMN service TEXT NOT NULL DEFAULT '';
     ALTER TABLE pods
         ADD COLUMN agent_processing INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE pods ADD COLUMN git_token TEXT NOT NULL DEFAULT '';
+    ALTER TABLE pods ADD COLUMN container_id TEXT NOT NULL DEFAULT '';
+    ALTER TABLE pods ADD COLUMN manifest TEXT NOT NULL DEFAULT '';
+    ALTER TABLE pods ADD COLUMN repo_name TEXT NOT NULL DEFAULT '';
 "};
 
 fn get_schema_hash() -> String {
@@ -363,8 +373,8 @@ pub fn create_pod_with_compose(
     conn.execute(
         "INSERT INTO pods
             (repo_path, name, host, status, token, image, devcontainer_json,
-             agent_service, compose_config, local_env, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             agent_service, compose_config, local_env, created_at, updated_at, repo_name)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         rusqlite::params![
             repo_path_str,
             name,
@@ -377,7 +387,8 @@ pub fn create_pod_with_compose(
             compose_config,
             local_env,
             now,
-            now
+            now,
+            crate::pod_metadata::repo_name(repo_path)?,
         ],
     )
     .context("failed to insert pod")?;
@@ -427,6 +438,7 @@ fn row_to_pod_record(row: &rusqlite::Row) -> rusqlite::Result<PodRecord> {
         git_token: row.get(14)?,
         container_id: row.get(15)?,
         manifest: row.get(16)?,
+        repo_name: row.get(17)?,
     })
 }
 
@@ -436,7 +448,7 @@ pub fn get_pod(conn: &Connection, repo_path: &Path, name: &str) -> Result<Option
 
     let mut stmt = conn
         .prepare(
-            "SELECT id, repo_path, name, host, status, token, image, devcontainer_json, agent_service, compose_config, local_env, created_at, updated_at, agent_processing, git_token, container_id, manifest
+            "SELECT id, repo_path, name, host, status, token, image, devcontainer_json, agent_service, compose_config, local_env, created_at, updated_at, agent_processing, git_token, container_id, manifest, repo_name
              FROM pods WHERE repo_path = ? AND name = ?",
         )
         .context("failed to prepare query")?;
@@ -455,7 +467,7 @@ pub fn get_pod(conn: &Connection, repo_path: &Path, name: &str) -> Result<Option
 pub fn get_pod_by_id_internal(conn: &Connection, id: PodId) -> Result<Option<PodRecord>> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, repo_path, name, host, status, token, image, devcontainer_json, agent_service, compose_config, local_env, created_at, updated_at, agent_processing, git_token, container_id, manifest
+            "SELECT id, repo_path, name, host, status, token, image, devcontainer_json, agent_service, compose_config, local_env, created_at, updated_at, agent_processing, git_token, container_id, manifest, repo_name
              FROM pods WHERE id = ?",
         )
         .context("failed to prepare query")?;
@@ -474,7 +486,7 @@ pub fn get_pod_by_id_internal(conn: &Connection, id: PodId) -> Result<Option<Pod
 pub fn get_pod_by_token(conn: &Connection, token: &str) -> Result<Option<PodRecord>> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, repo_path, name, host, status, token, image, devcontainer_json, agent_service, compose_config, local_env, created_at, updated_at, agent_processing, git_token, container_id, manifest
+            "SELECT id, repo_path, name, host, status, token, image, devcontainer_json, agent_service, compose_config, local_env, created_at, updated_at, agent_processing, git_token, container_id, manifest, repo_name
              FROM pods WHERE git_token = ?1 OR (git_token = '' AND token = ?1)",
         )
         .context("failed to prepare query")?;
@@ -510,7 +522,7 @@ pub fn record_agent_activity(
 pub fn list_pods_by_status(conn: &Connection, status: PodStatus) -> Result<Vec<PodRecord>> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, repo_path, name, host, status, token, image, devcontainer_json, agent_service, compose_config, local_env, created_at, updated_at, agent_processing, git_token, container_id, manifest
+            "SELECT id, repo_path, name, host, status, token, image, devcontainer_json, agent_service, compose_config, local_env, created_at, updated_at, agent_processing, git_token, container_id, manifest, repo_name
              FROM pods WHERE status = ?
              ORDER BY repo_path ASC, name ASC",
         )
@@ -534,7 +546,7 @@ pub fn list_pods(conn: &Connection, repo_path: &Path) -> Result<Vec<PodRecord>> 
 
     let mut stmt = conn
         .prepare(
-            "SELECT id, repo_path, name, host, status, token, image, devcontainer_json, agent_service, compose_config, local_env, created_at, updated_at, agent_processing, git_token, container_id, manifest
+            "SELECT id, repo_path, name, host, status, token, image, devcontainer_json, agent_service, compose_config, local_env, created_at, updated_at, agent_processing, git_token, container_id, manifest, repo_name
              FROM pods WHERE repo_path = ?
              ORDER BY name ASC",
         )
@@ -556,7 +568,7 @@ pub fn list_pods(conn: &Connection, repo_path: &Path) -> Result<Vec<PodRecord>> 
 pub fn list_all_pods(conn: &Connection) -> Result<Vec<PodRecord>> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, repo_path, name, host, status, token, image, devcontainer_json, agent_service, compose_config, local_env, created_at, updated_at, agent_processing, git_token, container_id, manifest
+            "SELECT id, repo_path, name, host, status, token, image, devcontainer_json, agent_service, compose_config, local_env, created_at, updated_at, agent_processing, git_token, container_id, manifest, repo_name
              FROM pods
              ORDER BY repo_path ASC, name ASC",
         )

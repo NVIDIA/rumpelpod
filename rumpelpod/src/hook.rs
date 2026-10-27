@@ -95,7 +95,7 @@ pub fn reference_transaction(cmd: &ReferenceTransactionCommand) -> Result<()> {
         .success()?;
     let pod = String::from_utf8(pod)?;
     if let Err(error) = crate::pod_clients::sync(Path::new("."), pod.trim(), None) {
-        eprintln!("pod commit sync failed: {error:#}");
+        log::debug!("pod commit sync failed: {error:#}");
     }
     Ok(())
 }

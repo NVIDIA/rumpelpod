@@ -61,10 +61,15 @@ impl DaemonServer {
         repo: &Path,
         host: Option<Host>,
     ) -> Result<()> {
-        let selected = crate::enter::determine_host(repo, host)?;
-        let stored: Host = serde_json::from_str(&record.host)?;
-        if !matches_host(&selected, &stored) {
-            return Err(anyhow::anyhow!("pod '{}' is bound to {stored}; the selected host is {selected}. Choose another pod name for a different host", record.name));
+        if let Some(selected) = host {
+            let stored: Host = serde_json::from_str(&record.host)?;
+            if !matches_host(&selected, &stored) {
+                return Err(anyhow::anyhow!("pod '{}' is bound to {stored}; the explicit host is {selected}. Choose another pod name for a different host", record.name));
+            }
+        }
+        if !record.repo_name.is_empty() && record.repo_name != crate::pod_metadata::repo_name(repo)?
+        {
+            return Err(anyhow::anyhow!("pod '{}' belongs to repository namespace '{}'; select that namespace or choose another pod name", record.name, record.repo_name));
         }
         if !record.manifest.is_empty() {
             let manifest: Manifest = serde_json::from_str(&record.manifest)?;
@@ -74,17 +79,7 @@ impl DaemonServer {
     }
 
     pub(super) fn client_id(&self, repo: &Path) -> Result<String> {
-        let key = format!("client:{}", repo.display());
-        let conn = self.db.lock().unwrap();
-        conn.execute(
-            "INSERT OR IGNORE INTO db_meta(key, value) VALUES (?, ?)",
-            rusqlite::params![key, SharedGitServerState::generate_token()],
-        )?;
-        Ok(
-            conn.query_row("SELECT value FROM db_meta WHERE key = ?", [key], |row| {
-                row.get(0)
-            })?,
-        )
+        Ok(crate::pod_metadata::client_identity(repo, false)?.id)
     }
 
     pub(super) fn client_route(
@@ -94,7 +89,8 @@ impl DaemonServer {
     ) -> Result<crate::pod_metadata::ClientRoute> {
         let record = db::get_pod(&self.db.lock().unwrap(), repo, name)?
             .context("pod is not known locally")?;
-        let id = self.client_id(repo)?;
+        let identity = crate::pod_metadata::client_identity(repo, true)?;
+        let id = identity.id;
         let primary = if record.manifest.is_empty() {
             true
         } else {
@@ -110,6 +106,7 @@ impl DaemonServer {
                 record.git_token
             },
             primary,
+            generation: identity.generation,
         })
     }
 
@@ -159,6 +156,12 @@ impl DaemonServer {
         let repo_name = crate::pod_metadata::repo_name(repo)?;
         let name = PodName::new(manifest.pod_name.clone()).map_err(anyhow::Error::msg)?;
         manifest.validate(&repo_name, expected_name)?;
+        let previous = db::get_pod(&self.db.lock().unwrap(), repo, &name.0)?;
+        if let Some(previous) = previous.as_ref() {
+            if !previous.repo_name.is_empty() && previous.repo_name != manifest.repo_name {
+                return Err(anyhow::anyhow!("pod name '{}' is already bound to another repository namespace in this checkout", name.0));
+            }
+        }
         crate::pod_metadata::claim_refs(repo, host, &manifest)?;
         let replaced = {
             let mut conn = self.db.lock().unwrap();
@@ -172,10 +175,18 @@ impl DaemonServer {
                         name.0
                     ));
                 }
-                if existing.token == manifest.token
-                    && existing.container_id == container_id
-                    && existing.status == db::PodStatus::Ready
-                {
+                if existing.token == manifest.token && existing.container_id == container_id {
+                    if existing.status == db::PodStatus::Initializing && manifest.initialized {
+                        db::update_pod_status(&tx, existing.id, db::PodStatus::Ready)?;
+                        tx.execute(
+                            "UPDATE pods SET manifest = ? WHERE id = ?",
+                            rusqlite::params![
+                                serde_json::to_string(&manifest)?,
+                                i64::from(existing.id)
+                            ],
+                        )?;
+                    }
+                    tx.commit()?;
                     return Ok(());
                 }
             }
@@ -258,8 +269,16 @@ impl DaemonServer {
             let Ok(_lease) = lifecycle.lease.clone().try_lock_owned() else {
                 continue;
             };
-            crate::async_runtime::block_on(self.import_pod(repo, host, &info.container_id, name))
-                .with_context(|| format!("importing pod '{name}'"))?;
+            if let Err(error) = crate::async_runtime::block_on(self.import_pod(
+                repo,
+                host,
+                &info.container_id,
+                name,
+            )) {
+                eprintln!("cannot import pod '{name}': {error:#}");
+                info.status = crate::daemon::protocol::PodStatus::Broken;
+                continue;
+            }
             let record = db::get_pod(&self.db.lock().unwrap(), repo, name)?
                 .context("imported pod missing")?;
             if !record.compose_config.is_empty() {

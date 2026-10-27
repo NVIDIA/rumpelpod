@@ -21,12 +21,62 @@ pub const LABEL_REPO: &str = "dev.rumpelpod.repo_name";
 pub const LABEL_SCHEMA: &str = "dev.rumpelpod.schema";
 pub const MANIFEST_PATH: &str = "/opt/rumpelpod/manifest.json";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientRoute {
     pub id: String,
     pub name: String,
     pub token: String,
     pub primary: bool,
+    pub generation: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ClientIdentity {
+    pub id: String,
+    pub generation: u64,
+}
+
+pub fn client_identity(repo: &Path, advance: bool) -> Result<ClientIdentity> {
+    let directory = crate::gateway::resolve_git_dir(repo)?;
+    let path = directory.join("rumpelpod-client.json");
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(directory.join("rumpelpod-client.lock"))?;
+    let _lock = Flock::lock(file, FlockArg::LockExclusive).map_err(|(_, error)| error)?;
+    let (mut identity, created): (ClientIdentity, bool) = match fs::read(&path) {
+        Ok(bytes) => (serde_json::from_slice(&bytes)?, false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (
+            ClientIdentity {
+                id: crate::git_http_server::SharedGitServerState::generate_token(),
+                generation: 0,
+            },
+            true,
+        ),
+        Err(error) => return Err(error.into()),
+    };
+    if identity.id.is_empty() || !identity.id.bytes().all(|c| c.is_ascii_alphanumeric()) {
+        return Err(anyhow::anyhow!("invalid checkout identity"));
+    }
+    if advance {
+        identity.generation = identity
+            .generation
+            .checked_add(1)
+            .context("client generation exhausted")?;
+    }
+    if advance || created {
+        let mut file = tempfile::NamedTempFile::new_in(&directory)?;
+        file.write_all(&serde_json::to_vec(&identity)?)?;
+        file.as_file().sync_all()?;
+        file.persist(&path)?;
+    }
+    Ok(identity)
+}
+
+pub fn host_head_ref(token: &str) -> String {
+    let hash = hex::encode(Sha256::digest(token.as_bytes()));
+    format!("refs/rumpelpod-host-head/{hash}")
 }
 
 pub fn client_name(path: &Path) -> Result<String> {
@@ -50,7 +100,21 @@ pub fn client_name(path: &Path) -> Result<String> {
 }
 
 pub fn repo_name(path: &Path) -> Result<String> {
-    let name = match load_json_config(path)?.repo_name {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Scope {
+        repo_name: Option<String>,
+    }
+    let configured = match fs::read_to_string(path.join(".rumpelpod.json")) {
+        Ok(json) => {
+            json5::from_str::<Scope>(&json)
+                .context("reading repository namespace")?
+                .repo_name
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    let name = match configured {
         Some(name) => name,
         None => path
             .file_name()
@@ -76,6 +140,7 @@ pub fn pod_id(pod: &PodName, path: &Path) -> Result<PodId> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Manifest {
     pub initialized: bool,
+    pub git_initialized: bool,
     pub schema: u32,
     pub repo_name: String,
     pub pod_name: String,
@@ -97,13 +162,21 @@ pub struct Manifest {
 }
 
 pub fn mark_initialized() -> Result<()> {
+    update_manifest(|manifest| manifest.initialized = true)
+}
+
+pub fn mark_git_initialized() -> Result<()> {
+    update_manifest(|manifest| manifest.git_initialized = true)
+}
+
+fn update_manifest(update: impl FnOnce(&mut Manifest)) -> Result<()> {
     let bytes = match fs::read(MANIFEST_PATH) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
     let mut manifest: Manifest = serde_json::from_slice(&bytes)?;
-    manifest.initialized = true;
+    update(&mut manifest);
     let mut file = tempfile::NamedTempFile::new_in("/opt/rumpelpod")?;
     file.write_all(&serde_json::to_vec(&manifest)?)?;
     file.as_file().sync_all()?;

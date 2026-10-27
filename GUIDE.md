@@ -367,7 +367,9 @@ and the default SSH agent. If the primary client is offline, fetching from
 
 The pod keeps its creation-time devcontainer configuration. Changes in either
 checkout do not change its workspace path, user, or lifecycle configuration;
-use `rumpel recreate` to apply current configuration. Clients share the pod's
+use `rumpel recreate` to apply current configuration. `rumpel inspect my-pod`
+shows creation metadata, and `rumpel inspect my-pod --config` includes the
+original and resolved configuration plus captured environment values. Clients share the pod's
 workspace and agent state, so use distinct pods for independent editing.
 
 ### Forking pods

@@ -619,9 +619,23 @@ fn compose_sidecar_forward_survives_project_restart() {
     let agent = compose_agent_container(&repo, "compose-forward");
     let project = container_label(&agent, "com.docker.compose.project");
     let old_sidecar = compose_service_container(&project, "db");
+    let image = Command::new("docker")
+        .args(["inspect", "--format", "{{.Config.Image}}", &old_sidecar])
+        .success()
+        .unwrap();
+    let image = String::from_utf8(image).unwrap();
+    let overrides = tempfile::NamedTempFile::new().unwrap();
+    fs::write(
+        overrides.path(),
+        serde_json::to_vec(&serde_json::json!({"services": {"db": {"image": image.trim()}}}))
+            .unwrap(),
+    )
+    .unwrap();
     Command::new("docker")
         .args(["compose", "--project-name", &project, "--file"])
         .arg(repo.path().join(".devcontainer/compose.yaml"))
+        .arg("--file")
+        .arg(overrides.path())
         .args(["up", "--detach", "--no-build", "--force-recreate", "db"])
         .success()
         .expect("force-recreate compose sidecar");
@@ -698,7 +712,9 @@ fn compose_reenter_recreates_project_after_agent_removal() {
         .success()
         .expect("re-enter should recreate the missing compose agent");
     let new_agent = compose_agent_container(&repo, "compose-recover");
-    let new_sidecar = compose_service_container(&project, "db");
+    let new_project = container_label(&new_agent, "com.docker.compose.project");
+    assert_ne!(project, new_project);
+    let new_sidecar = compose_service_container(&new_project, "db");
     assert_ne!(old_agent, new_agent);
     assert_ne!(old_sidecar, new_sidecar);
     let old_sidecar_status = Command::new("docker")

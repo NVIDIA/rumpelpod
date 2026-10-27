@@ -233,6 +233,8 @@ pub enum Command {
     /// unchanged, while failed or missing connections are restored.
     #[command(verbatim_doc_comment)]
     Connect(ConnectCommand),
+    /// Show the pod's creation-time metadata from the local cache.
+    Inspect(InspectCommand),
 
     /// Spawn a new pod by cloning an existing, running one.
     #[command(verbatim_doc_comment)]
@@ -574,6 +576,15 @@ pub struct ConnectCommand {
     /// Name of the pod to connect
     #[arg(value_parser = validate_pod_name, add = PodNameCompleter::candidates())]
     pub name: String,
+}
+
+#[derive(Args)]
+pub struct InspectCommand {
+    #[arg(value_parser = validate_pod_name, add = PodNameCompleter::candidates())]
+    pub name: String,
+    /// Include captured configuration and environment values.
+    #[arg(long = "config")]
+    pub include_config: bool,
 }
 
 #[derive(Args)]

@@ -25,11 +25,7 @@ pub fn delete(cmd: &DeleteCommand) -> Result<()> {
     let socket_path = daemon::socket_path()?;
     let client = DaemonClient::new_unix(&socket_path);
 
-    let mode = if cmd.forget {
-        PodListMode::Offline
-    } else {
-        PodListMode::Sync
-    };
+    let mode = PodListMode::Offline;
     let pods = client.list_pods(repo_path.clone(), mode, false)?;
 
     let mut failed = 0u32;

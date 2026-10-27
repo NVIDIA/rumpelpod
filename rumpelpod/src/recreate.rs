@@ -21,13 +21,14 @@ pub fn recreate(cmd: &RecreateCommand) -> Result<()> {
 
     let socket_path = daemon::socket_path()?;
     let client = DaemonClient::new_unix(&socket_path);
-    let pods = client.list_pods(repo_root.clone(), PodListMode::Sync, false)?;
+    let pods = client.list_pods(repo_root.clone(), PodListMode::Offline, false)?;
     if !pods.iter().any(|p| p.name == cmd.name) {
         let name = &cmd.name;
         return Err(anyhow::anyhow!("pod '{name}' does not exist"));
     }
 
-    let docker_host = determine_host(&repo_root, cmd.container_config.resolve_host()?)?;
+    let selected_host = cmd.container_config.resolve_host()?;
+    let docker_host = determine_host(&repo_root, selected_host.clone())?;
     let devcontainer_path =
         determine_devcontainer(&repo_root, cmd.container_config.devcontainer.clone())?;
     let local_env_vars = collect_local_env(&repo_root, devcontainer_path.as_deref())?;
@@ -61,7 +62,7 @@ pub fn recreate(cmd: &RecreateCommand) -> Result<()> {
         description_file,
         local_env_vars,
         client_env,
-        client_context: ClientContext::current(),
+        client_context: ClientContext::for_host(selected_host),
     })?;
     for line in &mut progress {
         match line {

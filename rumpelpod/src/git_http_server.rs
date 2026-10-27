@@ -735,19 +735,13 @@ async fn handle_request(State(state): State<SharedGitServerState>, req: Request<
             .into_response();
     };
 
-    // Keep refs/rumpelpod/host-head in sync with HEAD so pods always
-    // see the current commit when fetching, even in detached-HEAD state.
+    // Different worktrees can share refs while having different HEADs.
+    let head_ref = crate::pod_metadata::host_head_ref(token);
     let host_head_dir = served_git_dir.clone();
     let _ = tokio::task::spawn_blocking(move || {
         let dir = host_head_dir.to_string_lossy().to_string();
         let _ = std::process::Command::new("git")
-            .args([
-                "--git-dir",
-                &dir,
-                "update-ref",
-                "refs/rumpelpod/host-head",
-                "HEAD",
-            ])
+            .args(["--git-dir", &dir, "update-ref", &head_ref, "HEAD"])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status();

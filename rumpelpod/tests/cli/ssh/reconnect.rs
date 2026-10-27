@@ -1163,7 +1163,7 @@ fn mux_stalled_tunnel_setup_allows_a_later_connection() {
             &container,
             "pkill",
             "-f",
-            "^/opt/rumpelpod/bin/rumpel tunnel-server$",
+            "^/opt/rumpelpod/bin/rumpel tunnel-server( |$)",
         ],
     )
     .expect("stop disposable tunnel server");

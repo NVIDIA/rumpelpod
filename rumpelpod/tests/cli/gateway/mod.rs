@@ -2543,9 +2543,6 @@ fn pod_rumpelpod_fetch_sees_other_pods() {
         // Each pod also pushes its master branch (from the initial clone).
         "refs/remotes/rumpelpod/master@pod-alpha",
         "refs/remotes/rumpelpod/master@pod-beta",
-        // host-head lands here because the fetch refspec covers all of
-        // refs/rumpelpod/*.
-        "refs/remotes/rumpelpod/host-head",
     ]);
 
     assert_eq!(actual, expected);
@@ -2717,21 +2714,31 @@ fn get_pod_upstream(
     pod_name: &str,
     branch: &str,
 ) -> Option<String> {
-    pod_command(repo, daemon)
+    let output = pod_command(repo, daemon)
         .args([
             "enter",
             "--create",
             pod_name,
             "--",
             "git",
-            "rev-parse",
-            "--abbrev-ref",
-            &format!("{branch}@{{upstream}}"),
+            "for-each-ref",
+            "--format=%(upstream:remotename)%00%(upstream:remoteref)",
+            &format!("refs/heads/{branch}"),
         ])
         .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let output = String::from_utf8(output.stdout).ok()?;
+    let (remote, reference) = output.trim().split_once('\0')?;
+    if remote.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{remote}/{}",
+        reference.strip_prefix("refs/heads/")?
+    ))
 }
 
 #[test]
@@ -4071,7 +4078,7 @@ fn gateway_push_after_daemon_restart_refreshes_changed_tunnel_port() {
         while :; do
             hex=$(printf '%04X' "$p")
             if ! grep -qi ":$hex " /proc/net/tcp /proc/net/tcp6 2>/dev/null; then
-                printf '%s\n' "$p" > /opt/rumpelpod/tunnel-port
+                for file in /opt/rumpelpod/tunnel-*; do printf '%s\n' "$p" > "$file"; done
                 printf '%s\n' "$p"
                 exit 0
             fi

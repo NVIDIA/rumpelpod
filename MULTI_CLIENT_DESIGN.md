@@ -1,6 +1,6 @@
 # Pods across client checkouts
 
-Proposal: make the Docker host authoritative for pod identity and creation
+Make the Docker host authoritative for pod identity and creation
 metadata, and keep each client daemon's database as a cache plus local connection
 state. Discover unknown pods on explicit inventory sync or after a creation
 name conflict. Commands using an already connected pod keep their existing path
@@ -66,8 +66,9 @@ scopes. Sharing several clients of the same logical pod does not have this
 ambiguity.
 
 Changing `repoName` changes which namespace that checkout selects; it does not
-rename pods. Resolve the selected host and name locally before checking a cached
-connection. An explicit host override must be honored on warm commands too.
+rename pods. Check the repository namespace locally before using a cached
+connection. Existing bindings retain their host when configuration defaults
+change; an explicit host override must match the binding on warm commands too.
 Keep host transport reuse keyed by the existing host connection key; no remote
 host-identity check is added to a warm command. Host alias deduplication within
 one daemon is optional and must not be necessary for correctness.
@@ -168,19 +169,17 @@ Use small Docker labels as an index:
 - `dev.rumpelpod.schema`: metadata schema version.
 - `dev.rumpelpod.repo_name`: full logical repository name.
 - `dev.rumpelpod.name`: full logical pod name.
-- `dev.rumpelpod.instance`: fresh random identifier for each creation.
-- `dev.rumpelpod.role`: primary container, Compose anchor, or sidecar.
+- `dev.rumpelpod.creation`: identity derived from the fresh pod token.
 
-Store the detailed snapshot outside the checkout, under a reserved directory
-such as `/opt/rumpelpod/state`. It must be pod-specific, not baked into a shared
-image. Reserve both the label prefix and state directory against user runArgs
-and mounts. Large config blobs and tokens do not belong in labels.
+Store the pod-specific snapshot outside the checkout at
+`/opt/rumpelpod/manifest.json`, after image creation. Reject user runArgs that
+replace reserved labels. Large config blobs and tokens do not belong in labels.
 
 | State | Contents and authority |
 | --- | --- |
-| Immutable creation manifest | Schema, names, instance ID, creation time, creator version, source checkout path for diagnostics, source commit and Git identity, image reference and resolved image ID. |
-| Configuration snapshot | Exact raw devcontainer JSON/JSONC bytes and source location; resolved launch configuration, selected user and workspace path, mounts, environment substitutions actually used, ports, lifecycle commands, and relevant rumpelpod creation options. |
-| Compose snapshot | Original Compose inputs and rendered model, project and service names, exact image identities, and resources belonging to this instance. |
+| Immutable creation manifest | Schema, names, instance ID, creation time, creator version, source checkout path for diagnostics, and image reference. |
+| Configuration snapshot | Raw devcontainer JSON/JSONC; resolved launch configuration, user and workspace path, mounts, captured local environment substitutions, ports, and lifecycle commands. |
+| Compose snapshot | Rendered Compose model, generated override, project and service names, and resources belonging to this instance. |
 | Private bootstrap state | Pod API bearer token and required secret launch values, separate from ordinary inspect output. |
 | Mutable pod state | Initialization status, lifecycle completion, agent configuration initialization, primary Git client, and client registrations. |
 | Local client state | Checkout bindings, connection endpoints, transport handles, forwarded local ports, SSH sockets, local agent proxies, and inventory freshness. |
@@ -226,13 +225,16 @@ versus resolved configuration, with an explicit option for sensitive values.
 
 ## Local storage and shared state
 
-Split the current `(repo_path, name)` database record into a cached remote
-instance and local checkout bindings. A binding connects a canonical checkout
-path to the selected host, repository namespace, and remote instance. Two
-checkouts using the same daemon should share its underlying pod connection
-where the host key matches, while retaining separate Git routes and ports.
+Keep the normal `(repo_path, name)` database record as a cached instance and
+local checkout binding. Each record stores its engine, repository namespace,
+manifest, immutable container ID, and checkout-specific Git route token.
+Checkouts using the same daemon reuse host transports while retaining separate
+pod connections, Git routes, and ports. Checkout identity and its monotonic
+connection generation live in the checkout's private Git directory, so moving
+a checkout or rebuilding its daemon database preserves that identity.
 
-Lifecycle locks within a daemon should use remote identity, not checkout path.
+Local lifecycle locks serialize operations within a checkout binding. Concurrent
+lifecycle operations from different bindings may fail, as with separate daemons.
 Persist the actual Docker container ID, and target that immutable ID after
 resolution. Verify instance labels when recovering a stale record; never stop
 or delete a replacement container through an old name-based handle. Events
@@ -248,11 +250,10 @@ shared credentials is an explicit action, not a side effect of attaching.
 
 ## Git and SSH with several clients
 
-Discovery alone does not make current connections shareable. `tunnel.rs` binds
-one recorded loopback port, and `/gateway/refresh` replaces the global Git and
-SSH route. Starting the current reconnect sequence from B would compete with A.
-The Git HTTP server also maps a pod token to exactly one checkout, which is
-ambiguous when one daemon serves two bindings to the same pod.
+Each registered client has its own reverse tunnel and loopback listener.
+Git HTTP requests use a checkout-specific token, while pod API requests use
+the pod's token. This keeps routing unambiguous even when one daemon serves
+two bindings to the same pod.
 
 Default each client's readable name to its short machine hostname. Add a
 `clientName` override to `.rumpelpod.json` for two checkouts on the same machine
@@ -271,9 +272,9 @@ Keep a generated persistent checkout ID in local state, outside tracked config,
 so a reconnect can be distinguished from a different checkout claiming the same
 name. A name collision fails with instructions to set `clientName`; it never
 replaces an existing registration. Validate names for use in Git remote names
-and ref suffixes, rejecting ambiguous separators such as `@` and `/`. Renaming
-a registration is explicit and must not leave the old name pointing at another
-checkout. Do not silently rename an existing registration after hostname drift.
+and ref suffixes, rejecting ambiguous separators such as `@` and `/`. Existing
+registrations retain their names; after hostname drift, set `clientName` to
+the registered name. Registration renaming is not part of this change.
 
 Use the existing `<branch>@<source>` convention for fetched client branches:
 
@@ -289,11 +290,15 @@ as `host/HEAD@thinkpad`. Each remote reaches one checkout; no Git server needs
 to combine object stores or advertise a union of clients' branches. Preserve
 the existing `rumpelpod/<branch>@<pod>` naming for pod branches.
 
-Qualified refs live under `refs/host/`. Both `host@thinkpad` and, when ThinkPad
-is primary, `host` fetch into `refs/host/*@thinkpad`. The conventional
-`refs/remotes/host/*` refs are symbolic aliases to the selected client's
-qualified refs, so `host/main` keeps working. `git fetch --prune host` can prune
-only that client's qualified refs; it cannot remove MacBook's refs.
+Pinned remotes such as `host@thinkpad` fetch into `refs/host/*@thinkpad`.
+The default `host` remote fetches into `refs/host-default/*@thinkpad` when
+ThinkPad is selected. Distinct destinations let Git infer whether an upstream
+tracks the default client or an explicitly pinned client. The conventional
+`refs/remotes/host/*` refs are symbolic aliases to the default tracking refs,
+so `host/main` keeps working. Each remote retains its own fetched snapshot;
+ordinary fetches do not copy saved hook values over another remote's refs.
+`git fetch --prune host` can prune only that client's default tracking refs;
+it cannot remove MacBook's refs.
 Rumpel's reference-transaction hook refreshes the aliases when the primary's
 qualified refs change. Persist the alias names so dangling refs can be removed
 when a branch is deleted or replaced by a nested branch such as `feature/topic`.
@@ -314,7 +319,8 @@ clearly rather than choosing another client's same-named branch.
 remote before taking the client-state lock. Under that lock, revalidate the
 route, atomically replace the default remote URL and fetch mappings using Git's
 configuration lock, persist the primary identity in the same configuration,
-and rebuild the default aliases. Do not fetch while holding the client-state
+reconcile the selected client's complete fetched snapshot into the default
+namespace (including deletions), and rebuild the default aliases. Do not fetch while holding the client-state
 lock: the fetch hook acquires it to refresh aliases.
 
 An in-flight old fetch retains its old client's destination namespace. Its
@@ -331,11 +337,9 @@ pod during cold attachment. Each reverse tunnel owns its own port/discovery
 record. Separate the shared pod API token from tokens that authorize access to
 one client's Git checkout; change Git HTTP routing accordingly.
 
-Put the stable loopback Git gateway in the pod server. It exposes separate
-routes for registered clients and a default route for `host`. Attaching B adds
-its qualified remote without changing A's remote or taking A's listening port.
-Start this server before repository setup; accept initial client registration
-before setup needs Git.
+Each client's loopback Git listener lives in its tunnel server. Attaching B
+adds its qualified remote without changing A's remote or taking A's listening
+port. Persist the bootstrap registration before repository setup needs Git.
 Serialize server bootstrap with a pod-local process lock so two cold clients
 cannot start competing servers or setup jobs.
 
@@ -365,8 +369,8 @@ Synchronization policy:
   receives commits. `host` fetch and default SSH forwarding report that the
   primary is unavailable. `rumpel connect <pod> --make-primary`
   explicitly selects the invoking checkout; do not silently switch branch or
-  credential sources on disconnect. Publish primary changes to every client
-  over existing event streams.
+  credential sources on disconnect. The pod owns the selected primary and
+  updates Git configuration and the default SSH tunnel together.
 - Operations such as merge, review, and fork that need refs on the invoking
   checkout explicitly synchronize to that binding and wait for that result.
   Offline clients do not block an operation on B. Shared `rumpelpod` fetches
@@ -375,9 +379,9 @@ Synchronization policy:
 Persist registrations and the primary ID, but treat tunnel addresses and sockets
 as live session state. On pod restart, registrations are offline until clients
 reattach. Reestablishing a route queues catch-up without changing the primary.
-Provide explicit removal of a stale registration; keep synchronization status
-separate from execution connectivity, so A being offline does not mark B's
-otherwise usable connection broken.
+Keep synchronization status separate from execution connectivity, so A being
+offline does not mark B's otherwise usable connection broken. Stale registrations
+retain their names; explicit registration removal is a possible follow-up.
 
 This supports simultaneous attachment, including after A disconnects. It does
 not isolate concurrent edits in a shared workspace or create separate identities
@@ -404,8 +408,8 @@ Use a small stopped anchor container with the deterministic pod name, labels,
 and metadata. Its successful creation reserves the name; services carry its
 instance label. List/import resolves the anchor to the agent service and
 validates that service's instance. Keep the anchor until all service cleanup
-has succeeded. Shared state is mounted into the agent from a per-instance
-volume; the anchor exposes the same metadata for stopped imports. Compose
+has succeeded. Copy the manifest to the agent before setup and mark the anchor
+complete after successful setup; stopped imports can read the anchor. Compose
 reconnect and stop/delete use the stored model, not B's files. The anchor is a
 Compose resource, not a new host-wide service.
 
@@ -497,5 +501,4 @@ Required cases include:
 
 Run tests through `cargo pipeline`: the prescribed smoke filters first, then
 feature filters, then the full pipeline for binary changes. Repeat new
-integration cases with `--retries 0` and report counts and durations. This patch
-only records the design; it does not change runtime behavior.
+integration cases with `--retries 0` and report counts and durations.

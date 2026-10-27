@@ -900,7 +900,7 @@ fn delete_forget_cancels_startup_without_cleaning_late_creation() {
     );
     let container = container.trim();
     let daemon = TestDaemon::start(&home);
-    let listed = TestProcess::spawn(pod_command(&repo, &daemon).args(["list", "--sync"]))
+    let listed = TestProcess::spawn(pod_command(&repo, &daemon).arg("list"))
         .success(RECOVERY_TIMEOUT, "list after restarting the daemon");
     assert!(!listed.contains("forgotten-create"));
     let remaining = TestProcess::spawn(Command::new(&real_docker).args([

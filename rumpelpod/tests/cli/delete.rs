@@ -426,10 +426,7 @@ fn delete_forget_leaves_running_container() {
     daemon.kill();
     drop(daemon);
     let daemon = TestDaemon::start(&home);
-    let listed = pod_command(&repo, &daemon)
-        .args(["list", "--sync"])
-        .output()
-        .unwrap();
+    let listed = pod_command(&repo, &daemon).arg("list").output().unwrap();
     let inspected = Command::new("docker")
         .args(["inspect", "--format", "{{.State.Running}}", &id])
         .output()

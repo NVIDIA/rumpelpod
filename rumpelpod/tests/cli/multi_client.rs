@@ -2,12 +2,225 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
+use indoc::formatdoc;
+use rumpelpod::daemon::protocol::{ClientContext, ConnectPodRequest, Daemon, DaemonClient};
 use rumpelpod::CommandExt;
 
-use crate::common::{pod_command, write_test_devcontainer, TestDaemon, TestHome, TestRepo};
+use crate::common::{
+    pod_command, wait_for_pid, write_test_devcontainer, TestDaemon, TestHome, TestProcess, TestRepo,
+};
 use crate::executor::{executor_mode, executor_supports_stop, ExecutorMode, ExecutorResources};
+
+#[test]
+fn multi_client_default_namespace_and_same_daemon_bindings() {
+    match executor_mode() {
+        ExecutorMode::Docker => {}
+        ExecutorMode::Podman | ExecutorMode::Ssh | ExecutorMode::K8s => {
+            crate::executor::skip_test();
+            return;
+        }
+    }
+    let a = TestRepo::new();
+    let second_parent = tempfile::tempdir().unwrap();
+    let b = second_parent.path().join(a.path().file_name().unwrap());
+    Command::new("git")
+        .args(["clone", "--no-hardlinks"])
+        .arg(a.path())
+        .arg(&b)
+        .success()
+        .unwrap();
+    let home = TestHome::new();
+    let _executor = ExecutorResources::setup(&home);
+    let daemon = TestDaemon::start(&home);
+    write_test_devcontainer(&a, "", "");
+    fs::write(
+        a.path().join(".rumpelpod.json"),
+        r#"{"clientName":"laptop"}"#,
+    )
+    .unwrap();
+    fs::write(b.join(".rumpelpod.json"), r#"{"clientName":"desktop"}"#).unwrap();
+    pod_command(&a, &daemon)
+        .args(["enter", "--create", "test", "--", "touch", "/tmp/original"])
+        .success()
+        .unwrap();
+    pod_command(&a, &daemon)
+        .current_dir(&b)
+        .args(["list", "--sync"])
+        .success()
+        .unwrap();
+    pod_command(&a, &daemon)
+        .current_dir(&b)
+        .args([
+            "enter",
+            "test",
+            "--",
+            "git",
+            "commit",
+            "--no-verify",
+            "--allow-empty",
+            "-m",
+            "same daemon",
+        ])
+        .success()
+        .unwrap();
+    for repo in [a.path(), b.as_path()] {
+        let output = Command::new("git")
+            .args(["log", "-1", "--format=%s", "refs/rumpelpod/test"])
+            .current_dir(repo)
+            .success()
+            .unwrap();
+        assert_eq!(String::from_utf8(output).unwrap().trim(), "same daemon");
+    }
+    fs::write(
+        b.join(".rumpelpod.json"),
+        r#"{"repoName":"different-namespace","clientName":"desktop"}"#,
+    )
+    .unwrap();
+    for args in [
+        vec!["enter", "test", "--", "true"],
+        vec!["connect", "test", "--make-primary"],
+        vec!["stop", "--wait", "test"],
+        vec!["delete", "--force", "--wait", "test"],
+        vec!["recreate", "test"],
+    ] {
+        let output = pod_command(&a, &daemon)
+            .current_dir(&b)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("namespace"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    pod_command(&a, &daemon)
+        .args(["enter", "test", "--", "test", "-f", "/tmp/original"])
+        .success()
+        .unwrap();
+}
+
+#[test]
+fn multi_client_initialization_fences_attach_and_warm_commands_skip_discovery() {
+    match executor_mode() {
+        ExecutorMode::Docker => {}
+        ExecutorMode::Podman | ExecutorMode::Ssh | ExecutorMode::K8s => {
+            crate::executor::skip_test();
+            return;
+        }
+    }
+    let a = TestRepo::new();
+    let b = TestRepo::new();
+    let a_home = TestHome::new();
+    let b_home = TestHome::new();
+    let _executor = ExecutorResources::setup(&a_home);
+    b_home.link_local_bin("docker");
+    let docker = a_home.bin_dir().join("docker");
+    let real_docker = fs::canonicalize(&docker).unwrap();
+    let blocked = a_home.path().join("server-start-blocked");
+    let release = a_home.path().join("release-server");
+    fs::remove_file(&docker).unwrap();
+    fs::write(
+        &docker,
+        formatdoc! {r#"
+        #!/bin/sh
+        case " $* " in
+            *" container-serve "*)
+                echo $$ > '{blocked}'
+                while [ ! -f '{release}' ]; do sleep 0.05; done
+                ;;
+        esac
+        exec '{real_docker}' "$@"
+    "#, blocked=blocked.display(), release=release.display(), real_docker=real_docker.display()},
+    )
+    .unwrap();
+    fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
+    let a_daemon = TestDaemon::start(&a_home);
+    let b_daemon = TestDaemon::start(&b_home);
+    write_test_devcontainer(&a, "", "");
+    let namespace = a.path().file_name().unwrap().to_str().unwrap();
+    for (repo, client) in [(&a, "laptop"), (&b, "desktop")] {
+        fs::write(
+            repo.path().join(".rumpelpod.json"),
+            serde_json::to_vec(&serde_json::json!({"repoName": namespace, "clientName": client}))
+                .unwrap(),
+        )
+        .unwrap();
+    }
+    let mut creation = TestProcess::spawn(
+        pod_command(&a, &a_daemon).args(["enter", "--create", "test", "--", "true"]),
+    );
+    wait_for_pid(&blocked);
+    pod_command(&b, &b_daemon)
+        .args(["list", "--sync"])
+        .success()
+        .unwrap();
+    let early = pod_command(&b, &b_daemon)
+        .args(["enter", "test", "--", "true"])
+        .output()
+        .unwrap();
+    assert!(!early.status.success());
+    assert!(String::from_utf8_lossy(&early.stderr).contains("initializing"));
+    fs::write(&release, "").unwrap();
+    creation.success(Duration::from_secs(30), "creator completes its own setup");
+    pod_command(&b, &b_daemon)
+        .args(["list", "--sync"])
+        .success()
+        .unwrap();
+    pod_command(&b, &b_daemon)
+        .args(["enter", "test", "--", "true"])
+        .success()
+        .unwrap();
+    let client = DaemonClient::new_unix(&b_daemon.socket_path);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while client
+        .prepared_pod_connection(ConnectPodRequest {
+            pod_name: "test".into(),
+            repo_path: b.path().to_path_buf(),
+            client_context: ClientContext::default(),
+        })
+        .unwrap()
+        .is_none()
+    {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let docker = b_home.bin_dir().join("docker");
+    let calls = b_home.path().join("discovery-calls");
+    fs::remove_file(&docker).unwrap();
+    fs::write(
+        &docker,
+        formatdoc! {r#"
+        #!/bin/sh
+        case " $* " in
+            *" inspect "*|*" container ls "*|*" cp "*) echo discovery >> '{calls}' ;;
+        esac
+        exec '{real_docker}' "$@"
+    "#, calls=calls.display(), real_docker=real_docker.display()},
+    )
+    .unwrap();
+    fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
+    for _ in 0..3 {
+        pod_command(&b, &b_daemon)
+            .args(["enter", "test", "--", "true"])
+            .success()
+            .unwrap();
+        pod_command(&b, &b_daemon)
+            .args(["exec", "test", "--", "true"])
+            .success()
+            .unwrap();
+        pod_command(&b, &b_daemon).arg("list").success().unwrap();
+    }
+    assert!(
+        !calls.exists(),
+        "prepared commands unexpectedly queried the engine"
+    );
+}
 
 #[test]
 fn multi_client_sync_discovers_and_connects_without_creator_database() {
@@ -33,7 +246,7 @@ fn multi_client_sync_discovers_and_connects_without_creator_database() {
         }
         ExecutorMode::K8s => unreachable!("test requires stop support"),
     }
-    let a_daemon = TestDaemon::start(&a_home);
+    let mut a_daemon = TestDaemon::start(&a_home);
     let b_daemon = TestDaemon::start(&b_home);
     write_test_devcontainer(&a, "", "");
     write_test_devcontainer(&b, "", "");
@@ -72,6 +285,17 @@ fn multi_client_sync_discovers_and_connects_without_creator_database() {
         "invalid JSON",
     )
     .unwrap();
+    let metadata = pod_command(&b, &b_daemon)
+        .args(["inspect", "test", "--config"])
+        .success()
+        .unwrap();
+    let metadata: serde_json::Value = serde_json::from_slice(&metadata).unwrap();
+    assert_eq!(
+        metadata["raw_devcontainer"],
+        fs::read_to_string(a.path().join(".devcontainer/devcontainer.json")).unwrap()
+    );
+    assert!(metadata.get("token").is_none());
+
     let marker = pod_command(&b, &b_daemon)
         .args(["enter", "test", "--", "cat", "/tmp/instance"])
         .success()
@@ -160,6 +384,10 @@ fn multi_client_sync_discovers_and_connects_without_creator_database() {
         .args(["enter", "test", "--", "git", "fetch", "host"])
         .success()
         .unwrap();
+    pod_command(&a, &a_daemon)
+        .args(["connect", "test", "--make-primary"])
+        .success()
+        .unwrap();
     Command::new("git")
         .args(["branch", "-D", "feature"])
         .current_dir(b.path())
@@ -168,6 +396,10 @@ fn multi_client_sync_discovers_and_connects_without_creator_database() {
     Command::new("git")
         .args(["branch", "feature/topic"])
         .current_dir(b.path())
+        .success()
+        .unwrap();
+    pod_command(&b, &b_daemon)
+        .args(["connect", "test", "--make-primary"])
         .success()
         .unwrap();
     pod_command(&b, &b_daemon)
@@ -180,15 +412,12 @@ fn multi_client_sync_discovers_and_connects_without_creator_database() {
             "test",
             "--",
             "git",
-            "symbolic-ref",
-            "refs/remotes/host/feature/topic",
+            "rev-parse",
+            "host/feature/topic",
         ])
         .success()
         .unwrap();
-    assert_eq!(
-        String::from_utf8(alias).unwrap().trim(),
-        "refs/host/feature/topic@desktop"
-    );
+    assert_eq!(alias, expected);
     pod_command(&b, &b_daemon)
         .args([
             "enter",
@@ -200,6 +429,27 @@ fn multi_client_sync_discovers_and_connects_without_creator_database() {
         ])
         .success()
         .unwrap();
+    a_daemon.kill();
+    pod_command(&b, &b_daemon)
+        .args([
+            "enter",
+            "test",
+            "--",
+            "git",
+            "commit",
+            "--no-verify",
+            "--allow-empty",
+            "-m",
+            "creator offline",
+        ])
+        .success()
+        .unwrap();
+    let commit = Command::new("git")
+        .args(["log", "-1", "--format=%s", "refs/rumpelpod/test"])
+        .current_dir(b.path())
+        .success()
+        .unwrap();
+    assert_eq!(String::from_utf8(commit).unwrap().trim(), "creator offline");
     pod_command(&b, &b_daemon)
         .args(["stop", "--wait", "test"])
         .success()

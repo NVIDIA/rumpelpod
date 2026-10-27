@@ -137,8 +137,7 @@ impl Executor {
             .context("container has no pod labels")?;
         let repo = labels
             .get(crate::pod_metadata::LABEL_REPO)
-            .and_then(|v| v.as_str())
-            .context("container is not a managed pod")?;
+            .and_then(|v| v.as_str());
         let name = labels
             .get(LABEL_DOCKER_POD_NAME)
             .and_then(|v| v.as_str())
@@ -169,7 +168,22 @@ impl Executor {
         let entry = entries.next().context("pod metadata archive was empty")??;
         let manifest: crate::pod_metadata::Manifest =
             serde_json::from_reader(entry).context("parsing pod creation metadata")?;
-        manifest.validate(repo, name)?;
+        if let Some(repo) = repo {
+            manifest.validate(repo, name)?;
+        } else if !manifest.agent_service.is_empty()
+            && labels
+                .get("com.docker.compose.service")
+                .and_then(|v| v.as_str())
+                == Some(manifest.agent_service.as_str())
+            && labels
+                .get("com.docker.compose.project")
+                .and_then(|v| v.as_str())
+                == Some(manifest.compose_project.as_str())
+        {
+            manifest.validate(&manifest.repo_name, name)?;
+        } else {
+            return Err(anyhow::anyhow!("container is not a managed pod"));
+        }
         if manifest.instance != instance {
             return Err(anyhow::anyhow!(
                 "pod instance label does not match its metadata"

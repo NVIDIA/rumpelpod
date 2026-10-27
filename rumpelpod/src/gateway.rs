@@ -17,7 +17,8 @@
 //! # Ref namespace
 //!
 //! Host branches live at their native `refs/heads/*`.  The current HEAD
-//! commit is tracked by the HTTP server as `refs/rumpelpod/host-head`.
+//! commit is tracked in a token-scoped `refs/rumpelpod-host-head/*` ref so
+//! worktrees sharing refs can still advertise independent HEADs.
 //!
 //! Pod branches live under `refs/rumpelpod/`:
 //! - `refs/rumpelpod/<branch>@<pod>` for each branch in a pod.

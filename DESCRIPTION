@@ -11,3 +11,8 @@ a creation name conflict so the next command can connect.
 Give clients independent Git routes and hostname-qualified refs. Sync
 pod branches to connected checkouts while keeping host tied to an
 explicitly selected primary client, without overwriting agent state.
+
+Keep lifecycle recovery and agent initialization owned by the pod.
+Preserve default-host upstreams across forks and reconcile deleted
+branches when selecting a primary client. Cover concurrent clients,
+creator disconnects, Compose snapshots, and warm-path discovery counts.

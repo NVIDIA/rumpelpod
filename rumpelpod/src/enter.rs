@@ -317,11 +317,11 @@ pub fn confirm_pod_creation(pod_name: &str, repo_root: &Path, create: bool) -> R
 
     if !io::stderr().is_terminal() || !io::stdin().is_terminal() {
         return Err(anyhow::anyhow!(
-            "pod '{pod_name}' is not known locally (use list --sync to discover pods, or --create to create it)"
+            "pod '{pod_name}' does not exist in the local cache (use list --sync to discover pods, or --create to create it)"
         ));
     }
 
-    eprint!("pod '{pod_name}' is not known locally. Attempt creation? [Y/n] ");
+    eprint!("pod '{pod_name}' is not known locally. Create it? [Y/n] ");
     io::stderr().flush()?;
     let mut answer = String::new();
     io::stdin().read_line(&mut answer)?;
@@ -358,6 +358,7 @@ pub(crate) fn launch_pod_with_progress(
 ) -> Result<LaunchResult> {
     let t = Instant::now();
     let repo_root = get_repo_root()?;
+    let selected_host = host_override.clone();
     let docker_host = determine_host(&repo_root, host_override)?;
     let devcontainer_path = determine_devcontainer(&repo_root, devcontainer_override)?;
     let local_env_vars = collect_local_env(&repo_root, devcontainer_path.as_deref())?;
@@ -397,7 +398,7 @@ pub(crate) fn launch_pod_with_progress(
         description_file,
         local_env_vars,
         client_env,
-        client_context: ClientContext::current(),
+        client_context: ClientContext::for_host(selected_host),
     })?;
     for line in &mut progress {
         output(line);

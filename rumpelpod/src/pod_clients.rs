@@ -17,6 +17,10 @@ use crate::CommandExt;
 pub const WORKSPACE_FILE: &str = "/opt/rumpelpod/workspace.json";
 const ALIAS_UPDATE_ENV: &str = "RUMPELPOD_ALIAS_UPDATE";
 
+pub fn record_workspace(repo: &Path) -> Result<()> {
+    write_json(Path::new(WORKSPACE_FILE), &repo.to_path_buf())
+}
+
 fn primary_id() -> Result<Option<String>> {
     let bytes = match fs::read(WORKSPACE_FILE) {
         Ok(bytes) => bytes,
@@ -27,11 +31,37 @@ fn primary_id() -> Result<Option<String>> {
     repo_primary_id(&repo)
 }
 
+// Read gitfiles directly so bootstrap can find configuration in submodules
+// and linked worktrees before repository setup has finished.
+fn config_path(repo: &Path) -> Result<Option<PathBuf>> {
+    let git = repo.join(".git");
+    let metadata = match fs::metadata(&git) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let git = if metadata.is_dir() {
+        git
+    } else {
+        let file = fs::read_to_string(&git)?;
+        let value = file
+            .strip_prefix("gitdir: ")
+            .context("invalid pod gitfile")?
+            .trim_end_matches(['\r', '\n']);
+        repo.join(value)
+    };
+    let common = match fs::read_to_string(git.join("commondir")) {
+        Ok(path) => git.join(path.trim_end_matches(['\r', '\n'])),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => git,
+        Err(error) => return Err(error.into()),
+    };
+    Ok(Some(common.join("config")))
+}
+
 fn repo_primary_id(repo: &Path) -> Result<Option<String>> {
-    let config = repo.join(".git/config");
-    if !config.try_exists()? {
+    let Some(config) = config_path(repo)? else {
         return Ok(None);
-    }
+    };
     let output = Command::new("git")
         .args(["config", "--file"])
         .arg(config)
@@ -95,9 +125,54 @@ fn git_config(repo: &Path, key: &str, value: &str) -> Result<()> {
 
 pub fn register(repo: &Path, pod: &str, request: &RegisterClientRequest) -> Result<bool> {
     let _lock = lock()?;
+    validate_generation(request)?;
     let primary = register_locked(repo, pod, request)?;
     register_submodules_locked(repo, pod, request)?;
+    store_registration_locked(request)?;
     Ok(primary)
+}
+
+fn validate_generation(request: &RegisterClientRequest) -> Result<()> {
+    let id = &request.client.id;
+    if id.is_empty()
+        || !id.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        || request.client.generation == 0
+    {
+        return Err(anyhow::anyhow!("invalid client generation"));
+    }
+    let path = format!("/opt/rumpelpod/client-{id}.json");
+    match fs::read(path) {
+        Ok(bytes) => {
+            let previous: RegisterClientRequest = serde_json::from_slice(&bytes)?;
+            if previous.client.generation > request.client.generation
+                || (previous.client.generation == request.client.generation && previous != *request)
+            {
+                return Err(anyhow::anyhow!("stale client route; retry the connection"));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+fn store_registration_locked(request: &RegisterClientRequest) -> Result<()> {
+    validate_generation(request)?;
+    let path = PathBuf::from(format!("/opt/rumpelpod/client-{}.json", request.client.id));
+    write_json(&path, request)?;
+    if is_primary(&request.client)? {
+        let url = url::Url::parse(&request.base_url)?;
+        crate::port_file::write_atomic(
+            Path::new(crate::port_file::TUNNEL_PORT_FILE),
+            url.port().context("client route has no port")?,
+        )?;
+    }
+    Ok(())
+}
+
+pub fn store_bootstrap_route(request: &RegisterClientRequest) -> Result<()> {
+    let _lock = lock()?;
+    store_registration_locked(request)
 }
 
 fn register_submodules_locked(
@@ -124,6 +199,12 @@ fn register_submodules_locked(
 
 fn register_locked(repo: &Path, pod: &str, request: &RegisterClientRequest) -> Result<bool> {
     for existing in registrations()? {
+        if existing.client.id == request.client.id && existing.client.name != request.client.name {
+            return Err(anyhow::anyhow!(
+                "checkout is registered as '{}'; set clientName to that name when reconnecting",
+                existing.client.name
+            ));
+        }
         if existing.client.id != request.client.id && existing.client.name == request.client.name {
             return Err(anyhow::anyhow!(
                 "client name '{}' is already used by another checkout; set clientName",
@@ -131,6 +212,7 @@ fn register_locked(repo: &Path, pod: &str, request: &RegisterClientRequest) -> R
             ));
         }
     }
+    git_config(repo, "rumpelpod.pod-name", pod)?;
     let id = &request.client.id;
     let name = &request.client.name;
     if id.is_empty()
@@ -140,6 +222,15 @@ fn register_locked(repo: &Path, pod: &str, request: &RegisterClientRequest) -> R
     {
         return Err(anyhow::anyhow!("invalid client registration"));
     }
+    let old_url = Command::new("git")
+        .args(["config", "--get", &format!("remote.host@{name}.url")])
+        .current_dir(repo)
+        .output()?;
+    let old_url = match old_url.status.code() {
+        Some(0) => Some(String::from_utf8(old_url.stdout)?.trim().to_string()),
+        Some(1) => None,
+        _ => return Err(anyhow::anyhow!("reading previous client route failed")),
+    };
     let url = format!("{}/rumpelpod.git", request.base_url);
     let authorization = format!("Authorization: Bearer {}", request.client.token);
     git_config(repo, &format!("http.{url}.extraHeader"), &authorization)?;
@@ -191,7 +282,10 @@ fn register_locked(repo: &Path, pod: &str, request: &RegisterClientRequest) -> R
                     "config",
                     "--add",
                     &format!("remote.{remote}.fetch"),
-                    &format!("+refs/rumpelpod/host-head:refs/host/HEAD@{name}"),
+                    &format!(
+                        "+{}:refs/host/HEAD@{name}",
+                        crate::pod_metadata::host_head_ref(&request.client.token)
+                    ),
                 ])
                 .current_dir(repo)
                 .success()?;
@@ -210,6 +304,35 @@ fn register_locked(repo: &Path, pod: &str, request: &RegisterClientRequest) -> R
         set_default_remote(repo, request)?;
         refresh_aliases_locked(repo, name, first_primary)?;
     }
+    if let Some(old_url) = old_url.filter(|old| old != &url) {
+        let remotes = Command::new("git")
+            .args(["config", "--get-regexp", r"^remote\..*\.url$"])
+            .current_dir(repo)
+            .success()?;
+        if !String::from_utf8(remotes)?.lines().any(|line| {
+            line.split_once(' ')
+                .is_some_and(|(_, value)| value == old_url)
+        }) {
+            for setting in ["extraHeader", "followRedirects"] {
+                let output = Command::new("git")
+                    .args([
+                        "config",
+                        "--unset-all",
+                        &format!("http.{old_url}.{setting}"),
+                    ])
+                    .current_dir(repo)
+                    .output()?;
+                match output.status.code() {
+                    Some(0 | 5) => {}
+                    _ => {
+                        return Err(anyhow::anyhow!(
+                            "removing retired client credentials failed"
+                        ))
+                    }
+                }
+            }
+        }
+    }
     Ok(primary)
 }
 
@@ -221,7 +344,7 @@ pub fn make_primary(repo: &Path, pod: &str, id: &str) -> Result<RegisterClientRe
     // A fetch invokes the alias hook, which takes the client lock itself.
     let remote = format!("host@{}", request.client.name);
     Command::new("git")
-        .args(["fetch", &remote])
+        .args(["fetch", "--prune", &remote])
         .current_dir(repo)
         .success()?;
     let _lock = lock()?;
@@ -229,10 +352,39 @@ pub fn make_primary(repo: &Path, pod: &str, id: &str) -> Result<RegisterClientRe
         .into_iter()
         .find(|r| r.client.id == id)
         .context("client disappeared during primary selection")?;
-    if current.base_url != request.base_url || current.client.token != request.client.token {
+    if current != request {
         return Err(anyhow::anyhow!(
             "client route changed during primary selection; retry"
         ));
+    }
+    let suffix = format!("@{}", request.client.name);
+    let snapshot: BTreeMap<_, _> = refs(repo, "refs/host/")?
+        .into_iter()
+        .filter(|(reference, _)| reference.ends_with(&suffix))
+        .map(|(reference, oid)| {
+            (
+                reference.replacen("refs/host/", "refs/host-default/", 1),
+                oid,
+            )
+        })
+        .collect();
+    // The client may have deleted or renamed branches while another client
+    // was primary. Remove stale refs before creating directory-shaped names.
+    for (reference, _) in refs(repo, "refs/host-default/")? {
+        if reference.ends_with(&suffix) && !snapshot.contains_key(&reference) {
+            Command::new("git")
+                .args(["update-ref", "-d", &reference])
+                .env(ALIAS_UPDATE_ENV, "1")
+                .current_dir(repo)
+                .success()?;
+        }
+    }
+    for (reference, oid) in snapshot {
+        Command::new("git")
+            .args(["update-ref", &reference, &oid])
+            .env(ALIAS_UPDATE_ENV, "1")
+            .current_dir(repo)
+            .success()?;
     }
     set_default_remote(repo, &request)?;
     register_locked(repo, pod, &request)?;
@@ -248,7 +400,7 @@ pub fn make_primary(repo: &Path, pod: &str, id: &str) -> Result<RegisterClientRe
 // Publish URL, destination refspecs, and primary identity together. A fetch
 // already in flight retains its old client's destination namespace.
 fn set_default_remote(repo: &Path, request: &RegisterClientRequest) -> Result<()> {
-    let config = crate::gateway::resolve_git_dir(repo)?.join("config");
+    let config = config_path(repo)?.context("pod repository is not initialized")?;
     let path = config.with_extension("lock");
     let mut file = OpenOptions::new()
         .write(true)
@@ -263,7 +415,7 @@ fn set_default_remote(repo: &Path, request: &RegisterClientRequest) -> Result<()
             ("remote.rumpelpod.url", url.as_str()),
             (
                 "remote.host.fetch",
-                &format!("+refs/heads/*:refs/host/*@{name}"),
+                &format!("+refs/heads/*:refs/host-default/*@{name}"),
             ),
             ("rumpelpod.primary-client", request.client.id.as_str()),
         ] {
@@ -280,7 +432,10 @@ fn set_default_remote(repo: &Path, request: &RegisterClientRequest) -> Result<()
             .args([
                 "--add",
                 "remote.host.fetch",
-                &format!("+refs/rumpelpod/host-head:refs/host/HEAD@{name}"),
+                &format!(
+                    "+{}:refs/host-default/HEAD@{name}",
+                    crate::pod_metadata::host_head_ref(&request.client.token)
+                ),
             ])
             .current_dir(repo)
             .success()?;
@@ -320,21 +475,24 @@ fn refresh_aliases_locked(repo: &Path, client: &str, seed: bool) -> Result<()> {
             let branch = reference
                 .strip_prefix(prefix)
                 .context("unexpected host ref")?;
-            Command::new("git")
-                .args(["update-ref", &format!("refs/host/{branch}@{client}"), oid])
-                .env(ALIAS_UPDATE_ENV, "1")
-                .current_dir(repo)
-                .success()?;
+            for prefix in ["refs/host-default", "refs/host"] {
+                Command::new("git")
+                    .args(["update-ref", &format!("{prefix}/{branch}@{client}"), oid])
+                    .env(ALIAS_UPDATE_ENV, "1")
+                    .current_dir(repo)
+                    .success()?;
+            }
         }
     }
     let suffix = format!("@{client}");
-    let desired: BTreeMap<_, _> = refs(repo, "refs/host/")?
+    let desired: BTreeMap<_, _> = refs(repo, "refs/host-default/")?
         .into_keys()
         .filter_map(|reference| {
             let branch = reference
-                .strip_prefix("refs/host/")?
+                .strip_prefix("refs/host-default/")?
                 .strip_suffix(&suffix)?;
             if branch.contains('@') {
+                eprintln!("branch '{branch}' is available as host/{branch}@{client}; no ambiguous default alias was created");
                 return None;
             }
             Some((format!("{prefix}{branch}"), reference))
@@ -388,7 +546,7 @@ pub fn refresh_aliases(repo: &Path, updates: &[(String, String, String)]) -> Res
     if std::env::var_os(ALIAS_UPDATE_ENV).is_some()
         || !updates
             .iter()
-            .any(|(_, _, name)| name.starts_with("refs/host/"))
+            .any(|(_, _, name)| name.starts_with("refs/host-default/"))
     {
         return Ok(());
     }

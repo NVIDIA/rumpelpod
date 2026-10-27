@@ -28,8 +28,15 @@ fn codex_detach_reattach() {
 
     // A live daemon-owned frontend must reattach before configuration or
     // credentials needed only for spawning a new frontend are consulted.
-    std::fs::write(repo.path().join(".rumpelpod.json"), "not valid json")
-        .expect("invalidate rumpelpod config");
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(repo.path().join(".rumpelpod.json")).unwrap())
+            .unwrap();
+    config["codex"] = "invalid launch configuration".into();
+    std::fs::write(
+        repo.path().join(".rumpelpod.json"),
+        serde_json::to_vec(&config).unwrap(),
+    )
+    .expect("invalidate spawn-only Codex configuration");
     std::fs::remove_file(home.path().join(".codex/auth.json"))
         .expect("remove host Codex credentials");
     std::fs::remove_file(daemon.bin_dir.join("codex")).expect("remove host Codex binary");

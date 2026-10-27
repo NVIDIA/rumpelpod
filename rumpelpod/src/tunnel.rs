@@ -102,10 +102,24 @@ async fn write_frame<W: AsyncWriteExt + Unpin>(writer: &mut W, frame: &Frame) ->
 
 // ── Pod side ───────────────────────────────────────────────────────────
 
+const SETUP_REJECTED: &str = "tunnel setup rejected: ";
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct SetupRejected(String);
+
+fn reject_setup(error: anyhow::Error) -> ! {
+    eprintln!("{SETUP_REJECTED}{error:#}");
+    std::process::exit(1);
+}
+
 /// Run the in-pod tunnel server.  Binds a TCP listener on loopback,
 /// multiplexes accepted connections over stdout, and demultiplexes
 /// host replies from stdin.  Never returns under normal operation.
 pub fn run_tunnel_server(client: crate::pod_metadata::ClientRoute) -> ! {
+    if let Err(error) = crate::switch_user::switch_user() {
+        reject_setup(error);
+    }
     let rt = tokio::runtime::Runtime::new().expect("creating tokio runtime");
     rt.block_on(async { run_tunnel_server_async(client).await });
     std::process::exit(0);
@@ -147,28 +161,16 @@ async fn run_tunnel_server_async(client: crate::pod_metadata::ClientRoute) {
     if let Err(e) = crate::port_file::write_atomic(path, actual_port) {
         panic!("writing tunnel port file: {e:#}");
     }
-    if crate::pod_clients::is_primary(&client).expect("reading primary client") {
-        crate::port_file::write_atomic(
-            std::path::Path::new(crate::port_file::TUNNEL_PORT_FILE),
-            actual_port,
-        )
-        .expect("recording initial primary tunnel");
-    }
     let registration = crate::pod::types::RegisterClientRequest {
         client,
         base_url: format!("http://127.0.0.1:{actual_port}"),
     };
     if let Err(e) = notify_container_server_gateway_port(&registration).await {
-        panic!("registering pod client: {e:#}");
+        reject_setup(e.context("registering pod client"));
     }
-    let route_path = format!("/opt/rumpelpod/client-{}.json", registration.client.id);
-    let temporary = format!("{route_path}.tmp");
-    std::fs::write(
-        &temporary,
-        serde_json::to_vec(&registration).expect("encoding client route"),
-    )
-    .expect("writing client route");
-    std::fs::rename(&temporary, &route_path).expect("publishing client route");
+    if let Err(error) = crate::pod_clients::store_bootstrap_route(&registration) {
+        reject_setup(error);
+    }
     eprintln!("tunnel listening on port {actual_port}");
 
     let stdout = Arc::new(Mutex::new(tokio::io::stdout()));
@@ -585,13 +587,16 @@ pub async fn start_tunnel(
     target_addr: &str,
     client: &crate::pod_metadata::ClientRoute,
 ) -> Result<TunnelHandle> {
-    crate::control::bounded("git tunnel setup", async {
+    let mut last_error = None;
+    let result = crate::control::bounded("git tunnel setup", async {
     let mut attempt = 0u32;
     loop {
         attempt += 1;
         match start_tunnel_inner(executor, container, target_addr, client).await {
             Ok(handle) => return Ok(handle),
+            Err(e) if e.downcast_ref::<SetupRejected>().is_some() => return Err(e),
             Err(e) => {
+                last_error = Some(format!("{e:#}"));
                 log::warn!(
                     "tunnel to container '{container}' failed (attempt {attempt}): {e:#}. Retrying..."
                 );
@@ -599,7 +604,11 @@ pub async fn start_tunnel(
             }
         }
     }
-    }).await
+    }).await;
+    result.map_err(|error| match last_error {
+        Some(last) => error.context(format!("last tunnel startup error: {last}")),
+        None => error,
+    })
 }
 
 /// Attempt to start a tunnel once.
@@ -661,14 +670,18 @@ async fn start_tunnel_inner(
             .context("reading tunnel stderr")?;
         if n == 0 {
             return Err(anyhow::anyhow!(
-                "tunnel-server stderr closed before readiness signal"
+                "tunnel-server exited before readiness: {}",
+                String::from_utf8_lossy(&stderr_buf).trim()
             ));
         }
         stderr_buf.extend_from_slice(&tmp[..n]);
         if let Ok(s) = std::str::from_utf8(&stderr_buf) {
             // Only consider newline-terminated lines so we don't parse
             // a partial chunk that happens to start with the prefix.
-            for line in s.lines() {
+            for line in s.split_inclusive('\n').filter(|line| line.ends_with('\n')) {
+                if let Some(message) = line.strip_prefix(SETUP_REJECTED) {
+                    return Err(SetupRejected(message.trim().to_string()).into());
+                }
                 if line.starts_with("tunnel listening on port ") {
                     ready = true;
                     break;

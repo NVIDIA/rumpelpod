@@ -204,9 +204,41 @@ fn extract_cache_fields(provider: &str, body: &[u8], fields: &[&str]) -> Vec<u8>
     }
     if provider == "xai" {
         strip_non_user_messages(&mut key_value);
+        normalize_grok_host_tracking(&mut key_value);
     }
 
     serde_json::to_vec(&key_value).unwrap_or_else(|_| body.to_vec())
+}
+
+// Client hostnames are incidental to the injected Git status, just like the
+// workspace path and date. Preserve the logical upstream branch in cache keys.
+fn normalize_grok_host_tracking(value: &mut serde_json::Value) {
+    static UPSTREAM: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?m)^(## [^\r\n]*\.\.\.)host-default/([^\s]+)@[^@\s]+").unwrap()
+    });
+    let Some(messages) = value.get_mut("messages").and_then(|v| v.as_array_mut()) else {
+        return;
+    };
+    for message in messages {
+        let Some(content) = message
+            .get_mut("content")
+            .and_then(|v| v.as_str().map(str::to_string))
+        else {
+            continue;
+        };
+        let Some(start) = content.find("<git_status>") else {
+            continue;
+        };
+        let Some(end) = content[start..]
+            .find("</git_status>")
+            .map(|end| start + end)
+        else {
+            continue;
+        };
+        let normalized = UPSTREAM.replace_all(&content[start..end], "${1}host/${2}");
+        message["content"] =
+            format!("{}{}{}", &content[..start], normalized, &content[end..]).into();
+    }
 }
 
 /// Replace volatile date fragments in the serialized cache fields so
@@ -596,7 +628,7 @@ pub async fn handle_llm_cache_proxy(
 mod tests {
     use serde_json::json;
 
-    use super::{compute_cache_key, normalize_cache_fields};
+    use super::{compute_cache_key, normalize_cache_fields, normalize_grok_host_tracking};
 
     #[test]
     fn openai_cache_key_distinguishes_followup_model_steps() {
@@ -703,6 +735,13 @@ mod tests {
             compute_cache_key("openai", "POST", "/v1/responses", first, fields),
             compute_cache_key("openai", "POST", "/v1/responses", second, fields)
         );
+    }
+
+    #[test]
+    fn grok_host_tracking_normalization_preserves_user_text_and_branch_names() {
+        let mut value = serde_json::json!({"messages": [{"role": "user", "content": "<git_status>\n## test...host-default/feature@work@laptop\n</git_status>\nExplain host-default/main@laptop"}]});
+        normalize_grok_host_tracking(&mut value);
+        assert_eq!(value["messages"][0]["content"], "<git_status>\n## test...host/feature@work\n</git_status>\nExplain host-default/main@laptop");
     }
 
     #[test]

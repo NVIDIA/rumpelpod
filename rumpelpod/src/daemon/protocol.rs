@@ -649,6 +649,7 @@ pub trait Daemon: Send + Sync + 'static {
     // Probe the host and pod, restoring only failed or missing connections.
     fn connect_pod(&self, request: ConnectPodRequest) -> Result<()>;
     fn make_primary(&self, request: ConnectPodRequest) -> Result<()>;
+    fn inspect_pod(&self, request: ConnectPodRequest) -> Result<serde_json::Value>;
 
     // POST /pod/prepared-connection
     fn prepared_pod_connection(
@@ -1100,6 +1101,15 @@ impl Daemon for DaemonClient {
 
         let _: serde_json::Value = read_sse_result(response, "selecting primary client")?;
         Ok(())
+    }
+
+    fn inspect_pod(&self, request: ConnectPodRequest) -> Result<serde_json::Value> {
+        let response = self
+            .client
+            .get(self.url.join("/pod/metadata")?)
+            .json(&request)
+            .send()?;
+        read_sse_result(response, "reading pod creation metadata")
     }
 
     fn prepared_pod_connection(
@@ -1860,6 +1870,15 @@ async fn make_primary_handler<D: Daemon>(
     )
 }
 
+async fn inspect_pod_handler<D: Daemon>(
+    State(daemon): State<Arc<D>>,
+    Json(request): Json<ConnectPodRequest>,
+) -> Response {
+    streaming_result_response("reading pod creation metadata...".into(), move || {
+        daemon.inspect_pod(request)
+    })
+}
+
 async fn prepared_pod_connection_handler<D: Daemon>(
     State(daemon): State<Arc<D>>,
     Json(request): Json<ConnectPodRequest>,
@@ -2137,6 +2156,7 @@ where
         )
         .route("/pod/connect", post(connect_pod_handler::<D>))
         .route("/pod/primary", post(make_primary_handler::<D>))
+        .route("/pod/metadata", get(inspect_pod_handler::<D>))
         .route(
             "/pod/prepared-connection",
             post(prepared_pod_connection_handler::<D>),

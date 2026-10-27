@@ -39,11 +39,24 @@ impl PodClient {
     }
 
     pub async fn new_async(url: &str, token: &str, policy: RetryPolicy) -> Result<Self> {
-        Self::wait_and_connect(url, token, move |msg| match policy {
+        let pod = Self {
+            client: reqwest::Client::builder().gzip(true).build()?,
+            url: url.trim_end_matches('/').to_string(),
+            token: token.to_string(),
+        };
+        let progress = move |msg: &str| match policy {
             RetryPolicy::UserBlocking => eprintln!("{msg}"),
             RetryPolicy::Background => {}
-        })
-        .await
+        };
+        pod.wait_ready_async(Some(&progress), true).await?;
+        Ok(pod)
+    }
+
+    pub async fn complete_creation(&self) -> Result<()> {
+        let _: serde_json::Value = self
+            .post("/creation/complete", &serde_json::json!({}))
+            .await?;
+        Ok(())
     }
 
     pub fn connect(url: &str, token: &str) -> Result<Self> {
@@ -67,7 +80,7 @@ impl PodClient {
                     .send()
                     .await?
                     .error_for_status()?;
-                match read_greeting(response, None).await? {
+                match read_greeting(response, None, true).await? {
                     Some(error) => Err(anyhow::anyhow!("{error}")),
                     None => Ok(()),
                 }
@@ -100,11 +113,15 @@ impl PodClient {
             url: url.trim_end_matches('/').to_string(),
             token: token.to_string(),
         };
-        pod.wait_ready_async(Some(&on_progress)).await?;
+        pod.wait_ready_async(Some(&on_progress), false).await?;
         Ok(pod)
     }
 
-    async fn wait_ready_async(&self, on_progress: Option<&(dyn Fn(&str) + Sync)>) -> Result<()> {
+    async fn wait_ready_async(
+        &self,
+        on_progress: Option<&(dyn Fn(&str) + Sync)>,
+        allow_lifecycle_error: bool,
+    ) -> Result<()> {
         let url = &self.url;
         let token = &self.token;
         // Startup heartbeats keep long lifecycle commands alive. A read
@@ -145,7 +162,7 @@ impl PodClient {
                 format!("container server at {url} did not respond within 30 seconds")
             })??;
 
-        match read_greeting(response, on_progress).await? {
+        match read_greeting(response, on_progress, allow_lifecycle_error).await? {
             Some(lifecycle_err) => Err(anyhow::anyhow!("{lifecycle_err}")),
             None => Ok(()),
         }
@@ -627,6 +644,7 @@ impl PodClient {
 async fn read_greeting(
     resp: reqwest::Response,
     on_progress: Option<&(dyn Fn(&str) + Sync)>,
+    allow_lifecycle_error: bool,
 ) -> Result<Option<String>> {
     let stream = futures_util::stream::try_unfold(resp, |mut resp| async move {
         let chunk = resp.chunk().await.map_err(std::io::Error::other)?;
@@ -663,10 +681,19 @@ async fn read_greeting(
             let obj: serde_json::Value =
                 serde_json::from_str(json_str).context("parsing state event")?;
 
-            return Ok(obj
+            let error = obj
                 .get("lifecycle_error")
                 .and_then(|v| v.as_str())
-                .map(String::from));
+                .map(String::from);
+            if allow_lifecycle_error
+                && obj.get("setup_failed").and_then(|v| v.as_bool()) == Some(false)
+            {
+                if let Some(error) = error {
+                    eprintln!("previous lifecycle command failed: {error}");
+                }
+                return Ok(None);
+            }
+            return Ok(error);
         }
         if trimmed == "event: progress" {
             let mut data_line = String::new();

@@ -126,6 +126,7 @@ pub struct PodServerState {
     /// Gates test-only conveniences (the RUMPELPOD_SERVER_PORT env var
     /// export and the /write-home-files `${containerEnv:...}`
     /// substitution).  Not a public contract.
+    pub setup_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub test_mode: bool,
 }
 
@@ -146,11 +147,7 @@ pub fn run_container_server(
     git_setup: Option<GitSetupParams>,
     test_mode: bool,
 ) -> ! {
-    std::fs::write(
-        crate::pod_clients::WORKSPACE_FILE,
-        serde_json::to_vec(&repo_path).expect("encoding pod workspace"),
-    )
-    .expect("recording pod workspace");
+    crate::switch_user::switch_user().expect("switching to the pod user");
     let lock_file = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -162,11 +159,7 @@ pub fn run_container_server(
         Err((_, nix::errno::Errno::EWOULDBLOCK)) => std::process::exit(0),
         Err((_, error)) => panic!("locking pod server: {error}"),
     };
-    // Drop from root to the container user recorded at image build
-    // time.  Sets uid, gid, supplementary groups, and $HOME/$USER.
-    if let Err(e) = crate::switch_user::switch_user() {
-        eprintln!("warning: failed to switch user: {e:#}");
-    }
+    crate::pod_clients::record_workspace(&repo_path).expect("recording pod workspace");
 
     // The daemon always starts tunnel-server before container-serve
     // so the git HTTP bridge is live when we clone the repo below;
@@ -221,6 +214,7 @@ pub fn run_container_server(
         lifecycle_error: lifecycle_error.clone(),
         setup_progress: setup_progress_tx.clone(),
         setup_done: setup_done_rx,
+        setup_failed: Default::default(),
         test_mode,
     };
 
@@ -249,6 +243,7 @@ pub fn run_container_server(
         .route("/gateway/refresh", post(gateway_refresh_handler))
         .route("/clients", post(register_client_handler))
         .route("/clients/primary", post(make_primary_handler))
+        .route("/creation/complete", post(complete_creation_handler))
         .route("/state", get(state_handler))
         .route(
             "/agent-files/{agent}",
@@ -383,14 +378,13 @@ pub fn run_container_server(
                 if let Err(error) = block_on(super::codex::restore_daemon(&state, &repo_path)) {
                     eprintln!("codex: failed to restore native daemon: {error:#}");
                 }
-                if lifecycle_error.lock().unwrap().is_none() {
-                    crate::pod_metadata::mark_initialized()
-                        .expect("persisting pod setup completion");
-                }
                 let _ = setup_progress_tx.send("setup complete.".to_string());
                 let _ = setup_done_tx.send(true);
             }));
             if let Err(payload) = result {
+                state
+                    .setup_failed
+                    .store(true, std::sync::atomic::Ordering::Release);
                 let msg = if let Some(s) = payload.downcast_ref::<&'static str>() {
                     s.to_string()
                 } else if let Some(s) = payload.downcast_ref::<String>() {
@@ -549,6 +543,8 @@ fn run_setup(
             .expect("submodule setup failed");
         }
 
+        crate::pod_metadata::mark_git_initialized().expect("recording initialized Git workspace");
+
         // Existing branches do not trigger the newly installed reference
         // hook, so the first setup must publish them before the pod is ready.
         progress("pushing initial pod branches...");
@@ -662,6 +658,21 @@ async fn refresh_gateway_base_url(state: &PodServerState, base_url: String) -> R
         .ok_or_else(|| anyhow::anyhow!("ssh relay not configured"))?;
     config.url = base_url;
     Ok(())
+}
+
+async fn complete_creation_handler(
+    State(state): State<PodServerState>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
+    if !*state.setup_done.borrow() || state.lifecycle_error.lock().unwrap().is_some() {
+        return Err(err_json(anyhow::anyhow!(
+            "pod setup has not completed successfully"
+        )));
+    }
+    tokio::task::spawn_blocking(crate::pod_metadata::mark_initialized)
+        .await
+        .expect("metadata finalization task panicked")
+        .map_err(err_json)?;
+    ok_json(serde_json::json!({}))
 }
 
 async fn make_primary_handler(
@@ -842,99 +853,8 @@ fn sse_event(event_type: &str, data: &str) -> String {
     format!("event: {event_type}\ndata: {data}\n\n")
 }
 
-/// Whether any local branch is ahead of, or missing from, its
-/// rumpelpod remote-tracking ref -- i.e. the gateway has not seen the
-/// pod's current branch state.
-///
-/// Successful pushes update `refs/remotes/rumpelpod/<branch>@<pod>`
-/// and, for the configured primary branch, `refs/remotes/rumpelpod/<pod>`
-/// (the `rumpelpod` remote's fetch refspec maps them).  A hook-push
-/// that failed while the gateway was down leaves a remote-tracking ref
-/// behind the branch, which is exactly the condition this detects.
-/// Reads only local refs; no network call.
-#[cfg(test)]
-fn needs_push(repo_path: &Path, pod_name: &str) -> Result<bool> {
-    let primary = primary_branch(repo_path)?;
-    let output = Command::new("git")
-        .args([
-            "for-each-ref",
-            "--format=%(objectname) %(refname:lstrip=2)",
-            "refs/heads/",
-        ])
-        .current_dir(repo_path)
-        .output()
-        .context("listing local branches")?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(anyhow::anyhow!("git for-each-ref failed: {stderr}"));
-    }
-    let listing = String::from_utf8(output.stdout).context("branch listing was not UTF-8")?;
-    for line in listing.lines() {
-        let Some((sha, branch)) = line.split_once(' ') else {
-            return Err(anyhow::anyhow!(
-                "git for-each-ref returned malformed line: {line}"
-            ));
-        };
-        let tracking = format!("refs/remotes/rumpelpod/{branch}@{pod_name}");
-        if !ref_matches(repo_path, &tracking, sha)? {
-            return Ok(true);
-        }
-
-        if branch == primary {
-            let shortcut = format!("refs/remotes/rumpelpod/{pod_name}");
-            if !ref_matches(repo_path, &shortcut, sha)? {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
-}
-
-#[cfg(test)]
-fn primary_branch(repo_path: &Path) -> Result<String> {
-    let output = Command::new("git")
-        .args(["config", "--get", "rumpelpod.pod-name"])
-        .current_dir(repo_path)
-        .output()
-        .context("reading rumpelpod.pod-name")?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(anyhow::anyhow!(
-            "git config rumpelpod.pod-name failed: {stderr}"
-        ));
-    }
-    let primary = String::from_utf8(output.stdout).context("primary branch was not UTF-8")?;
-    let primary = primary.trim();
-    if primary.is_empty() {
-        return Err(anyhow::anyhow!("rumpelpod.pod-name is empty"));
-    }
-    Ok(primary.to_string())
-}
-
-#[cfg(test)]
-fn ref_matches(repo_path: &Path, refname: &str, sha: &str) -> Result<bool> {
-    let output = Command::new("git")
-        .args(["rev-parse", "--verify", "--quiet", refname])
-        .current_dir(repo_path)
-        .output()
-        .with_context(|| format!("resolving ref {refname}"))?;
-    match output.status.code() {
-        Some(0) => {
-            let tracked =
-                String::from_utf8(output.stdout).context("tracked ref sha was not UTF-8")?;
-            Ok(tracked.trim() == sha)
-        }
-        Some(1) => Ok(false),
-        Some(_) | None => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            Err(anyhow::anyhow!("git rev-parse {refname} failed: {stderr}"))
-        }
-    }
-}
-
-/// Force-push pod branches to the gateway only when local refs show the
-/// gateway is behind. Returning failures lets initial setup fail explicitly
-/// while background refreshes can log them for later retry.
+/// Synchronize each attached checkout independently so an unavailable client
+/// does not prevent other destinations from receiving pod branches.
 fn recover_push(repo_path: &Path, pod_name: &str) -> Result<()> {
     crate::pod_clients::sync(repo_path, pod_name, None)
 }
@@ -1013,7 +933,14 @@ async fn events_handler(State(state): State<PodServerState>) -> Response {
         // Send state greeting.
         let current_claude = *state_for_task.claude_state.borrow();
         let current_codex = *state_for_task.codex_state.borrow();
-        let greeting_data = greeting_json(current_claude, current_codex, lifecycle_error);
+        let greeting_data = greeting_json(
+            current_claude,
+            current_codex,
+            lifecycle_error,
+            state_for_task
+                .setup_failed
+                .load(std::sync::atomic::Ordering::Acquire),
+        );
         if tx_setup
             .send(sse_event("state", &greeting_data))
             .await
@@ -1072,10 +999,12 @@ fn greeting_json(
     claude_state: Option<super::types::ClaudeState>,
     codex_state: Option<super::types::CodexState>,
     lifecycle_error: Option<String>,
+    setup_failed: bool,
 ) -> String {
     let cs = serde_json::to_value(claude_state).expect("ClaudeState is serializable");
     let xs = serde_json::to_value(codex_state).expect("CodexState is serializable");
-    let mut obj = serde_json::json!({ "claude_state": cs, "codex_state": xs });
+    let mut obj =
+        serde_json::json!({ "claude_state": cs, "codex_state": xs, "setup_failed": setup_failed });
     if let Some(err) = lifecycle_error {
         obj["lifecycle_error"] = serde_json::Value::String(err);
     }
@@ -1643,44 +1572,50 @@ fn resolve_pod_env(
 
     // Read the baked devcontainer.json.  This is the literal file from
     // the host repo, baked into the prepared image by the daemon.
-    let dc: DevContainer = match std::fs::read(crate::pod_metadata::MANIFEST_PATH) {
-        Ok(bytes) => {
-            serde_json::from_slice::<crate::pod_metadata::Manifest>(&bytes)
-                .expect("invalid pod creation metadata")
-                .devcontainer
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let dc: DevContainer = match std::fs::read_to_string(DEVCONTAINER_CONFIG_PATH) {
-                Ok(json) => json5::from_str(&json).unwrap_or_else(|e| {
-                    eprintln!("warning: failed to parse {DEVCONTAINER_CONFIG_PATH}: {e:#}");
-                    DevContainer::default()
-                }),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => DevContainer::default(),
-                Err(e) => {
-                    eprintln!("warning: failed to read {DEVCONTAINER_CONFIG_PATH}: {e:#}");
-                    DevContainer::default()
-                }
-            };
-            dc
-        }
-        Err(error) => panic!("reading pod creation metadata: {error}"),
-    };
+    let (dc, already_resolved): (DevContainer, bool) =
+        match std::fs::read(crate::pod_metadata::MANIFEST_PATH) {
+            Ok(bytes) => (
+                serde_json::from_slice::<crate::pod_metadata::Manifest>(&bytes)
+                    .expect("invalid pod creation metadata")
+                    .devcontainer,
+                true,
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let dc: DevContainer = match std::fs::read_to_string(DEVCONTAINER_CONFIG_PATH) {
+                    Ok(json) => json5::from_str(&json).unwrap_or_else(|e| {
+                        eprintln!("warning: failed to parse {DEVCONTAINER_CONFIG_PATH}: {e:#}");
+                        DevContainer::default()
+                    }),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => DevContainer::default(),
+                    Err(e) => {
+                        eprintln!("warning: failed to read {DEVCONTAINER_CONFIG_PATH}: {e:#}");
+                        DevContainer::default()
+                    }
+                };
+                (dc, false)
+            }
+            Err(error) => panic!("reading pod creation metadata: {error}"),
+        };
 
     // The server receives the resolved container path. Re-evaluating
     // workspaceFolder here would mistake it for the host workspace.
-    let dc = dc.substitute(&SubstitutionContext {
-        local_env: None,
-        local_workspace_folder: None,
-        local_workspace_folder_basename: None,
-        container_workspace_folder: Some(repo_path.to_string_lossy().to_string()),
-        container_workspace_folder_basename: Some(
-            repo_path
-                .file_name()
-                .map(|name| name.to_string_lossy().to_string())
-                .unwrap_or_else(|| "workspace".to_string()),
-        ),
-        devcontainer_id: None,
-    });
+    let dc = if already_resolved {
+        dc
+    } else {
+        dc.substitute(&SubstitutionContext {
+            local_env: None,
+            local_workspace_folder: None,
+            local_workspace_folder_basename: None,
+            container_workspace_folder: Some(repo_path.to_string_lossy().to_string()),
+            container_workspace_folder_basename: Some(
+                repo_path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "workspace".to_string()),
+            ),
+            devcontainer_id: None,
+        })
+    };
     let lifecycle_config = dc.lifecycle.clone();
 
     // Resolve local host and container environment references in remoteEnv values,
@@ -1688,7 +1623,11 @@ fn resolve_pod_env(
     let remote_env = dc.remote_env.unwrap_or_default();
     let mut resolved_remote: HashMap<String, String> = HashMap::new();
     for (key, value) in &remote_env {
-        let after_local = resolve_local_env_from_map(value, &local_env);
+        let after_local = if already_resolved {
+            value.clone()
+        } else {
+            resolve_local_env_from_map(value, &local_env)
+        };
         let after_container = resolve_container_env_in_process(&after_local);
         resolved_remote.insert(key.clone(), after_container);
     }
@@ -1979,72 +1918,6 @@ fn init_mounts_impl(reader: impl std::io::Read) -> Result<()> {
 #[cfg(test)]
 #[path = "mount_upload_tests.rs"]
 mod mount_upload_tests;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tempfile::TempDir;
-
-    fn git(repo_path: &Path, args: &[&str]) {
-        Command::new("git")
-            .args(args)
-            .current_dir(repo_path)
-            .success()
-            .unwrap_or_else(|e| panic!("git {args:?} failed: {e:#}"));
-    }
-
-    fn git_stdout(repo_path: &Path, args: &[&str]) -> String {
-        let output = Command::new("git")
-            .args(args)
-            .current_dir(repo_path)
-            .success()
-            .unwrap_or_else(|e| panic!("git {args:?} failed: {e:#}"));
-        String::from_utf8(output).unwrap().trim().to_string()
-    }
-
-    #[test]
-    fn needs_push_detects_stale_primary_shortcut() {
-        let temp_dir = TempDir::with_prefix("rumpelpod-needs-push-").unwrap();
-        let repo_path = temp_dir.path();
-
-        git(repo_path, &["init", "--initial-branch=pod"]);
-        git(repo_path, &["config", "user.email", "test@example.com"]);
-        git(repo_path, &["config", "user.name", "Rumpelpod Test"]);
-        git(repo_path, &["config", "rumpelpod.pod-name", "pod"]);
-
-        std::fs::write(repo_path.join("file.txt"), "one\n").unwrap();
-        git(repo_path, &["add", "file.txt"]);
-        git(repo_path, &["commit", "-m", "initial"]);
-        let initial = git_stdout(repo_path, &["rev-parse", "HEAD"]);
-        git(
-            repo_path,
-            &["update-ref", "refs/remotes/rumpelpod/pod@pod", &initial],
-        );
-        assert!(needs_push(repo_path, "pod").unwrap());
-
-        git(
-            repo_path,
-            &["update-ref", "refs/remotes/rumpelpod/pod", &initial],
-        );
-        assert!(!needs_push(repo_path, "pod").unwrap());
-
-        std::fs::write(repo_path.join("file.txt"), "two\n").unwrap();
-        git(repo_path, &["commit", "-am", "second"]);
-        let second = git_stdout(repo_path, &["rev-parse", "HEAD"]);
-        git(
-            repo_path,
-            &["update-ref", "refs/remotes/rumpelpod/pod@pod", &second],
-        );
-
-        assert!(needs_push(repo_path, "pod").unwrap());
-
-        git(
-            repo_path,
-            &["update-ref", "refs/remotes/rumpelpod/pod", &second],
-        );
-        assert!(!needs_push(repo_path, "pod").unwrap());
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Agent files (per-agent state transfer for fork and recreate)
