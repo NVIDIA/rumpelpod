@@ -273,8 +273,10 @@ so a reconnect can be distinguished from a different checkout claiming the same
 name. A name collision fails with instructions to set `clientName`; it never
 replaces an existing registration. Validate names for use in Git remote names
 and ref suffixes, rejecting ambiguous separators such as `@` and `/`. Existing
-registrations retain their names; after hostname drift, set `clientName` to
-the registered name. Registration renaming is not part of this change.
+registrations retain their names automatically when the hostname changes.
+The persistent checkout ID distinguishes that reconnect from a different
+checkout with the same hostname. An explicit conflicting `clientName` is
+rejected. Registration renaming is not part of this change.
 
 Use the existing `<branch>@<source>` convention for fetched client branches:
 

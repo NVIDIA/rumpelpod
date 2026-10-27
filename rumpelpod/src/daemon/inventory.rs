@@ -97,9 +97,11 @@ impl DaemonServer {
             let manifest: Manifest = serde_json::from_str(&record.manifest)?;
             manifest.primary_client == id
         };
+        let (name, name_from_hostname) = crate::pod_metadata::client_name(repo)?;
         Ok(crate::pod_metadata::ClientRoute {
             id,
-            name: crate::pod_metadata::client_name(repo)?,
+            name,
+            name_from_hostname,
             token: if record.git_token.is_empty() {
                 record.token
             } else {

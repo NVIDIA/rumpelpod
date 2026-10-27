@@ -351,8 +351,9 @@ normally. Entering an already connected pod adds no discovery request. Creation
 also skips an existence preflight: if Docker reports that the name is taken,
 rumpel imports the existing pod and asks you to retry the command.
 
-Each checkout is named after its client machine's short hostname. Set
-`clientName` when two checkouts would otherwise have the same name. Pod branches
+Each checkout initially uses its client machine's short hostname. An existing
+pod remembers that checkout's registered name if its hostname later changes.
+Set `clientName` when two checkouts would otherwise have the same name. Pod branches
 synchronize independently to every connected checkout, under the existing
 `rumpelpod/<branch>@<pod>` names, without changing checkout working trees.
 
@@ -518,8 +519,10 @@ Mutually exclusive with `kubernetes`.
 `repoName` selects the pod namespace on the configured engine and defaults to
 the checkout directory name. Names compare exactly, including case.
 `clientName` identifies this checkout's Git source inside pods and defaults to
-the short machine hostname. Keep machine-specific overrides local to that
-checkout. A different checkout cannot claim an already registered client name.
+the short machine hostname for the first registration. Existing pods retain
+that name after hostname changes or removal of the override. A different
+explicit name is rejected for an existing registration. Keep overrides local
+to the checkout. A different checkout cannot claim a registered client name.
 
 ### `containerEngine`
 

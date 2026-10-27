@@ -16,6 +16,178 @@ use crate::common::{
 use crate::executor::{executor_mode, executor_supports_stop, ExecutorMode, ExecutorResources};
 
 #[test]
+fn multi_client_hostname_default_keeps_registered_name() {
+    match executor_mode() {
+        ExecutorMode::Docker => {}
+        ExecutorMode::Podman | ExecutorMode::Ssh | ExecutorMode::K8s => {
+            crate::executor::skip_test();
+            return;
+        }
+    }
+    let repo = TestRepo::new();
+    let home = TestHome::new();
+    let _executor = ExecutorResources::setup(&home);
+    let mut daemon = TestDaemon::start(&home);
+    write_test_devcontainer(&repo, "", "");
+    let hostname = nix::unistd::gethostname().unwrap().into_string().unwrap();
+    let hostname = hostname.split('.').next().unwrap();
+    let original = format!("{hostname}-original");
+    // The override supplies the previous machine name without changing the
+    // test host's hostname underneath other tests.
+    fs::write(
+        repo.path().join(".rumpelpod.json"),
+        serde_json::to_vec(&serde_json::json!({"clientName": original})).unwrap(),
+    )
+    .unwrap();
+    pod_command(&repo, &daemon)
+        .args(["enter", "--create", "test", "--", "true"])
+        .success()
+        .unwrap();
+    pod_command(&repo, &daemon)
+        .args(["stop", "--wait", "test"])
+        .success()
+        .unwrap();
+    fs::write(repo.path().join(".rumpelpod.json"), "{}").unwrap();
+    daemon.kill();
+    let daemon = TestDaemon::start(&home);
+    pod_command(&repo, &daemon)
+        .args(["enter", "test", "--", "git", "fetch", "host"])
+        .success()
+        .unwrap();
+    let remotes = pod_command(&repo, &daemon)
+        .args(["enter", "test", "--", "git", "remote"])
+        .success()
+        .unwrap();
+    let remotes = String::from_utf8(remotes).unwrap();
+    assert!(remotes.lines().any(|r| r == format!("host@{original}")));
+    assert!(!remotes.lines().any(|r| r == format!("host@{hostname}")));
+    pod_command(&repo, &daemon)
+        .args([
+            "enter",
+            "test",
+            "--",
+            "git",
+            "commit",
+            "--no-verify",
+            "--allow-empty",
+            "-m",
+            "same client",
+        ])
+        .success()
+        .unwrap();
+    let commit = Command::new("git")
+        .args(["log", "-1", "--format=%s", "refs/rumpelpod/test"])
+        .current_dir(repo.path())
+        .success()
+        .unwrap();
+    assert_eq!(String::from_utf8(commit).unwrap().trim(), "same client");
+    pod_command(&repo, &daemon)
+        .args(["stop", "--wait", "test"])
+        .success()
+        .unwrap();
+    fs::write(
+        repo.path().join(".rumpelpod.json"),
+        r#"{"clientName":"explicitly-different"}"#,
+    )
+    .unwrap();
+    let rejected = pod_command(&repo, &daemon)
+        .args(["enter", "test", "--", "true"])
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    let error = String::from_utf8_lossy(&rejected.stderr);
+    assert!(error.contains(&format!("This checkout is registered as '{original}'. Set clientName to '{original}' to reconnect.")), "{error}");
+    fs::write(repo.path().join(".rumpelpod.json"), "{}").unwrap();
+    pod_command(&repo, &daemon)
+        .args(["enter", "test", "--", "git", "fetch", "host"])
+        .success()
+        .unwrap();
+}
+
+#[test]
+fn multi_client_same_hostname_requires_distinct_client_name() {
+    match executor_mode() {
+        ExecutorMode::Docker => {}
+        ExecutorMode::Podman | ExecutorMode::Ssh | ExecutorMode::K8s => {
+            crate::executor::skip_test();
+            return;
+        }
+    }
+    let a = TestRepo::new();
+    let b = TestRepo::new();
+    let a_home = TestHome::new();
+    let b_home = TestHome::new();
+    let _executor = ExecutorResources::setup(&a_home);
+    b_home.link_local_bin("docker");
+    let a_daemon = TestDaemon::start(&a_home);
+    let b_daemon = TestDaemon::start(&b_home);
+    write_test_devcontainer(&a, "", "");
+    let namespace = a.path().file_name().unwrap().to_str().unwrap();
+    fs::write(
+        b.path().join(".rumpelpod.json"),
+        serde_json::to_vec(&serde_json::json!({"repoName": namespace})).unwrap(),
+    )
+    .unwrap();
+    pod_command(&a, &a_daemon)
+        .args(["enter", "--create", "test", "--", "touch", "/tmp/original"])
+        .success()
+        .unwrap();
+    pod_command(&b, &b_daemon)
+        .args(["list", "--sync"])
+        .success()
+        .unwrap();
+    let rejected = pod_command(&b, &b_daemon)
+        .args(["enter", "test", "--", "true"])
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    let hostname = nix::unistd::gethostname().unwrap().into_string().unwrap();
+    let hostname = hostname.split('.').next().unwrap();
+    let error = String::from_utf8_lossy(&rejected.stderr);
+    assert!(error.contains(&format!("Client name '{hostname}' is already in use by another checkout. Set a different clientName in .rumpelpod.json.")), "{error}");
+    pod_command(&a, &a_daemon)
+        .args(["enter", "test", "--", "test", "-f", "/tmp/original"])
+        .success()
+        .unwrap();
+    let second = format!("{hostname}-second");
+    fs::write(
+        b.path().join(".rumpelpod.json"),
+        serde_json::to_vec(&serde_json::json!({"repoName": namespace, "clientName": second}))
+            .unwrap(),
+    )
+    .unwrap();
+    pod_command(&b, &b_daemon)
+        .args([
+            "enter",
+            "test",
+            "--",
+            "git",
+            "commit",
+            "--no-verify",
+            "--allow-empty",
+            "-m",
+            "both clients",
+        ])
+        .success()
+        .unwrap();
+    for repo in [&a, &b] {
+        let commit = Command::new("git")
+            .args(["log", "-1", "--format=%s", "refs/rumpelpod/test"])
+            .current_dir(repo.path())
+            .success()
+            .unwrap();
+        assert_eq!(String::from_utf8(commit).unwrap().trim(), "both clients");
+    }
+    let remotes = pod_command(&b, &b_daemon)
+        .args(["enter", "test", "--", "git", "remote"])
+        .success()
+        .unwrap();
+    let remotes = String::from_utf8(remotes).unwrap();
+    assert!(remotes.lines().any(|r| r == format!("host@{hostname}")));
+    assert!(remotes.lines().any(|r| r == format!("host@{second}")));
+}
+
+#[test]
 fn multi_client_default_namespace_and_same_daemon_bindings() {
     match executor_mode() {
         ExecutorMode::Docker => {}

@@ -25,6 +25,7 @@ pub const MANIFEST_PATH: &str = "/opt/rumpelpod/manifest.json";
 pub struct ClientRoute {
     pub id: String,
     pub name: String,
+    pub name_from_hostname: bool,
     pub token: String,
     pub primary: bool,
     pub generation: u64,
@@ -79,8 +80,10 @@ pub fn host_head_ref(token: &str) -> String {
     format!("refs/rumpelpod-host-head/{hash}")
 }
 
-pub fn client_name(path: &Path) -> Result<String> {
-    let name = match load_json_config(path)?.client_name {
+pub fn client_name(path: &Path) -> Result<(String, bool)> {
+    let configured = load_json_config(path)?.client_name;
+    let name_from_hostname = configured.is_none();
+    let name = match configured {
         Some(name) => name,
         None => nix::unistd::gethostname()?
             .into_string()
@@ -96,7 +99,7 @@ pub fn client_name(path: &Path) -> Result<String> {
     {
         return Err(anyhow::anyhow!("invalid clientName {name:?}"));
     }
-    Ok(name)
+    Ok((name, name_from_hostname))
 }
 
 pub fn repo_name(path: &Path) -> Result<String> {

@@ -16,3 +16,7 @@ Keep lifecycle recovery and agent initialization owned by the pod.
 Preserve default-host upstreams across forks and reconcile deleted
 branches when selecting a primary client. Cover concurrent clients,
 creator disconnects, Compose snapshots, and warm-path discovery counts.
+
+Keep registered client names when a machine hostname changes. Reject
+another checkout with the same name and explain how clientName resolves
+the collision without replacing an existing registration.

@@ -125,10 +125,11 @@ fn git_config(repo: &Path, key: &str, value: &str) -> Result<()> {
 
 pub fn register(repo: &Path, pod: &str, request: &RegisterClientRequest) -> Result<bool> {
     let _lock = lock()?;
-    validate_generation(request)?;
-    let primary = register_locked(repo, pod, request)?;
-    register_submodules_locked(repo, pod, request)?;
-    store_registration_locked(request)?;
+    let request = resolve_registration_locked(request)?;
+    validate_generation(&request)?;
+    let primary = register_locked(repo, pod, &request)?;
+    register_submodules_locked(repo, pod, &request)?;
+    store_registration_locked(&request)?;
     Ok(primary)
 }
 
@@ -172,7 +173,35 @@ fn store_registration_locked(request: &RegisterClientRequest) -> Result<()> {
 
 pub fn store_bootstrap_route(request: &RegisterClientRequest) -> Result<()> {
     let _lock = lock()?;
-    store_registration_locked(request)
+    let request = resolve_registration_locked(request)?;
+    store_registration_locked(&request)
+}
+
+// Hostnames supply the initial name. The pod's registration remains authoritative
+// on reconnect so a machine rename cannot rename its Git remotes.
+fn resolve_registration_locked(request: &RegisterClientRequest) -> Result<RegisterClientRequest> {
+    let mut request = request.clone();
+    let existing = registrations()?;
+    if let Some(previous) = existing.iter().find(|r| r.client.id == request.client.id) {
+        if request.client.name_from_hostname {
+            request.client.name.clone_from(&previous.client.name);
+        } else if previous.client.name != request.client.name {
+            let name = &previous.client.name;
+            return Err(anyhow::anyhow!(
+                "This checkout is registered as '{name}'. Set clientName to '{name}' to reconnect."
+            ));
+        }
+    }
+    if existing
+        .iter()
+        .any(|r| r.client.id != request.client.id && r.client.name == request.client.name)
+    {
+        let name = &request.client.name;
+        return Err(anyhow::anyhow!(
+            "Client name '{name}' is already in use by another checkout. Set a different clientName in .rumpelpod.json."
+        ));
+    }
+    Ok(request)
 }
 
 fn register_submodules_locked(
@@ -198,20 +227,6 @@ fn register_submodules_locked(
 }
 
 fn register_locked(repo: &Path, pod: &str, request: &RegisterClientRequest) -> Result<bool> {
-    for existing in registrations()? {
-        if existing.client.id == request.client.id && existing.client.name != request.client.name {
-            return Err(anyhow::anyhow!(
-                "checkout is registered as '{}'; set clientName to that name when reconnecting",
-                existing.client.name
-            ));
-        }
-        if existing.client.id != request.client.id && existing.client.name == request.client.name {
-            return Err(anyhow::anyhow!(
-                "client name '{}' is already used by another checkout; set clientName",
-                request.client.name
-            ));
-        }
-    }
     git_config(repo, "rumpelpod.pod-name", pod)?;
     let id = &request.client.id;
     let name = &request.client.name;
