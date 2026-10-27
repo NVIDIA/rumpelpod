@@ -18,7 +18,7 @@ fn multi_client_codex_preserves_pod_credentials() {
             return;
         }
     }
-    let (a_home, a, _executor, a_daemon) = setup_codex_test_repo();
+    let (a_home, a, _executor, mut a_daemon) = setup_codex_test_repo();
     let b = TestRepo::new();
     let b_home = TestHome::new();
     b_home.link_local_bin("docker");
@@ -42,6 +42,12 @@ fn multi_client_codex_preserves_pod_credentials() {
     first.wait_for_ready();
     pod_command(&b, &b_daemon)
         .args(["list", "--sync"])
+        .success()
+        .unwrap();
+    drop(first);
+    a_daemon.kill();
+    pod_command(&b, &b_daemon)
+        .args(["stop", "--wait", "test"])
         .success()
         .unwrap();
     let mut second = CodexSession::spawn(&b, &b_daemon, b_home.path(), &[]);

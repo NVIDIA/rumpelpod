@@ -9,6 +9,7 @@ pub mod git_setup;
 pub mod lifecycle;
 pub mod pty;
 pub mod server;
+mod ssh_agent;
 pub mod types;
 
 pub use client::PodClient;

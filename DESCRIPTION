@@ -1,24 +1,22 @@
-Use pods across checkouts with one Git source
+Use pods across checkouts with a fixed Git host
 
-Identify pods by repository name on the selected container engine so
-checkouts at different paths can reach the same workspace. Persist
-creation metadata so reconnect uses the original settings and agent
-state. Keep connected commands and cached listing free of discovery
-requests. Discover explicitly with list --sync or after a create
-conflict.
+Identify pods by repository name on the selected engine so checkouts at
+different paths can reach the same workspace. Persist creation metadata
+and agent state. Keep connected commands free of discovery requests.
 
-Keep one checkout as the source of host branches and SSH credentials.
-Allow explicit Git takeover while every attached checkout automatically
-receives pod branches. Persistent checkout IDs avoid hostname
-collisions. Restrict delivery credentials to pod refs and LFS uploads.
-Isolate source snapshots so an older fetch cannot overwrite the selected
-owner's view. Deliver immutable branch snapshots so concurrent commits
-cannot skip LFS uploads. Reconcile submodules and recipients
-independently on reconnect.
+The creating checkout remains the primary Git host for the pod's
+lifetime. Every attached checkout receives pod branches automatically,
+including missed commits and deletions. Keep local branches and working
+files intact. Deliver immutable branch snapshots and serialize writes to
+shared Git stores so overlapping clients cannot overwrite newer work or
+miss LFS.
 
-Hold ref ownership through Git backend completion to prevent stale
-pushes from racing pod replacement. Preserve ownership across worktrees
-and refresh per-instance port state when a replacement is imported.
+Forward each client's configured SSH agent independently of Git
+ownership. Prefer the primary's agent when it has keys, otherwise try
+connected secondary agents. Pin each agent connection until it closes.
 
-Require a known destination store before submodule delivery can start,
-and apply the same ref access checks to submodules as to the root repo.
+Preserve credentials and creation settings across secondary restarts.
+Allow secondary enter, exec, cp, agents, and forks while the primary is
+offline. Each fork uses its creating checkout as its own primary host.
+Protect ref ownership through backend completion and apply the same
+access checks to root repositories and initialized submodules.

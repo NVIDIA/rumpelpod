@@ -570,9 +570,6 @@ pub struct RecreateCommand {
 
 #[derive(Args)]
 pub struct ConnectCommand {
-    /// Make this checkout the pod's Git source and SSH agent source.
-    #[arg(long)]
-    pub take_over_git: bool,
     /// Name of the pod to connect
     #[arg(value_parser = validate_pod_name, add = PodNameCompleter::candidates())]
     pub name: String,

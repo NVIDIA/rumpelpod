@@ -208,7 +208,7 @@ pub fn setup_git_impl(req: &GitSetupRequest) -> Result<()> {
 
     // Fetch from host (pulls extra_host_fetch refspecs too).
     Command::new("git")
-        .args(["fetch", "host"])
+        .args(["fetch", "--prune", "host"])
         .current_dir(repo_path)
         .success()?;
 
@@ -609,6 +609,36 @@ fn create_or_reset_branch(repo_path: &Path, branch: &GitSetupBranch) -> Result<(
     }
 
     if let Some(ref upstream) = branch.upstream {
+        let missing_host_branch = match upstream.strip_prefix("host/") {
+            Some(host_branch) => {
+                let repository = git2::Repository::open(repo_path)?;
+                let reference =
+                    repository.find_reference(&format!("refs/remotes/host/{host_branch}"));
+                match reference {
+                    Ok(_) => None,
+                    Err(error) if error.code() == git2::ErrorCode::NotFound => Some(host_branch),
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            None => None,
+        };
+        if let Some(host_branch) = missing_host_branch {
+            // A fork's creating checkout may not have its parent's upstream.
+            // Keep the relationship without requiring a fetched tracking ref.
+            for (key, value) in [
+                (format!("branch.{name}.remote"), "host".to_string()),
+                (
+                    format!("branch.{name}.merge"),
+                    format!("refs/heads/{host_branch}"),
+                ),
+            ] {
+                Command::new("git")
+                    .args(["config", &key, &value])
+                    .current_dir(repo_path)
+                    .success()?;
+            }
+            return Ok(());
+        }
         Command::new("git")
             .args(["branch", "--set-upstream-to", upstream, name])
             .current_dir(repo_path)
@@ -998,7 +1028,7 @@ fn configure_submodule(
         .success()?;
 
     Command::new("git")
-        .args(["fetch", "host"])
+        .args(["fetch", "--prune", "host"])
         .current_dir(&sub_path)
         .success()
         .with_context(|| format!("fetching host in submodule '{displaypath}'"))?;

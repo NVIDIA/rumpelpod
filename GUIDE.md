@@ -357,19 +357,29 @@ commits and branch deletions. Local branches and working files are untouched.
 Checkout identities are stored locally, so duplicate hostnames and hostname
 changes need no configuration.
 
-The creating checkout supplies the pod's `host` remote and SSH agent. Secondary
-checkouts receive pod commits without exposing their branches. `git fetch host
-main` always reads the current owner's `main`. If that owner is offline, the
-fetch fails. Other clients can still use the pod and receive its commits.
+The creating checkout is the pod's primary Git host for its lifetime. `host`
+fetches its branches, and `rumpelpod` fetches its view of other pods. Secondary
+checkouts receive pod commits without exposing their branches. If the primary
+is offline, fetching from `host` fails. Connecting another checkout never changes
+that source. A fork uses its creating checkout as its own primary host. Upstream
+branch names are preserved even if the new primary does not have those branches.
 
-Run `rumpel connect my-pod --take-over-git` to make the invoking checkout the
-source for `host`, the peer `rumpelpod` remote, and the default SSH agent.
-Takeover replaces the visible host branch snapshot, including deleted branches.
-The previous owner continues to receive pod commits. Reconnecting it does not
-reclaim ownership. Delivery failures are reported per checkout and retried on
-reconnection. A successful commit does not mean every checkout received it.
-If a submodule was not initialized when a checkout connected, initialize it and reconnect
-before its branches can sync.
+SSH forwarding is independent of Git ownership. The pod's agent socket prefers
+the primary's forwarded agent when it responds and has keys. Otherwise it tries
+other connected checkouts using their `sshAgent` settings. Each agent connection
+stays with the chosen agent until it closes. New connections prefer the primary
+again when it returns. An available key is not necessarily accepted by a given
+SSH server, and failed authentication does not switch agents mid-connection.
+
+Secondary clients can start a stopped pod and use `enter`, `exec`, `cp`, Claude,
+Codex, and `fork` while the primary is offline. Files, saved agent credentials,
+and creation-time environment values remain in the pod. Startup commands that
+need an unavailable external service can still fail.
+
+Delivery failures are reported per checkout and retried on reconnection. A
+successful commit does not mean every checkout received it. If a submodule was
+not initialized when a checkout connected, initialize it and reconnect before
+its branches can sync.
 
 The pod keeps its creation-time devcontainer configuration. Changes in either
 checkout do not change its workspace path, user, or lifecycle configuration;
@@ -549,7 +559,9 @@ Controls the SSH agent relayed into the pod and image builds.
 | `keys` | array of paths | `[]` | loads key files into the isolated per-pod agent through local `ssh-add`, with relative paths starting at the repository root and `~/` expanding to the user's home directory |
 | `ambient` | bool | `false` | forwards the invoking shell's agent |
 
-`keys` and `ambient` are mutually exclusive.
+`keys` and `ambient` are mutually exclusive. Ambient mode remembers the newest
+live agent supplied by commands from this checkout. Other checkouts served by
+the same daemon keep their own ambient agent candidates.
 With neither field configured, keys can still be managed with `rumpel ssh-add`. The command rejects ambient pods.
 
 ### `kubernetes`

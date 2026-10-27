@@ -177,11 +177,11 @@ replace reserved labels. Large config blobs and tokens do not belong in labels.
 
 | State | Contents and authority |
 | --- | --- |
-| Immutable creation manifest | Schema, names, instance ID, creation time, creator version, source checkout path for diagnostics, and image reference. |
+| Immutable creation manifest | Schema, names, instance ID, creation time, creator version, creator checkout identity, source path, and image reference. |
 | Configuration snapshot | Raw devcontainer JSON/JSONC; resolved launch configuration, user and workspace path, mounts, captured local environment substitutions, ports, and lifecycle commands. |
 | Compose snapshot | Rendered Compose model, generated override, project and service names, and resources belonging to this instance. |
 | Private bootstrap state | Pod API bearer token and required secret launch values, separate from ordinary inspect output. |
-| Mutable pod state | Initialization status, lifecycle completion, agent configuration initialization, primary Git client, and client registrations. |
+| Mutable pod state | Initialization status, lifecycle completion, agent configuration initialization and client registrations. |
 | Local client state | Checkout bindings, connection endpoints, transport handles, forwarded local ports, SSH sockets, local agent proxies, and inventory freshness. |
 
 Raw configuration alone is insufficient: `${localWorkspaceFolder}`, local
@@ -255,46 +255,39 @@ reverse tunnel. Hostnames do not identify clients or name Git refs. There is
 no `clientName` setting. The pod API token identifies the shared pod while
 checkout credentials identify a specific Git route.
 
-The creator initially owns the Git source. Inside the pod, `host` fetches that
-checkout's branches and `rumpelpod` fetches its view of other pods. The default
-SSH agent also comes from that checkout. Secondary clients can use the pod and
-receive its branches without exposing their own branches. An unavailable owner
-causes a source fetch to fail. There is no fallback to another checkout.
+The creator is the primary Git host for the pod's lifetime. Inside the pod,
+`host` fetches that checkout's branches and `rumpelpod` fetches its view of other
+pods. Secondary clients receive pod commits without exposing their branches.
+There is no command or protocol endpoint to change the primary. Reconnection,
+restart, and database reconstruction preserve the creator identity captured in
+the pod manifest. Kubernetes retains its original bootstrap registration.
 
-`rumpel connect POD --take-over-git` explicitly selects the invoking checkout
-as the new source. Ordinary registration, reconnect, delivery, and merge do not
-transfer ownership. The former owner stays a delivery recipient. Ownership is
-stored in the pod's Git configuration and overrides the creator recorded in the
-creation manifest.
+The host refs use Git's ordinary `refs/remotes/host/*` namespace. There are no
+source selection epochs or symbolic aliases. Fetched host refs are evidence for
+LFS delivery only to the creator's checkout. Other recipients have their own
+acknowledgment refs. Delivery snapshots remain immutable so a concurrent commit
+cannot change the tips after LFS preparation.
 
-Takeover fetches a fresh snapshot and prepares every repository configuration
-before publishing the new source. A config lock conflict leaves the old source
-intact. Errors during publication restore the previous configs and aliases.
-Rollback errors are reported explicitly.
-The snapshot has a unique internal namespace under `refs/rumpelpod-source/`.
-The `host` URL, fetch refspec, owner ID, and snapshot ID are published together
-using Git's configuration lock. Conventional `refs/remotes/host/*` aliases
-refer to the selected snapshot. The alias list is persisted so branch deletion
-and file to directory transitions can be reconciled. Branches containing `@`
-retain their ordinary names.
+SSH forwarding is independent of the Git source. Each registered checkout offers
+its configured or ambient agent through its existing tunnel. Ambient sockets
+are remembered per checkout, even when one daemon serves multiple checkouts. On a new connection
+to the pod's agent socket, probe the creator first and then other clients in a
+stable order. Prefer agents that respond with keys. If all responsive agents are
+empty, keep an empty agent usable for ssh-add. Bound each probe so a stalled
+primary does not prevent fallback. There are no probes on ordinary pod commands.
 
-Each source selection uses a new snapshot ID, even when returning to the same
-checkout. An older fetch finishes in its original snapshot. Its hook checks the
-current selection before refreshing aliases, so it cannot overwrite the new
-owner's view. Host upstreams continue to mean the current owner through fork
-and restart. There are no named client source remotes.
-
-Client registration and takeover are serialized in the pod. Route generations
-reject stale reconnects. The default SSH route follows the same source change.
-Git operations retain the route they started with or fail if that route is
-lost. Takeover does not redirect an operation already in progress.
+An agent connection remains attached to the selected client for its lifetime.
+A disconnect ends that connection. A later connection reevaluates availability
+and again prefers the primary. Never replay signing requests against a different
+agent. Key availability does not establish whether a target SSH server accepts
+those keys. SSH fallback never grants Git source ownership.
 
 Every registered checkout has a private delivery remote. Its credentials allow
-receive-pack and LFS upload, but not upload-pack, LFS download, or SSH agent
-access. Receive-pack hides checkout heads and advertises the pod ref namespace.
-The host hook permits changes only to that pod's refs. Source credentials are
-provided on creation or explicit takeover and are not installed for secondary
-checkouts. This separates automatic delivery from source access.
+receive-pack, LFS upload, and its configured SSH agent, but not upload-pack or
+LFS download. Receive-pack hides checkout heads and advertises the pod ref
+namespace. The host hook permits changes only to that pod's refs. Source Git
+credentials are supplied only by the creator. Registrations are serialized and
+route generations reject stale reconnects.
 
 Automatic delivery reconciles the complete pod branch set on commit, attachment,
 and reconnect, including deletions. Repositories and recipients sync independently.
@@ -382,7 +375,7 @@ Implement in this order, with integration tests at each step:
    `exec_connection`, and existing agent fast paths. Add list host selection and
    ensure explicit sync connects even without any local pod records.
 4. Cover stop, delete, fork, recreate, and Compose reservations, and expose
-   inspection and Git source takeover. Update user documentation to explain
+   creation metadata inspection. Update user documentation to explain
    namespace collisions and Git routing.
 
 The main integration fixture uses two separate checkouts named alike, two homes
@@ -412,14 +405,16 @@ Required cases include:
   bypassed by explicit inventory sync. Unrelated creation errors do not import
   or modify arbitrary containers. Creation confirmation no longer lists pods.
 - A and B attach simultaneously, keep distinct tunnels, and synchronize refs to
-  the intended checkout. Primary loss and explicit transfer have the specified
-  Git/SSH behavior. Reconnecting an old session cannot unregister its replacement.
+  the intended checkout. Primary loss has the specified Git behavior and SSH agents fall back
+  independently. Reconnecting an old session cannot unregister its replacement.
 - Duplicate hostnames and hostname changes do not affect identity. Secondary
-  credentials cannot fetch heads or download LFS objects. `git fetch host main`
-  keeps selecting the creator until explicit takeover. Takeover removes stale
-  host aliases, including branch to directory transitions. Old fetch completion
-  cannot overwrite the current aliases. An old owner reconnect cannot reclaim
-  ownership. Test delivery, deletion catch-up, LFS, submodules, and worktrees.
+  Git credentials cannot fetch heads or download LFS objects. `git fetch host
+  main` always selects the creator, including after restart or DB reconstruction.
+  Cover secondary restart, retained secrets, enter, exec, cp, fork, and agent
+  startup while the primary is offline. A fork has its own creating checkout
+  as primary. Verify SSH primary preference, fallback, signing, and connection
+  pinning without changing the Git source. Keep delivery, deletion catch-up,
+  LFS, submodule, and worktree coverage.
 - Two creators collide safely; incomplete metadata is never adopted as ready;
   a stale delete cannot remove a newly recreated instance. Exercise both plain
   containers and Compose anchors, including failed cleanup.

@@ -15,7 +15,6 @@ use crate::pod::types::RegisterClientRequest;
 use crate::CommandExt;
 
 pub const WORKSPACE_FILE: &str = "/opt/rumpelpod/workspace.json";
-const ALIAS_UPDATE_ENV: &str = "RUMPELPOD_ALIAS_UPDATE";
 
 pub fn record_workspace(repo: &Path) -> Result<()> {
     write_json(Path::new(WORKSPACE_FILE), &repo.to_path_buf())
@@ -75,7 +74,17 @@ fn repo_primary_id(repo: &Path) -> Result<Option<String>> {
 }
 
 pub fn is_primary(client: &crate::pod_metadata::ClientRoute) -> Result<bool> {
-    Ok(primary_id()?.map_or(client.primary, |id| id == client.id))
+    match fs::read(crate::pod_metadata::MANIFEST_PATH) {
+        Ok(bytes) => {
+            let manifest: crate::pod_metadata::Manifest = serde_json::from_slice(&bytes)?;
+            Ok(manifest.creator_client == client.id)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // Kubernetes bootstrap has no creation manifest.
+            Ok(primary_id()?.map_or(client.primary, |id| id == client.id))
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 pub fn primary_route() -> Result<Option<RegisterClientRequest>> {
@@ -150,11 +159,7 @@ fn validate_generation(request: &RegisterClientRequest) -> Result<()> {
     let path = format!("/opt/rumpelpod/client-{id}.json");
     match fs::read(path) {
         Ok(bytes) => {
-            let mut previous: RegisterClientRequest = serde_json::from_slice(&bytes)?;
-            previous
-                .client
-                .source_token
-                .clone_from(&request.client.source_token);
+            let previous: RegisterClientRequest = serde_json::from_slice(&bytes)?;
             if previous.client.generation > request.client.generation
                 || (previous.client.generation == request.client.generation && previous != *request)
             {
@@ -189,15 +194,10 @@ pub fn store_bootstrap_route(request: &RegisterClientRequest) -> Result<()> {
     store_registration_locked(&request)
 }
 
-// A reconnect may refresh a route, but only takeover grants source access.
+// Reconnection restores the creator's route without granting another checkout
+// access to source branches.
 fn resolve_registration_locked(request: &RegisterClientRequest) -> Result<RegisterClientRequest> {
     let mut request = request.clone();
-    if let Some(previous) = registrations()?
-        .into_iter()
-        .find(|r| r.client.id == request.client.id)
-    {
-        request.client.source_token = previous.client.source_token;
-    }
     if !is_primary(&request.client)? {
         request.client.source_token = None;
     }
@@ -278,278 +278,9 @@ fn register_locked(repo: &Path, pod: &str, request: &RegisterClientRequest) -> R
     )?;
     let primary = is_primary(&request.client)?;
     if primary {
-        let first = repo_primary_id(repo)?.is_none();
-        let epoch = if first {
-            crate::git_http_server::SharedGitServerState::generate_token()
-        } else {
-            source_epoch(repo)?
-        };
-        set_default_remote(repo, request, &epoch)?;
-        refresh_aliases_locked(repo, &epoch, first)?;
+        git_config(repo, "rumpelpod.primary-client", id)?;
     }
     Ok(primary)
-}
-
-pub fn take_over_git(
-    repo: &Path,
-    pod: &str,
-    id: &str,
-    source_token: &str,
-) -> Result<RegisterClientRequest> {
-    let _lock = lock()?;
-    let mut request = registrations()?
-        .into_iter()
-        .find(|r| r.client.id == id)
-        .context("checkout is not registered with this pod")?;
-    request.client.source_token = Some(source_token.to_string());
-    // Never reuse a snapshot. An old fetch can finish after takeover, even
-    // when ownership returns to the same checkout later.
-    let epoch = crate::git_http_server::SharedGitServerState::generate_token();
-    fetch_source_snapshot(repo, &request, &epoch)?;
-    for submodule in crate::gateway::detect_submodules(repo) {
-        let mut route = request.clone();
-        route.base_url = format!("{}/submodules/{}", request.base_url, submodule.displaypath);
-        let path = repo.join(&submodule.displaypath);
-        fetch_source_snapshot(&path, &route, &epoch)?;
-    }
-    let registration_path =
-        PathBuf::from(format!("/opt/rumpelpod/client-{}.json", request.client.id));
-    write_json(&registration_path, &request)?;
-    let mut repositories = vec![(repo.to_path_buf(), request.clone())];
-    for submodule in crate::gateway::detect_submodules(repo) {
-        let mut route = request.clone();
-        route.base_url = format!("{}/submodules/{}", request.base_url, submodule.displaypath);
-        repositories.push((repo.join(submodule.displaypath), route));
-    }
-    // Acquire every Git config lock before publishing any source change.
-    // A busy submodule or root repository must leave the whole selection intact.
-    let mut configs = repositories
-        .iter()
-        .map(|(path, route)| prepare_default_remote(path, route, &epoch))
-        .collect::<Result<Vec<_>>>()?;
-    let result = (|| -> Result<()> {
-        for config in &mut configs {
-            config.publish()?;
-        }
-        for (path, _) in &repositories {
-            refresh_aliases_locked(path, &epoch, false)?;
-        }
-        register_submodules_locked(repo, pod, &request)?;
-        Ok(())
-    })();
-    if let Err(error) = result {
-        let mut rollback_errors = Vec::new();
-        for (config, (path, _)) in configs.iter_mut().zip(&repositories) {
-            if let Err(rollback) = config
-                .restore()
-                .and_then(|()| refresh_aliases_locked(path, &source_epoch(path)?, false))
-            {
-                rollback_errors.push(format!("{}: {rollback:#}", path.display()));
-            }
-        }
-        if !rollback_errors.is_empty() {
-            return Err(error.context(format!("Git takeover failed and its previous configuration could not be fully restored.\n{}", rollback_errors.join("\n"))));
-        }
-        return Err(error.context("Git takeover failed. The previous source was restored."));
-    }
-    store_registration_locked(&request)?;
-    Ok(request)
-}
-
-fn fetch_source_snapshot(repo: &Path, request: &RegisterClientRequest, epoch: &str) -> Result<()> {
-    let token = request
-        .client
-        .source_token
-        .as_ref()
-        .context("source credential missing")?;
-    let url = format!("{}/rumpelpod.git", request.base_url);
-    // Pass credentials through the environment so a failed fetch cannot print them.
-    let output = Command::new("git")
-        .env("GIT_CONFIG_COUNT", "2")
-        .env("GIT_CONFIG_KEY_0", format!("http.{url}.extraHeader"))
-        .env(
-            "GIT_CONFIG_VALUE_0",
-            format!("Authorization: Bearer {token}"),
-        )
-        .env("GIT_CONFIG_KEY_1", format!("http.{url}.followRedirects"))
-        .env("GIT_CONFIG_VALUE_1", "false")
-        .env(ALIAS_UPDATE_ENV, "1")
-        .env("GIT_HTTP_LOW_SPEED_LIMIT", "1")
-        .env("GIT_HTTP_LOW_SPEED_TIME", "5")
-        .args([
-            "fetch",
-            "--no-tags",
-            &url,
-            &format!("+refs/heads/*:refs/rumpelpod-source/{epoch}/*"),
-            &format!(
-                "+{}:refs/rumpelpod-source/{epoch}/HEAD",
-                crate::pod_metadata::host_head_ref(token)
-            ),
-        ])
-        .current_dir(repo)
-        .output()?;
-    if !output.status.success() {
-        return Err(anyhow::anyhow!(
-            "Fetching the proposed Git source failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    Ok(())
-}
-
-fn source_epoch(repo: &Path) -> Result<String> {
-    let bytes = Command::new("git")
-        .args(["config", "--get", "rumpelpod.source-epoch"])
-        .current_dir(repo)
-        .success()?;
-    Ok(String::from_utf8(bytes)?.trim().to_string())
-}
-
-// Publish URL, destination refspecs, and primary identity together. A fetch
-// already in flight retains its old client's destination namespace.
-struct PendingConfig {
-    config: PathBuf,
-    path: PathBuf,
-    previous: Vec<u8>,
-    published: bool,
-}
-
-impl PendingConfig {
-    fn publish(&mut self) -> Result<()> {
-        fs::rename(&self.path, &self.config)?;
-        self.published = true;
-        Ok(())
-    }
-
-    fn restore(&mut self) -> Result<()> {
-        if self.published {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&self.path)?;
-            self.published = false;
-            file.write_all(&self.previous)?;
-            fs::rename(&self.path, &self.config)?;
-            self.published = true;
-        }
-        Ok(())
-    }
-}
-
-impl Drop for PendingConfig {
-    fn drop(&mut self) {
-        if !self.published {
-            if let Err(error) = fs::remove_file(&self.path) {
-                eprintln!("Removing staged Git configuration failed: {error}");
-            }
-        }
-    }
-}
-
-fn set_default_remote(repo: &Path, request: &RegisterClientRequest, epoch: &str) -> Result<()> {
-    prepare_default_remote(repo, request, epoch)?.publish()
-}
-
-fn prepare_default_remote(
-    repo: &Path,
-    request: &RegisterClientRequest,
-    epoch: &str,
-) -> Result<PendingConfig> {
-    let config = config_path(repo)?.context("pod repository is not initialized")?;
-    let path = config.with_extension("lock");
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)?;
-    let mut pending = PendingConfig {
-        previous: Vec::new(),
-        config,
-        path: path.clone(),
-        published: false,
-    };
-    pending.previous = fs::read(&pending.config)?;
-    let result = (|| -> Result<()> {
-        file.write_all(&pending.previous)?;
-        let token = request
-            .client
-            .source_token
-            .as_ref()
-            .context("source credential missing")?;
-        let url = format!("{}/rumpelpod.git", request.base_url);
-        let previous = Command::new("git")
-            .args(["config", "--file"])
-            .arg(&path)
-            .args(["--get", "remote.host.url"])
-            .output()?;
-        match previous.status.code() {
-            Some(0) => {
-                let old_url = String::from_utf8(previous.stdout)?.trim().to_string();
-                if old_url != url {
-                    for setting in ["extraHeader", "followRedirects"] {
-                        let output = Command::new("git")
-                            .args(["config", "--file"])
-                            .arg(&path)
-                            .args(["--unset-all", &format!("http.{old_url}.{setting}")])
-                            .output()?;
-                        match output.status.code() {
-                            Some(0 | 5) => {}
-                            _ => {
-                                return Err(anyhow::anyhow!(
-                                    "Removing retired source credentials failed."
-                                ))
-                            }
-                        }
-                    }
-                }
-            }
-            Some(1) => {}
-            _ => return Err(anyhow::anyhow!("Reading the previous source URL failed.")),
-        }
-        for (key, value) in [
-            ("remote.host.url", url.as_str()),
-            ("remote.rumpelpod.url", url.as_str()),
-            (
-                "remote.host.fetch",
-                &format!("+refs/heads/*:refs/rumpelpod-source/{epoch}/*"),
-            ),
-            ("rumpelpod.primary-client", request.client.id.as_str()),
-            ("rumpelpod.source-epoch", epoch),
-            (
-                &format!("http.{url}.extraHeader"),
-                &format!("Authorization: Bearer {token}"),
-            ),
-            (&format!("http.{url}.followRedirects"), "false"),
-        ] {
-            let output = Command::new("git")
-                .args(["config", "--file"])
-                .arg(&path)
-                .args(["--replace-all", key, value])
-                .current_dir(repo)
-                .output()?;
-            if !output.status.success() {
-                return Err(anyhow::anyhow!(
-                    "Updating Git source configuration failed ({key})."
-                ));
-            }
-        }
-        Command::new("git")
-            .args(["config", "--file"])
-            .arg(&path)
-            .args([
-                "--add",
-                "remote.host.fetch",
-                &format!(
-                    "+{}:refs/rumpelpod-source/{epoch}/HEAD",
-                    crate::pod_metadata::host_head_ref(token)
-                ),
-            ])
-            .current_dir(repo)
-            .success()?;
-        File::open(&path)?.sync_all()?;
-        Ok(())
-    })();
-    result?;
-    Ok(pending)
 }
 
 fn refs(repo: &Path, prefix: &str) -> Result<BTreeMap<String, String>> {
@@ -566,93 +297,12 @@ fn refs(repo: &Path, prefix: &str) -> Result<BTreeMap<String, String>> {
         .collect()
 }
 
-fn refresh_aliases_locked(repo: &Path, epoch: &str, seed: bool) -> Result<()> {
-    let canonical = fs::canonicalize(repo)?;
-    let repo = canonical.as_path();
-    let prefix = "refs/remotes/host/";
-    let live = refs(repo, prefix)?;
-    if seed {
-        for (reference, oid) in &live {
-            let branch = reference
-                .strip_prefix(prefix)
-                .context("unexpected host ref")?;
-            Command::new("git")
-                .args([
-                    "update-ref",
-                    &format!("refs/rumpelpod-source/{epoch}/{branch}"),
-                    oid,
-                ])
-                .env(ALIAS_UPDATE_ENV, "1")
-                .current_dir(repo)
-                .success()?;
-        }
-    }
-    let snapshot = format!("refs/rumpelpod-source/{epoch}/");
-    let desired: BTreeMap<_, _> = refs(repo, &snapshot)?
-        .into_keys()
-        .map(|reference| {
-            let branch = reference.strip_prefix(&snapshot).expect("snapshot prefix");
-            (format!("{prefix}{branch}"), reference)
-        })
-        .collect();
-    let hash = hex::encode(Sha256::digest(repo.as_os_str().as_encoded_bytes()));
-    let aliases_file = PathBuf::from(format!("/opt/rumpelpod/aliases-{hash}.json"));
-    let mut previous: Vec<String> = match fs::read(&aliases_file) {
-        Ok(bytes) => serde_json::from_slice(&bytes)?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(error) => return Err(error.into()),
-    };
-    previous.extend(live.into_keys());
-    previous.sort();
-    previous.dedup();
-    let mut owned = previous.clone();
-    owned.extend(desired.keys().cloned());
-    owned.sort();
-    owned.dedup();
-    // Retain dangling and partially created names so pruning and retries can
-    // remove them even when for-each-ref omits their missing targets.
-    write_json(&aliases_file, &owned)?;
-    for name in previous.into_iter().rev() {
-        Command::new("git")
-            .args(["update-ref", "--no-deref", "-d", &name])
-            .env(ALIAS_UPDATE_ENV, "1")
-            .current_dir(repo)
-            .success()?;
-    }
-    for (name, target) in &desired {
-        Command::new("git")
-            .args(["symbolic-ref", name, target])
-            .env(ALIAS_UPDATE_ENV, "1")
-            .current_dir(repo)
-            .success()?;
-    }
-    write_json(&aliases_file, &desired.into_keys().collect::<Vec<_>>())?;
-    Ok(())
-}
-
 fn write_json(path: &Path, value: &impl serde::Serialize) -> Result<()> {
     let mut file =
         tempfile::NamedTempFile::new_in(path.parent().context("missing state directory")?)?;
     file.write_all(&serde_json::to_vec(value)?)?;
     file.as_file().sync_all()?;
     file.persist(path)?;
-    Ok(())
-}
-
-pub fn refresh_aliases(repo: &Path, updates: &[(String, String, String)]) -> Result<()> {
-    if std::env::var_os(ALIAS_UPDATE_ENV).is_some()
-        || !updates
-            .iter()
-            .any(|(_, _, name)| name.starts_with("refs/rumpelpod-source/"))
-    {
-        return Ok(());
-    }
-    let _lock = lock()?;
-    let epoch = source_epoch(repo)?;
-    let prefix = format!("refs/rumpelpod-source/{epoch}/");
-    if updates.iter().any(|(_, _, name)| name.starts_with(&prefix)) {
-        refresh_aliases_locked(repo, &epoch, false)?;
-    }
     Ok(())
 }
 

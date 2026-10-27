@@ -175,7 +175,7 @@ fn multi_client_default_namespace_and_same_daemon_bindings() {
     .unwrap();
     for args in [
         vec!["enter", "test", "--", "true"],
-        vec!["connect", "test", "--take-over-git"],
+        vec!["connect", "test"],
         vec!["stop", "--wait", "test"],
         vec!["delete", "--force", "--wait", "test"],
         vec!["recreate", "test"],
@@ -321,6 +321,11 @@ fn multi_client_sync_discovers_and_connects_without_creator_database() {
     }
     let a = TestRepo::new();
     let b = TestRepo::new();
+    Command::new("git")
+        .args(["checkout", "-b", "primary-only"])
+        .current_dir(a.path())
+        .success()
+        .unwrap();
     let a_home = TestHome::new();
     let b_home = TestHome::new();
     let executor = ExecutorResources::setup(&a_home);
@@ -342,6 +347,11 @@ fn multi_client_sync_discovers_and_connects_without_creator_database() {
     let mut b_daemon = TestDaemon::start(&b_home);
     write_test_devcontainer(&a, "", "");
     write_test_devcontainer(&b, "", "");
+    let config_path = a.path().join(".devcontainer/devcontainer.json");
+    let mut config: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
+    config["containerEnv"] = serde_json::json!({"CREATION_SECRET": "${localEnv:CREATION_SECRET}"});
+    fs::write(config_path, serde_json::to_vec(&config).unwrap()).unwrap();
     let repo_name = a.path().file_name().unwrap().to_str().unwrap();
     for repo in [&a, &b] {
         let mut config: serde_json::Value = serde_json::from_str(&executor.json).unwrap();
@@ -353,6 +363,7 @@ fn multi_client_sync_discovers_and_connects_without_creator_database() {
         .unwrap();
     }
     pod_command(&a, &a_daemon)
+        .env("CREATION_SECRET", "from-primary")
         .args([
             "enter",
             "--create",
@@ -439,186 +450,21 @@ fn multi_client_sync_discovers_and_connects_without_creator_database() {
     let branch = String::from_utf8(branch).unwrap().trim().to_string();
     let expected = Command::new("git")
         .args(["rev-parse", "HEAD"])
+        .current_dir(a.path())
+        .success()
+        .unwrap();
+    let secondary = Command::new("git")
+        .args(["rev-parse", "HEAD"])
         .current_dir(b.path())
         .success()
         .unwrap();
-    a_daemon.kill();
-    let unavailable = pod_command(&b, &b_daemon)
-        .args(["enter", "test", "--", "git", "fetch", "host"])
-        .output()
-        .unwrap();
-    assert!(!unavailable.status.success());
+    assert_ne!(expected, secondary);
     pod_command(&b, &b_daemon)
-        .args([
-            "enter",
-            "test",
-            "--",
-            "git",
-            "commit",
-            "--no-verify",
-            "--allow-empty",
-            "-m",
-            "secondary with owner offline",
-        ])
-        .success()
-        .unwrap();
-    let delivered = Command::new("git")
-        .args(["log", "-1", "--format=%s", "refs/rumpelpod/test"])
-        .current_dir(b.path())
-        .success()
-        .unwrap();
-    assert_eq!(
-        String::from_utf8(delivered).unwrap().trim(),
-        "secondary with owner offline"
-    );
-    pod_command(&b, &b_daemon)
-        .args([
-            "enter",
-            "test",
-            "--",
-            "sh",
-            "-c",
-            indoc! {r#"
-        set -eu
-        git clone --bare . /tmp/previous-source.git
-        git config remote.host.url /tmp/previous-source.git
-        cat > /tmp/slow-upload-pack <<'SCRIPT'
-#!/bin/sh
-echo fetch-waiting >&2
-count=0
-while ! test -e /tmp/release-fetch; do
-    count=$((count + 1))
-    test "$count" -lt 500 || exit 1
-    sleep 0.01
-done
-exec git-upload-pack "$@"
-SCRIPT
-        chmod +x /tmp/slow-upload-pack
-    "#},
-        ])
-        .success()
-        .unwrap();
-    let mut old_fetch = TestProcess::spawn(pod_command(&b, &b_daemon).args([
-        "enter",
-        "test",
-        "--",
-        "git",
-        "fetch",
-        "--upload-pack=/tmp/slow-upload-pack",
-        "host",
-        "test",
-    ]));
-    old_fetch.wait_for_output("fetch-waiting");
-    pod_command(&b, &b_daemon)
-        .args(["connect", "test", "--take-over-git"])
+        .args(["connect", "test"])
         .success()
         .unwrap();
     pod_command(&b, &b_daemon)
-        .args(["enter", "test", "--", "touch", "/tmp/release-fetch"])
-        .success()
-        .unwrap();
-    old_fetch.success(
-        Duration::from_secs(10),
-        "old source fetch should finish in its own snapshot",
-    );
-    let mut a_daemon = TestDaemon::start(&a_home);
-    pod_command(&a, &a_daemon)
         .args(["enter", "test", "--", "git", "fetch", "host", &branch])
-        .success()
-        .unwrap();
-    let actual = pod_command(&a, &a_daemon)
-        .args([
-            "enter",
-            "test",
-            "--",
-            "git",
-            "rev-parse",
-            &format!("host/{branch}"),
-        ])
-        .success()
-        .unwrap();
-    assert_eq!(actual, expected);
-    Command::new("git")
-        .args(["branch", "feature"])
-        .current_dir(b.path())
-        .success()
-        .unwrap();
-    pod_command(&b, &b_daemon)
-        .args(["enter", "test", "--", "git", "fetch", "host"])
-        .success()
-        .unwrap();
-    pod_command(&a, &a_daemon)
-        .args(["connect", "test", "--take-over-git"])
-        .success()
-        .unwrap();
-    Command::new("git")
-        .args(["branch", "-D", "feature"])
-        .current_dir(b.path())
-        .success()
-        .unwrap();
-    Command::new("git")
-        .args(["branch", "feature/topic"])
-        .current_dir(b.path())
-        .success()
-        .unwrap();
-    pod_command(&b, &b_daemon)
-        .args(["connect", "test", "--take-over-git"])
-        .success()
-        .unwrap();
-    pod_command(&b, &b_daemon)
-        .args(["enter", "test", "--", "git", "fetch", "--prune", "host"])
-        .success()
-        .unwrap();
-    let alias = pod_command(&b, &b_daemon)
-        .args([
-            "enter",
-            "test",
-            "--",
-            "git",
-            "rev-parse",
-            "host/feature/topic",
-        ])
-        .success()
-        .unwrap();
-    assert_eq!(alias, expected);
-    a_daemon.kill();
-    pod_command(&b, &b_daemon)
-        .args([
-            "enter",
-            "test",
-            "--",
-            "git",
-            "commit",
-            "--no-verify",
-            "--allow-empty",
-            "-m",
-            "creator offline",
-        ])
-        .success()
-        .unwrap();
-    let commit = Command::new("git")
-        .args(["log", "-1", "--format=%s", "refs/rumpelpod/test"])
-        .current_dir(b.path())
-        .success()
-        .unwrap();
-    assert_eq!(String::from_utf8(commit).unwrap().trim(), "creator offline");
-    pod_command(&b, &b_daemon)
-        .args(["stop", "--wait", "test"])
-        .success()
-        .unwrap();
-    pod_command(&b, &b_daemon)
-        .args(["enter", "test", "--", "test", "-f", "/tmp/instance"])
-        .success()
-        .unwrap();
-    b_daemon.kill();
-    fs::remove_file(b_home.path().join("state/rumpelpod/db.sqlite")).unwrap();
-    let b_daemon = TestDaemon::start(&b_home);
-    pod_command(&b, &b_daemon)
-        .args(["list", "--sync"])
-        .success()
-        .unwrap();
-    pod_command(&b, &b_daemon)
-        .args(["enter", "test", "--", "git", "fetch", "host"])
         .success()
         .unwrap();
     let actual = pod_command(&b, &b_daemon)
@@ -633,6 +479,152 @@ SCRIPT
         .success()
         .unwrap();
     assert_eq!(actual, expected);
+    a_daemon.kill();
+    let unavailable = pod_command(&b, &b_daemon)
+        .args(["enter", "test", "--", "git", "fetch", "host"])
+        .output()
+        .unwrap();
+    assert!(!unavailable.status.success());
+    pod_command(&b, &b_daemon)
+        .args(["stop", "--wait", "test"])
+        .success()
+        .unwrap();
+    let secret = pod_command(&b, &b_daemon)
+        .env("CREATION_SECRET", "from-secondary")
+        .args(["enter", "test", "--", "printenv", "CREATION_SECRET"])
+        .success()
+        .unwrap();
+    assert_eq!(String::from_utf8(secret).unwrap().trim(), "from-primary");
+    pod_command(&b, &b_daemon)
+        .args(["exec", "test", "--", "test", "-f", "/tmp/instance"])
+        .success()
+        .unwrap();
+    fs::write(b.path().join("upload.txt"), "from secondary\n").unwrap();
+    pod_command(&b, &b_daemon)
+        .args(["cp", "upload.txt", "test:/tmp/upload.txt"])
+        .success()
+        .unwrap();
+    pod_command(&b, &b_daemon)
+        .args(["cp", "test:/tmp/upload.txt", "download.txt"])
+        .success()
+        .unwrap();
+    assert_eq!(
+        fs::read(b.path().join("download.txt")).unwrap(),
+        b"from secondary\n"
+    );
+    pod_command(&b, &b_daemon)
+        .args([
+            "exec",
+            "test",
+            "--",
+            "git",
+            "commit",
+            "--no-verify",
+            "--allow-empty",
+            "-m",
+            "primary offline",
+        ])
+        .success()
+        .unwrap();
+    let commit = Command::new("git")
+        .args(["log", "-1", "--format=%s", "refs/rumpelpod/test"])
+        .current_dir(b.path())
+        .success()
+        .unwrap();
+    assert_eq!(String::from_utf8(commit).unwrap().trim(), "primary offline");
+    pod_command(&b, &b_daemon)
+        .args(["exec", "test", "--", "sh", "-c", "echo dirty > dirty.txt"])
+        .success()
+        .unwrap();
+    pod_command(&b, &b_daemon)
+        .args(["fork", "test", "child"])
+        .success()
+        .unwrap();
+    let dirty = pod_command(&b, &b_daemon)
+        .args(["exec", "child", "--", "cat", "dirty.txt"])
+        .success()
+        .unwrap();
+    assert_eq!(String::from_utf8(dirty).unwrap().trim(), "dirty");
+    pod_command(&b, &b_daemon)
+        .args(["enter", "child", "--", "git", "fetch", "host", &branch])
+        .success()
+        .unwrap();
+    let upstream = pod_command(&b, &b_daemon)
+        .args(["exec", "child", "--", "git", "config", "branch.child.merge"])
+        .success()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(upstream).unwrap().trim(),
+        "refs/heads/primary-only"
+    );
+    let absent = pod_command(&b, &b_daemon)
+        .args([
+            "exec",
+            "child",
+            "--",
+            "git",
+            "show-ref",
+            "--verify",
+            "refs/remotes/host/primary-only",
+        ])
+        .output()
+        .unwrap();
+    assert!(!absent.status.success());
+    let child_host = pod_command(&b, &b_daemon)
+        .args([
+            "exec",
+            "child",
+            "--",
+            "git",
+            "rev-parse",
+            &format!("host/{branch}"),
+        ])
+        .success()
+        .unwrap();
+    assert_eq!(child_host, secondary);
+    let unavailable = pod_command(&b, &b_daemon)
+        .args(["exec", "test", "--", "git", "fetch", "host"])
+        .output()
+        .unwrap();
+    assert!(!unavailable.status.success());
+    b_daemon.kill();
+    fs::remove_file(b_home.path().join("state/rumpelpod/db.sqlite")).unwrap();
+    let b_daemon = TestDaemon::start(&b_home);
+    pod_command(&b, &b_daemon)
+        .args(["list", "--sync"])
+        .success()
+        .unwrap();
+    pod_command(&b, &b_daemon)
+        .args(["enter", "test", "--", "true"])
+        .success()
+        .unwrap();
+    let unavailable = pod_command(&b, &b_daemon)
+        .args(["exec", "test", "--", "git", "fetch", "host"])
+        .output()
+        .unwrap();
+    assert!(!unavailable.status.success());
+    fs::remove_file(a_home.path().join("state/rumpelpod/db.sqlite")).unwrap();
+    let a_daemon = TestDaemon::start(&a_home);
+    pod_command(&a, &a_daemon)
+        .args(["list", "--sync"])
+        .success()
+        .unwrap();
+    pod_command(&a, &a_daemon)
+        .args(["enter", "test", "--", "git", "fetch", "host", &branch])
+        .success()
+        .unwrap();
+    let restored = pod_command(&b, &b_daemon)
+        .args([
+            "exec",
+            "test",
+            "--",
+            "git",
+            "rev-parse",
+            &format!("host/{branch}"),
+        ])
+        .success()
+        .unwrap();
+    assert_eq!(restored, expected);
 }
 
 #[test]
@@ -920,51 +912,6 @@ fn multi_client_submodule_lfs_and_deleted_branches_catch_up() {
         .unwrap();
     assert!(!forbidden.status.success());
     assert!(String::from_utf8_lossy(&forbidden.stderr).contains("cannot push"));
-    // Explicit takeover updates submodule sources as well as the root source.
-    let before = pod_command(&b, &b_daemon)
-        .args([
-            "enter",
-            "test",
-            "--",
-            "git",
-            "-C",
-            "child",
-            "config",
-            "rumpelpod.primary-client",
-        ])
-        .success()
-        .unwrap();
-    pod_command(&b, &b_daemon)
-        .args(["enter", "test", "--", "touch", ".git/config.lock"])
-        .success()
-        .unwrap();
-    let rejected = pod_command(&b, &b_daemon)
-        .args(["connect", "test", "--take-over-git"])
-        .output()
-        .unwrap();
-    assert!(!rejected.status.success());
-    let after = pod_command(&b, &b_daemon)
-        .args([
-            "enter",
-            "test",
-            "--",
-            "git",
-            "-C",
-            "child",
-            "config",
-            "rumpelpod.primary-client",
-        ])
-        .success()
-        .unwrap();
-    assert_eq!(before, after);
-    pod_command(&b, &b_daemon)
-        .args(["enter", "test", "--", "rm", ".git/config.lock"])
-        .success()
-        .unwrap();
-    pod_command(&b, &b_daemon)
-        .args(["connect", "test", "--take-over-git"])
-        .success()
-        .unwrap();
     pod_command(&b, &b_daemon)
         .args(["enter", "test", "--", "git", "-C", "child", "fetch", "host"])
         .success()
@@ -1125,14 +1072,14 @@ fn multi_client_worktrees_keep_distinct_heads_and_share_owned_refs() {
     assert_eq!(initial, a_head);
     pod_command(&a, &daemon)
         .current_dir(&b)
-        .args(["connect", "test", "--take-over-git"])
+        .args(["connect", "test"])
         .success()
         .unwrap();
     let selected = pod_command(&a, &daemon)
         .args(["enter", "test", "--", "git", "rev-parse", "host/HEAD"])
         .success()
         .unwrap();
-    assert_eq!(selected, b_head);
+    assert_eq!(selected, a_head);
     pod_command(&a, &daemon)
         .current_dir(&b)
         .args([

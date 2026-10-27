@@ -401,29 +401,16 @@ fn remote_tracking_ancestors(
         .args(["for-each-ref", "--format=%(objectname)"])
         .arg(format!("refs/remotes/{remote}/"));
     if let Some(id) = remote.strip_prefix("rumpelpod-client-") {
-        // Read ownership and its snapshot together. Takeover may replace the
-        // visible host aliases immediately after this process reads config.
+        // The primary never changes, so only its route can use fetched host
+        // branches as evidence that this destination already has LFS objects.
         let output = Command::new("git")
-            .args([
-                "config",
-                "--local",
-                "--get-regexp",
-                r"^rumpelpod\.(primary-client|source-epoch)$",
-            ])
+            .args(["config", "--local", "--get", "rumpelpod.primary-client"])
             .current_dir(repo_path)
             .output()?;
         match output.status.code() {
             Some(0) => {
-                let values = String::from_utf8(output.stdout)?;
-                let values: BTreeMap<_, _> = values
-                    .lines()
-                    .filter_map(|line| line.split_once(' '))
-                    .collect();
-                if values.get("rumpelpod.primary-client") == Some(&id) {
-                    let epoch = values
-                        .get("rumpelpod.source-epoch")
-                        .context("Git source snapshot missing")?;
-                    command.arg(format!("refs/rumpelpod-source/{epoch}/"));
+                if String::from_utf8(output.stdout)?.trim() == id {
+                    command.arg("refs/remotes/host/");
                 }
             }
             Some(1) => {}

@@ -19,12 +19,6 @@ pub struct RegisterClientRequest {
     pub base_url: String,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-pub struct TakeOverGitRequest {
-    pub id: String,
-    pub source_token: String,
-}
-
 use crate::git::{GitIdentity, GitRemote};
 
 // ---------------------------------------------------------------------------
@@ -226,16 +220,6 @@ pub enum CodexState {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct NotifyCodexStateRequest {
     pub state: CodexState,
-}
-
-// ---------------------------------------------------------------------------
-// Gateway tunnel
-// ---------------------------------------------------------------------------
-
-/// Pod-local notification that the gateway tunnel has a new base URL.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct RefreshGatewayRequest {
-    pub base_url: String,
 }
 
 // ---------------------------------------------------------------------------

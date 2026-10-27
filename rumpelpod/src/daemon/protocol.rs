@@ -648,7 +648,6 @@ pub trait Daemon: Send + Sync + 'static {
     // POST /pod/connect
     // Probe the host and pod, restoring only failed or missing connections.
     fn connect_pod(&self, request: ConnectPodRequest) -> Result<()>;
-    fn take_over_git(&self, request: ConnectPodRequest) -> Result<()>;
     fn inspect_pod(&self, request: ConnectPodRequest) -> Result<serde_json::Value>;
 
     // POST /pod/prepared-connection
@@ -1089,20 +1088,6 @@ impl Daemon for DaemonClient {
         let _: serde_json::Value = read_sse_result(response, "connecting to pod")?;
         Ok(())
     }
-    fn take_over_git(&self, request: ConnectPodRequest) -> Result<()> {
-        let url = self.url.join("/pod/git-source")?;
-
-        let response = self
-            .client
-            .post(url)
-            .json(&request)
-            .send()
-            .map_err(|e| anyhow::anyhow!("failed to send request: {e}"))?;
-
-        let _: serde_json::Value = read_sse_result(response, "selecting primary client")?;
-        Ok(())
-    }
-
     fn inspect_pod(&self, request: ConnectPodRequest) -> Result<serde_json::Value> {
         let response = self
             .client
@@ -1856,20 +1841,6 @@ async fn connect_pod_handler<D: Daemon>(
     })
 }
 
-async fn take_over_git_handler<D: Daemon>(
-    State(daemon): State<Arc<D>>,
-    Json(request): Json<ConnectPodRequest>,
-) -> Response {
-    let name = request.pod_name.clone();
-    streaming_result_response(
-        format!("selecting primary for pod '{name}'..."),
-        move || {
-            daemon.take_over_git(request)?;
-            Ok(serde_json::Value::Null)
-        },
-    )
-}
-
 async fn inspect_pod_handler<D: Daemon>(
     State(daemon): State<Arc<D>>,
     Json(request): Json<ConnectPodRequest>,
@@ -2155,7 +2126,6 @@ where
             get(list_ports_handler::<D>).post(add_forwarded_port_handler::<D>),
         )
         .route("/pod/connect", post(connect_pod_handler::<D>))
-        .route("/pod/git-source", post(take_over_git_handler::<D>))
         .route("/pod/metadata", get(inspect_pod_handler::<D>))
         .route(
             "/pod/prepared-connection",

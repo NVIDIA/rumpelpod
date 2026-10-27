@@ -74,9 +74,9 @@ fn should_forward_response_header(name: &str, status: StatusCode) -> bool {
     true
 }
 
-/// Configuration for relaying SSH agent connections back to the local machine.
+/// An authenticated route through a checkout's tunnel.
 #[derive(Clone)]
-pub struct SshRelayConfig {
+pub struct GatewayRoute {
     /// Base URL of the git HTTP server (reachable via tunnel).
     pub url: String,
     /// Bearer token for authenticating to the git HTTP server.
@@ -91,7 +91,7 @@ type SetupDone = bool;
 pub struct PodServerState {
     pub(crate) executions: super::exec::Executions,
     pub pty_sessions: super::pty::PtySessions,
-    pub ssh_relay: std::sync::Arc<tokio::sync::Mutex<Option<SshRelayConfig>>>,
+    pub primary_gateway: std::sync::Arc<tokio::sync::Mutex<Option<GatewayRoute>>>,
     /// Repository path inside the container, set after the first /enter call.
     pub repo_path: std::sync::Arc<tokio::sync::Mutex<Option<PathBuf>>>,
     /// Pod name (the value also written to `git config rumpelpod.pod-name`).
@@ -186,7 +186,7 @@ pub fn run_container_server(
     // probe, git, lifecycle) runs on a background task and streams
     // progress as SSE events.
 
-    let ssh_relay_config = SshRelayConfig {
+    let primary_gateway_config = GatewayRoute {
         url: tunnel_base_url.clone(),
         token: git_token.clone(),
     };
@@ -207,7 +207,7 @@ pub fn run_container_server(
     let state = PodServerState {
         executions: Default::default(),
         pty_sessions: super::pty::PtySessions::new(),
-        ssh_relay: std::sync::Arc::new(tokio::sync::Mutex::new(Some(ssh_relay_config))),
+        primary_gateway: std::sync::Arc::new(tokio::sync::Mutex::new(Some(primary_gateway_config))),
         repo_path: std::sync::Arc::new(tokio::sync::Mutex::new(Some(repo_path.clone()))),
         pod_name: pod_name.clone(),
         codex_app_server: super::codex::new_codex_app_server(),
@@ -246,9 +246,7 @@ pub fn run_container_server(
             get(git_patch_get_handler).post(git_patch_post_handler),
         )
         .route("/git/push", post(git_push_handler))
-        .route("/gateway/refresh", post(gateway_refresh_handler))
         .route("/clients", post(register_client_handler))
-        .route("/clients/git-source", post(take_over_git_handler))
         .route("/creation/complete", post(complete_creation_handler))
         .route("/state", get(state_handler))
         .route(
@@ -283,7 +281,7 @@ pub fn run_container_server(
     block_on(async {
         // Start SSH relay listener.
         {
-            let relay = state.ssh_relay.clone();
+            let relay = state.primary_gateway.clone();
             let sock_path = Path::new(SSH_AGENT_SOCK_PATH);
             if let Some(parent) = sock_path.parent() {
                 std::fs::create_dir_all(parent).expect("creating ssh-agent socket directory");
@@ -292,7 +290,7 @@ pub fn run_container_server(
                 let _ = std::fs::remove_file(sock_path);
             }
             tokio::spawn(async move {
-                if let Err(e) = run_ssh_agent_listener(relay).await {
+                if let Err(e) = super::ssh_agent::run_listener(relay).await {
                     eprintln!("ssh-agent relay listener failed: {e:#}");
                 }
             });
@@ -632,40 +630,6 @@ fn err_json(e: anyhow::Error) -> (StatusCode, Json<ErrorResponse>) {
     )
 }
 
-async fn refresh_gateway_base_url(state: &PodServerState, base_url: String) -> Result<()> {
-    let token = {
-        let relay = state.ssh_relay.lock().await;
-        relay
-            .as_ref()
-            .map(|config| config.token.clone())
-            .ok_or_else(|| anyhow::anyhow!("ssh relay not configured"))?
-    };
-    let repo_path = state
-        .repo_path
-        .lock()
-        .await
-        .clone()
-        .ok_or_else(|| anyhow::anyhow!("repo_path not set yet"))?;
-
-    let git_base_url = base_url.clone();
-    tokio::task::spawn_blocking(move || {
-        git_setup::refresh_gateway_urls_impl(&git_setup::GitGatewayRefreshRequest {
-            repo_path,
-            base_url: git_base_url,
-            token,
-        })
-    })
-    .await
-    .expect("gateway refresh task panicked")?;
-
-    let mut relay = state.ssh_relay.lock().await;
-    let config = relay
-        .as_mut()
-        .ok_or_else(|| anyhow::anyhow!("ssh relay not configured"))?;
-    config.url = base_url;
-    Ok(())
-}
-
 async fn complete_creation_handler(
     State(state): State<PodServerState>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
@@ -678,35 +642,6 @@ async fn complete_creation_handler(
         .await
         .expect("metadata finalization task panicked")
         .map_err(err_json)?;
-    ok_json(serde_json::json!({}))
-}
-
-async fn take_over_git_handler(
-    State(state): State<PodServerState>,
-    Json(request): Json<TakeOverGitRequest>,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
-    let repo = state
-        .repo_path
-        .lock()
-        .await
-        .clone()
-        .ok_or_else(|| err_json(anyhow::anyhow!("workspace unavailable")))?;
-    let pod = state.pod_name.clone();
-    let mut relay = state.ssh_relay.lock().await;
-    let route = tokio::task::spawn_blocking(move || {
-        crate::pod_clients::take_over_git(&repo, &pod, &request.id, &request.source_token)
-    })
-    .await
-    .expect("primary selection task panicked")
-    .map_err(err_json)?;
-    *relay = Some(SshRelayConfig {
-        url: route.base_url,
-        token: route
-            .client
-            .source_token
-            .context("source credential missing")
-            .map_err(err_json)?,
-    });
     ok_json(serde_json::json!({}))
 }
 
@@ -729,7 +664,7 @@ async fn register_client_handler(
         .ok_or_else(|| err_json(anyhow::anyhow!("pod workspace not ready")))?;
     let pod = state.pod_name.clone();
     let registration = request.clone();
-    let mut relay = state.ssh_relay.lock().await;
+    let mut relay = state.primary_gateway.lock().await;
     let primary = tokio::task::spawn_blocking(move || {
         crate::pod_clients::register(&repo, &pod, &registration)
     })
@@ -741,7 +676,7 @@ async fn register_client_handler(
             .map_err(err_json)?
             .context("Git source route missing")
             .map_err(err_json)?;
-        *relay = Some(SshRelayConfig {
+        *relay = Some(GatewayRoute {
             url: route.base_url,
             token: route
                 .client
@@ -755,17 +690,6 @@ async fn register_client_handler(
     ok_json(serde_json::json!({}))
 }
 
-async fn gateway_refresh_handler(
-    State(state): State<PodServerState>,
-    Json(req): Json<RefreshGatewayRequest>,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
-    refresh_gateway_base_url(&state, req.base_url)
-        .await
-        .map_err(err_json)?;
-    queue_recover_push(state);
-    ok_json(serde_json::json!({}))
-}
-
 // ---------------------------------------------------------------------------
 // Handlers
 // ---------------------------------------------------------------------------
@@ -775,14 +699,14 @@ async fn gateway_refresh_handler(
 // ---------------------------------------------------------------------------
 
 /// Forward LLM API requests to the git HTTP server on the local
-/// machine, which handles caching.  The ssh_relay config (set during
+/// machine, which handles caching.  The primary_gateway config (set during
 /// /enter) provides the tunnel URL and bearer token.
 async fn llm_cache_proxy_forward(
     State(state): State<PodServerState>,
     axum::extract::Path((provider, rest)): axum::extract::Path<(String, String)>,
     req: axum::extract::Request,
 ) -> Response {
-    let relay = state.ssh_relay.lock().await;
+    let relay = state.primary_gateway.lock().await;
     let config = match relay.as_ref() {
         Some(c) => c.clone(),
         None => {
@@ -1325,7 +1249,6 @@ fn build_state_response(repo_path: &Path) -> Result<StateResponse> {
         .success()
         .context("listing local branches")?;
     let branches_text = String::from_utf8(branches_out).context("for-each-ref output utf8")?;
-    let git_config = git2::Repository::open(repo_path)?.config()?;
     let mut branches = Vec::new();
     for line in branches_text.lines() {
         let mut parts = line.split('\0');
@@ -1335,31 +1258,10 @@ fn build_state_response(repo_path: &Path) -> Result<StateResponse> {
         if name.is_empty() || sha.is_empty() {
             continue;
         }
-        let upstream = match git_config.get_string(&format!("branch.{name}.remote")) {
-            Ok(remote) if remote == "host" => {
-                let merge = git_config.get_string(&format!("branch.{name}.merge"))?;
-                Some(format!(
-                    "host/{}",
-                    merge
-                        .strip_prefix("refs/heads/")
-                        .context("invalid host upstream")?
-                ))
-            }
-            Ok(_) => {
-                if upstream_raw.is_empty() {
-                    None
-                } else {
-                    Some(upstream_raw)
-                }
-            }
-            Err(error) if error.code() == git2::ErrorCode::NotFound => {
-                if upstream_raw.is_empty() {
-                    None
-                } else {
-                    Some(upstream_raw)
-                }
-            }
-            Err(error) => return Err(error.into()),
+        let upstream = if upstream_raw.is_empty() {
+            None
+        } else {
+            Some(upstream_raw)
         };
         branches.push(BranchInfo {
             name,
@@ -2316,126 +2218,3 @@ fn rewrite_claude_settings(
 // ---------------------------------------------------------------------------
 // SSH agent relay
 // ---------------------------------------------------------------------------
-
-/// Listen on the SSH_AUTH_SOCK Unix socket and relay each connection
-/// to the ssh-agent on the local machine via WebSocket through the git
-/// HTTP server.
-async fn run_ssh_agent_listener(
-    relay: std::sync::Arc<tokio::sync::Mutex<Option<SshRelayConfig>>>,
-) -> Result<()> {
-    let sock_path = SSH_AGENT_SOCK_PATH;
-    let listener = tokio::net::UnixListener::bind(sock_path)
-        .with_context(|| format!("binding {sock_path}"))?;
-
-    // Make the socket accessible to all users in the container.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(sock_path, std::fs::Permissions::from_mode(0o666))
-            .context("chmod ssh-agent socket")?;
-    }
-
-    loop {
-        let (stream, _) = listener.accept().await.context("accepting connection")?;
-        let relay = relay.clone();
-        tokio::spawn(async move {
-            if let Err(e) = handle_ssh_agent_connection(stream, relay).await {
-                eprintln!("ssh-agent relay connection failed: {e:#}");
-            }
-        });
-    }
-}
-
-/// Bridge a single SSH agent connection to the local machine via WebSocket.
-async fn handle_ssh_agent_connection(
-    stream: tokio::net::UnixStream,
-    relay: std::sync::Arc<tokio::sync::Mutex<Option<SshRelayConfig>>>,
-) -> Result<()> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio_tungstenite::tungstenite;
-
-    let config = relay
-        .lock()
-        .await
-        .clone()
-        .context("ssh-agent relay not configured (tunnel not ready yet?)")?;
-
-    // Connect to the git HTTP server's /ssh-agent WebSocket endpoint.
-    let ws_url = format!(
-        "{}/ssh-agent",
-        config
-            .url
-            .replace("http://", "ws://")
-            .replace("https://", "wss://")
-    );
-    let ws_request = tungstenite::http::Request::builder()
-        .uri(&ws_url)
-        .header("Authorization", format!("Bearer {}", config.token))
-        .header("Connection", "Upgrade")
-        .header("Upgrade", "websocket")
-        .header("Sec-WebSocket-Version", "13")
-        .header(
-            "Sec-WebSocket-Key",
-            tungstenite::handshake::client::generate_key(),
-        )
-        .header("Host", "localhost")
-        .body(())
-        .context("building WebSocket request")?;
-
-    let (ws_stream, _) = tokio_tungstenite::connect_async(ws_request)
-        .await
-        .context("connecting to ssh-agent relay WebSocket")?;
-
-    use futures_util::{SinkExt, StreamExt};
-
-    let (mut ws_write, mut ws_read) = ws_stream.split();
-    let (mut unix_read, mut unix_write) = tokio::io::split(stream);
-
-    // Unix socket -> WebSocket (via channel, since we need select!)
-    let (unix_tx, mut unix_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
-    let reader_task = tokio::spawn(async move {
-        let mut buf = vec![0u8; 16384];
-        loop {
-            let n = match unix_read.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => n,
-            };
-            if unix_tx.send(buf[..n].to_vec()).await.is_err() {
-                break;
-            }
-        }
-    });
-
-    loop {
-        tokio::select! {
-            ws_msg = ws_read.next() => {
-                match ws_msg {
-                    Some(Ok(tungstenite::Message::Binary(data)))
-                        if unix_write.write_all(&data).await.is_err() =>
-                    {
-                        break;
-                    }
-                    Some(Ok(tungstenite::Message::Close(_))) | None => break,
-                    Some(Err(_)) => break,
-                    _ => {}
-                }
-            }
-            unix_data = unix_rx.recv() => {
-                match unix_data {
-                    Some(data) => {
-                        if ws_write.send(tungstenite::Message::Binary(data.into())).await.is_err() {
-                            break;
-                        }
-                    }
-                    None => break,
-                }
-            }
-        }
-    }
-
-    reader_task.abort();
-    if let Err(e) = ws_write.send(tungstenite::Message::Close(None)).await {
-        eprintln!("ssh-agent relay: failed to send close frame: {e}");
-    }
-    Ok(())
-}

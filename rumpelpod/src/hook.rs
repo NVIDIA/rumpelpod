@@ -85,7 +85,6 @@ pub fn reference_transaction(cmd: &ReferenceTransactionCommand) -> Result<()> {
         return Ok(());
     }
     let updates = read_ref_updates()?;
-    crate::pod_clients::refresh_aliases(Path::new("."), &updates)?;
     if !updates
         .iter()
         .any(|(_, _, name)| name.starts_with("refs/heads/"))

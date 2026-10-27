@@ -386,7 +386,7 @@ pub struct DaemonServer {
     events_tx: tokio::sync::broadcast::Sender<DaemonEvent>,
     /// Serializes lifecycle decisions for each logical pod.
     lifecycle_locks: PodLifecycleLocks,
-    /// Client-forwarded agents are per-user and can serve any ambient-enabled pod.
+    /// Keep ambient agent selection independent between checkout bindings.
     ambient_ssh_agents: AmbientSshAgents,
 }
 
@@ -401,7 +401,7 @@ impl DaemonServer {
         &self,
         request: &ConnectPodRequest,
     ) -> Result<Option<ExecConnection>> {
-        self.remember_client_context(&request.client_context);
+        self.remember_client_context(&request.repo_path, &request.client_context);
         let record = {
             let conn = self.db.lock().unwrap();
             let Some(record) = db::get_pod(&conn, &request.repo_path, &request.pod_name)? else {
@@ -451,7 +451,7 @@ impl DaemonServer {
         request: ConnectPodRequest,
         require_claude_config: bool,
     ) -> Result<Option<PreparedPodConnection>> {
-        self.remember_client_context(&request.client_context);
+        self.remember_client_context(&request.repo_path, &request.client_context);
         let record = {
             let conn = self.db.lock().unwrap();
             let Some(record) = db::get_pod(&conn, &request.repo_path, &request.pod_name)? else {
@@ -521,9 +521,10 @@ impl DaemonServer {
             .expect("DaemonServer is always stored in an Arc")
     }
 
-    pub(crate) fn remember_client_context(&self, client_context: &ClientContext) {
+    pub(crate) fn remember_client_context(&self, repo_path: &Path, client_context: &ClientContext) {
         if let Some(socket_path) = client_context.ssh_auth_sock.as_ref() {
-            self.ambient_ssh_agents.remember(socket_path.clone());
+            self.ambient_ssh_agents
+                .remember(repo_path, socket_path.clone());
         }
     }
 }
@@ -5935,7 +5936,7 @@ impl Daemon for DaemonServer {
     type Progress = ServerLaunchProgress;
 
     fn launch_pod(&self, params: PodLaunchParams) -> Result<ServerLaunchProgress> {
-        self.remember_client_context(&params.client_context);
+        self.remember_client_context(&params.repo_path, &params.client_context);
         let (tx, rx) = std::sync::mpsc::channel();
         let this = self.handle();
         let lock = self
@@ -5963,7 +5964,7 @@ impl Daemon for DaemonServer {
     }
 
     fn recreate_pod(&self, mut params: PodLaunchParams) -> Result<ServerLaunchProgress> {
-        self.remember_client_context(&params.client_context);
+        self.remember_client_context(&params.repo_path, &params.client_context);
         self.validate_named_scope(
             &params.repo_path,
             &params.pod_name.0,
@@ -6001,7 +6002,7 @@ impl Daemon for DaemonServer {
     }
 
     fn fork_pod(&self, request: ForkPodRequest) -> Result<ServerLaunchProgress> {
-        self.remember_client_context(&request.client_context);
+        self.remember_client_context(&request.repo_path, &request.client_context);
         self.validate_named_scope(&request.repo_path, &request.source, None)?;
         let (tx, rx) = std::sync::mpsc::channel();
         let this = self.handle();
@@ -6661,7 +6662,7 @@ impl Daemon for DaemonServer {
     }
 
     fn connect_pod(&self, request: ConnectPodRequest) -> Result<()> {
-        self.remember_client_context(&request.client_context);
+        self.remember_client_context(&request.repo_path, &request.client_context);
         // A known stop must fail connect immediately; waiting for its lease
         // would hide the status until that operation finishes.
         let host = {
@@ -6683,29 +6684,6 @@ impl Daemon for DaemonServer {
             async move { this.connect_pod_impl_async(request).await },
         )?;
         block_on(handle).map_err(startup_join_error)?
-    }
-
-    fn take_over_git(&self, request: ConnectPodRequest) -> Result<()> {
-        self.connect_pod(request.clone())?;
-        let connection = self
-            .connections
-            .pod(&request.repo_path, &request.pod_name)
-            .context("pod connection unavailable")?;
-        let endpoint = connection.endpoint().context("pod endpoint unavailable")?;
-        let client =
-            PodClient::new_with_timeout(&endpoint.url, &endpoint.token, Duration::from_secs(30))?;
-        let record = db::get_pod(
-            &self.db.lock().unwrap(),
-            &request.repo_path,
-            &request.pod_name,
-        )?
-        .context("pod is not known locally")?;
-        let source_token = if record.git_token.is_empty() {
-            record.token
-        } else {
-            record.git_token
-        };
-        block_on(client.take_over_git(&self.client_id(&request.repo_path)?, source_token))
     }
 
     fn inspect_pod(&self, request: ConnectPodRequest) -> Result<serde_json::Value> {
@@ -6834,7 +6812,7 @@ impl Daemon for DaemonServer {
         pod_name: &str,
         client_context: &ClientContext,
     ) -> Result<Option<tokio::sync::broadcast::Receiver<reconnect::ReconnectEvent>>> {
-        self.remember_client_context(client_context);
+        self.remember_client_context(repo_path, client_context);
         let lifecycle = self.lifecycle_locks.for_pod(repo_path, pod_name);
         let _guard = lifecycle.queue()?.acquire(|| {})?;
         if let Some(connection) = self.connections.pod(repo_path, pod_name) {

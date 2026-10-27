@@ -111,19 +111,20 @@ struct AmbientSshAgentState {
     candidates: Vec<AmbientSshAgentCandidate>,
 }
 
-/// Daemon-lifetime, per-user candidates supplied by clients.
+/// Daemon-lifetime candidates scoped to the checkout that supplied them.
 ///
 /// Registration does not touch the socket. The first agent request from a pod
 /// probes candidates from newest to oldest and discards ones that no longer
 /// answer the SSH agent protocol.
 #[derive(Clone, Default)]
 pub struct AmbientSshAgents {
-    state: Arc<Mutex<AmbientSshAgentState>>,
+    state: Arc<Mutex<HashMap<PathBuf, AmbientSshAgentState>>>,
 }
 
 impl AmbientSshAgents {
-    pub fn remember(&self, socket_path: PathBuf) {
-        let mut state = self.state.lock().unwrap();
+    pub fn remember(&self, repo_path: &Path, socket_path: PathBuf) {
+        let mut states = self.state.lock().unwrap();
+        let state = states.entry(repo_path.to_path_buf()).or_default();
         state
             .candidates
             .retain(|candidate| candidate.socket_path != socket_path);
@@ -142,15 +143,23 @@ impl AmbientSshAgents {
         }
     }
 
-    async fn connect_latest_live(&self) -> Option<tokio::net::UnixStream> {
+    async fn connect_latest_live(&self, repo_path: &Path) -> Option<tokio::net::UnixStream> {
         loop {
-            let candidate = self.state.lock().unwrap().candidates.last().cloned()?;
+            let candidate = self
+                .state
+                .lock()
+                .unwrap()
+                .get(repo_path)?
+                .candidates
+                .last()
+                .cloned()?;
             match connect_and_probe_ssh_agent(&candidate.socket_path).await {
                 Ok(agent) => return Some(agent),
                 Err(error) => {
                     let path = candidate.socket_path.display();
                     debug!("ambient ssh-agent candidate {path} is unavailable: {error:#}");
-                    let mut state = self.state.lock().unwrap();
+                    let mut states = self.state.lock().unwrap();
+                    let state = states.get_mut(repo_path)?;
                     if state
                         .candidates
                         .last()
@@ -968,9 +977,6 @@ async fn ssh_agent_handler(
         }
     };
 
-    if !info.source_access {
-        return StatusCode::FORBIDDEN.into_response();
-    }
     let ssh_agent = match load_json_config(&info.repo_path) {
         Ok(config) => match config.ssh_agent.ambient {
             true => SshAgentBackend::Ambient,
@@ -1000,7 +1006,10 @@ async fn ssh_agent_handler(
                 }
             }
             SshAgentBackend::Ambient => {
-                if let Some(agent) = ambient_ssh_agents.connect_latest_live().await {
+                if let Some(agent) = ambient_ssh_agents
+                    .connect_latest_live(&info.repo_path)
+                    .await
+                {
                     ssh_agent_bridge(socket, agent).await;
                 } else {
                     close_ssh_agent_websocket(socket).await;

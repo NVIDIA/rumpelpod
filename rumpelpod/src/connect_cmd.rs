@@ -13,14 +13,9 @@ pub fn connect(cmd: &ConnectCommand) -> Result<()> {
     let socket_path = daemon::socket_path()?;
     let client = DaemonClient::new_unix(&socket_path);
 
-    let request = ConnectPodRequest {
+    client.connect_pod(ConnectPodRequest {
         pod_name: cmd.name.clone(),
         repo_path,
         client_context: ClientContext::current(),
-    };
-    if cmd.take_over_git {
-        client.take_over_git(request)
-    } else {
-        client.connect_pod(request)
-    }
+    })
 }

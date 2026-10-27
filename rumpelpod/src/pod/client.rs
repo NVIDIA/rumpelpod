@@ -389,20 +389,6 @@ impl PodClient {
         response.json().await.context("parsing /state response")
     }
 
-    /// Select a source without changing the set of delivery recipients.
-    pub async fn take_over_git(&self, id: &str, source_token: String) -> Result<()> {
-        let _: serde_json::Value = self
-            .post(
-                "/clients/git-source",
-                &TakeOverGitRequest {
-                    id: id.into(),
-                    source_token,
-                },
-            )
-            .await?;
-        Ok(())
-    }
-
     pub fn git_push(&self, client_id: &str) -> Result<()> {
         crate::async_runtime::block_on(self.git_push_async(client_id))
     }

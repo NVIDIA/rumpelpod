@@ -191,11 +191,14 @@ async fn codex_ws_handler(
         let session_name = codex_session_name(&q.repo_path, &name);
         let sessions = daemon.pty_sessions();
         let context_daemon = daemon.clone();
+        let context_repo_path = q.repo_path.clone();
         serve_ws_session_with_params(
             socket,
             sessions,
             session_name,
-            move |client_context| context_daemon.remember_client_context(client_context),
+            move |client_context| {
+                context_daemon.remember_client_context(&context_repo_path, client_context)
+            },
             move |extra_args| {
                 tokio::task::block_in_place(|| {
                     build_codex_spec(
