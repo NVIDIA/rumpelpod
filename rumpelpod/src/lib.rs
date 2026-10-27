@@ -29,6 +29,7 @@ mod enter;
 mod fork;
 pub mod gateway;
 mod git;
+mod git_http;
 mod git_http_server;
 mod grok;
 mod hook;
@@ -92,18 +93,6 @@ pub(crate) fn ensure_tui_terminal_env() {
     if std::env::var_os("COLORTERM").is_none() {
         std::env::set_var("COLORTERM", "truecolor");
     }
-}
-
-/// Whether an operation should retry indefinitely (user can cancel) or
-/// give up after a sensible limit (no user waiting).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RetryPolicy {
-    /// A user is waiting and can cancel (e.g. Ctrl-C).  Retry
-    /// indefinitely, reporting errors so the user knows what is happening.
-    UserBlocking,
-    /// No user is waiting.  Retry with sensible limits determined by the
-    /// retry logic itself.
-    Background,
 }
 
 /// Apply jitter to a delay so concurrent retriers don't stampede.

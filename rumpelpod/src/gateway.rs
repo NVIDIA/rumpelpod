@@ -17,8 +17,8 @@
 //! # Ref namespace
 //!
 //! Host branches live at their native `refs/heads/*`.  The current HEAD
-//! commit is tracked in a token-scoped `refs/rumpelpod-host-head/*` ref so
-//! worktrees sharing refs can still advertise independent HEADs.
+//! commit is advertised by upload-pack from the checkout's private Git directory.
+//! Legacy runtimes receive that HEAD through a virtual advertisement alias.
 //!
 //! Pod branches live under `refs/rumpelpod/`:
 //! - `refs/rumpelpod/<branch>@<pod>` for each branch in a pod.
@@ -83,59 +83,46 @@ pub async fn init_submodules_recursive(repo_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Detect submodules in the host repo by running `git submodule foreach --recursive`.
-/// Returns submodules sorted by depth (parents before children) so that
-/// level-by-level init works correctly for nested submodules.
-/// Returns an empty vec when `.gitmodules` is absent or on any error.
-///
-/// Only enumerates submodules that are already initialized and checked out.
-/// Call `init_submodules_recursive` first if nested submodules might not
-/// be checked out yet.
+/// Discover initialized submodules when callers can continue after a failure.
+/// Use try_detect_submodules when an empty result would change persistent state.
 pub fn detect_submodules(repo_path: &Path) -> Vec<SubmoduleInfo> {
-    if !repo_path.join(".gitmodules").exists() {
-        return Vec::new();
+    match try_detect_submodules(repo_path) {
+        Ok(submodules) => submodules,
+        Err(error) => {
+            error!("{error:#}");
+            Vec::new()
+        }
     }
+}
 
-    // Use tab as delimiter so paths/names containing spaces are handled.
-    // $displaypath is the path relative to the top-level repo.
-    let output = match Command::new("git")
+/// Paths are relative to the root and sorted before their nested submodules.
+pub fn try_detect_submodules(repo_path: &Path) -> Result<Vec<SubmoduleInfo>> {
+    if !repo_path.join(".gitmodules").try_exists()? {
+        return Ok(Vec::new());
+    }
+    let output = Command::new("git")
         .args([
             "submodule",
             "foreach",
             "--recursive",
             "--quiet",
-            "printf '%s\\t%s\\t%s\\n' \"$name\" \"$sm_path\" \"$displaypath\"",
+            r#"printf '%s\0' "$displaypath""#,
         ])
         .current_dir(repo_path)
-        .output()
-    {
-        Ok(o) if o.status.success() => o,
-        Ok(o) => {
-            let stderr = String::from_utf8_lossy(&o.stderr);
-            let exit_code = o.status.code().unwrap_or(-1);
-            let stderr = stderr.trim();
-            error!("git submodule foreach failed (exit {exit_code}): {stderr}");
-            return Vec::new();
-        }
-        Err(e) => {
-            error!("failed to run git submodule foreach: {e}");
-            return Vec::new();
-        }
-    };
-    let mut subs: Vec<SubmoduleInfo> = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| {
-            let mut parts = line.splitn(3, '\t');
-            let _name = parts.next()?;
-            let _path = parts.next()?;
-            let displaypath = parts.next()?.to_string();
-            Some(SubmoduleInfo { displaypath })
+        .success()
+        .context("listing initialized submodules")?;
+    let paths = String::from_utf8(output).context("submodule paths are not UTF-8")?;
+    if !paths.is_empty() && !paths.ends_with('\0') {
+        return Err(anyhow::anyhow!("Invalid submodule path listing"));
+    }
+    let mut submodules: Vec<_> = paths
+        .split_terminator('\0')
+        .map(|path| SubmoduleInfo {
+            displaypath: path.to_string(),
         })
         .collect();
-
-    // Sort by depth so parents come before children.
-    subs.sort_by_key(|s| s.displaypath.matches('/').count());
-    subs
+    submodules.sort_by_key(|submodule| submodule.displaypath.matches('/').count());
+    Ok(submodules)
 }
 
 /// Resolve the actual git directory for a worktree, handling gitlink files
@@ -201,88 +188,101 @@ pub async fn setup_gateway(repo_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Install host-repo hooks for access control and UI invalidation.
-///
-/// Must be called AFTER the devcontainer image is built so the hook is
-/// not baked into the image via COPY (it references a host-side binary
-/// that does not exist inside the container).
+/// Prepare receive hooks without changing a repository's local hook policy.
+/// Old installations placed managed shell fragments in user hook files. Only
+/// those fragments are removed when encountered during preparation.
 pub fn install_host_hooks(repo_path: &Path) -> Result<()> {
-    install_host_hooks_in_repo(repo_path)?;
-    for submodule in detect_submodules(repo_path) {
-        install_host_hooks_in_repo(&repo_path.join(submodule.displaypath))?;
-    }
-    Ok(())
-}
-
-fn install_host_hooks_in_repo(repo_path: &Path) -> Result<()> {
     if !is_git_repo(repo_path) {
         return Ok(());
     }
-
-    let rumpel_exe = std::env::current_exe()
-        .context("resolving rumpel binary path")?
-        .to_string_lossy()
-        .to_string();
-    let rumpel_exe = crate::devcontainer::shell_escape(&rumpel_exe);
-    let escaped_repo_path = crate::devcontainer::shell_escape(&repo_path.to_string_lossy());
-
-    let common = Command::new("git")
-        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .current_dir(repo_path)
-        .success()?;
-    let hooks_dir = PathBuf::from(String::from_utf8(common)?.trim()).join("hooks");
-
-    let pre_receive_block =
-        format!("{HOST_PRE_RECEIVE_COMMENT}\nexec {rumpel_exe} git-hook host-pre-receive \"$@\"\n");
-    install_host_hook(
-        &hooks_dir,
-        "pre-receive",
-        &pre_receive_block,
-        HostHookPlacement::AfterUser,
-    )?;
-
-    let post_receive_block = format!(
-        "{HOST_POST_RECEIVE_COMMENT}\n\
-         {rumpel_exe} git-hook host-post-receive --repo-path {escaped_repo_path} || \
-         printf '%s\\n' 'warning: failed to notify the rumpelpod daemon' >&2\n"
-    );
-    install_host_hook(
-        &hooks_dir,
-        "post-receive",
-        &post_receive_block,
-        HostHookPlacement::BeforeUser,
-    )?;
-
+    receive_hooks(&resolve_git_dir(repo_path)?)?;
+    for submodule in try_detect_submodules(repo_path)? {
+        receive_hooks(&resolve_git_dir(&repo_path.join(submodule.displaypath))?)?;
+    }
     Ok(())
 }
 
-// -- Hook installation helpers -----------------------------------------------
-
-/// Comment prefix shared by all host hook comment lines.  Used by
-/// `strip_host_hooks` and `remove_host_hooks` (in prepared_image.rs)
-/// to clean hooks from images.
-const HOST_HOOK_COMMENT_PREFIX: &str = "# Installed by rumpelpod (host";
-
-/// Comment identifying the host pre-receive hook block.
-const HOST_PRE_RECEIVE_COMMENT: &str = "# Installed by rumpelpod (host pre-receive)";
-const HOST_POST_RECEIVE_COMMENT: &str = "# Installed by rumpelpod (host post-receive)";
-
-#[derive(Clone, Copy)]
-enum HostHookPlacement {
-    BeforeUser,
-    AfterUser,
+pub(crate) struct ReceiveHooks {
+    pub managed: PathBuf,
+    pub user: PathBuf,
 }
 
-/// Remove host hook blocks from a hook file's content, preserving any
-/// other code (e.g. user hooks).  Each host block is identified by its
-/// comment line (prefixed with HOST_HOOK_COMMENT_PREFIX); the comment
-/// and the following invocation line are both removed.
+/// Git runs receiving hooks from the Git directory, including when the
+/// repository has a worktree. Resolve relative core.hooksPath there before the
+/// server overrides it for receive-pack.
+pub(crate) fn receive_hooks(git_dir: &Path) -> Result<ReceiveHooks> {
+    let git_dir = fs::canonicalize(git_dir)?;
+    let user = Command::new("git")
+        .arg("--git-dir")
+        .arg(&git_dir)
+        .args(["rev-parse", "--path-format=absolute", "--git-path", "hooks"])
+        .current_dir(&git_dir)
+        .success()
+        .context("resolving configured Git hooks")?;
+    let user = PathBuf::from(String::from_utf8(user)?.trim_end_matches(['\r', '\n']));
+    let user_directory = match fs::metadata(&user) {
+        Ok(metadata) => metadata.is_dir(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error).context("reading configured hook directory"),
+    };
+    if user_directory {
+        for name in ["pre-receive", "post-receive"] {
+            remove_legacy_receive_block(&user.join(name))?;
+        }
+    }
+
+    let database = crate::daemon::db::db_path()?;
+    let managed = database
+        .parent()
+        .context("daemon state directory is missing")?
+        .join("receive-hooks");
+    fs::create_dir_all(&managed).context("creating managed receive hooks")?;
+    for (name, arguments) in [
+        ("pre-receive", "host-pre-receive"),
+        (
+            "post-receive",
+            "host-post-receive --repo-path \"$RUMPELPOD_REF_REPO\"",
+        ),
+    ] {
+        let contents = indoc::formatdoc! {r#"
+            #!/bin/sh
+            exec "$RUMPELPOD_HOOK_BINARY" git-hook {arguments} "$@"
+        "#};
+        write_managed_hook(&managed.join(name), &contents)?;
+    }
+    // These hooks have their own argument and streaming protocols. Delegate
+    // them directly rather than consuming or reinterpreting their input.
+    for name in [
+        "update",
+        "post-update",
+        "reference-transaction",
+        "push-to-checkout",
+        "proc-receive",
+    ] {
+        let contents = indoc::formatdoc! {r#"
+            #!/bin/sh
+            hook="$RUMPELPOD_USER_HOOKS/{name}"
+            export GIT_CONFIG_COUNT="$RUMPELPOD_USER_CONFIG_COUNT"
+            unset RUMPELPOD_USER_HOOKS
+            if [ -x "$hook" ]; then
+                exec "$hook" "$@"
+            fi
+        "#};
+        write_managed_hook(&managed.join(name), &contents)?;
+    }
+    Ok(ReceiveHooks { managed, user })
+}
+
+const HOST_HOOK_COMMENT_PREFIX: &str = "# Installed by rumpelpod (host";
+
+/// Remove the managed fragments emitted by older installations, while leaving
+/// the user's hook body intact. Image preparation uses the same cleanup because
+/// the old fragments contain paths to binaries outside the container.
 pub fn strip_host_hooks(content: &str) -> String {
     let mut result = Vec::new();
-    let mut lines = content.lines().peekable();
+    let mut lines = content.lines();
     while let Some(line) = lines.next() {
         if line.trim().starts_with(HOST_HOOK_COMMENT_PREFIX) {
-            // Skip the invocation line that follows the comment.
             lines.next();
         } else {
             result.push(line);
@@ -295,274 +295,91 @@ pub fn strip_host_hooks(content: &str) -> String {
     out
 }
 
-/// Install a managed block without preventing an existing user hook from running.
-fn install_host_hook(
-    hooks_dir: &Path,
-    hook_name: &str,
-    block: &str,
-    placement: HostHookPlacement,
-) -> Result<()> {
-    fs::create_dir_all(hooks_dir).with_context(|| {
-        let hooks_dir = hooks_dir.display();
-        format!("Failed to create hooks directory: {hooks_dir}")
-    })?;
-
-    let hook_path = hooks_dir.join(hook_name);
-
-    let metadata = match fs::symlink_metadata(&hook_path) {
-        Ok(metadata) => Some(metadata),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => {
-            let hook_path = hook_path.display();
-            return Err(error).with_context(|| format!("Failed to inspect hook: {hook_path}"));
-        }
+fn remove_legacy_receive_block(path: &Path) -> Result<()> {
+    let contents = match fs::read(path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).context("reading configured receive hook"),
     };
-    if let Some(metadata) = &metadata {
-        let hook_path = hook_path.display();
-        if metadata.file_type().is_symlink() {
-            return Err(anyhow::Error::msg(format!(
-                "Refusing to install managed hook over symbolic link: {hook_path}"
-            )));
-        }
-        if metadata.nlink() > 1 {
-            return Err(anyhow::Error::msg(format!(
-                "Refusing to install managed hook over multiply linked file: {hook_path}"
-            )));
-        }
+    if !contents
+        .windows(HOST_HOOK_COMMENT_PREFIX.len())
+        .any(|window| window == HOST_HOOK_COMMENT_PREFIX.as_bytes())
+    {
+        return Ok(());
     }
-    let existing = match &metadata {
-        Some(_) => Some(fs::read_to_string(&hook_path).with_context(|| {
-            let hook_path = hook_path.display();
-            format!("Failed to read hook: {hook_path}")
-        })?),
-        None => None,
+    // The old shim was UTF-8 shell text. Leave binary user hooks untouched.
+    let Ok(contents) = std::str::from_utf8(&contents) else {
+        return Ok(());
     };
-    let content = if let Some(existing) = &existing {
-        let cleaned = strip_host_hooks(existing);
-        combine_host_hook(&cleaned, block, placement)
+    let cleaned = strip_host_hooks(contents);
+    if cleaned == contents {
+        return Ok(());
+    }
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() || metadata.nlink() > 1 {
+        let path = path.display();
+        return Err(anyhow::anyhow!(
+            "Remove the old rumpelpod block from linked hook {path} before reconnecting."
+        ));
+    }
+    let has_user_code = cleaned
+        .lines()
+        .any(|line| !line.trim().is_empty() && !line.starts_with("#!"));
+    if has_user_code {
+        write_hook_atomically(path, cleaned.as_bytes(), metadata.permissions())?;
     } else {
-        format!("#!/bin/sh\n{block}")
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+fn write_managed_hook(path: &Path, contents: &str) -> Result<()> {
+    let previous = match fs::read(path) {
+        Ok(previous) => Some(previous),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error).context("reading managed receive hook"),
     };
-    if existing.as_deref() != Some(&content) {
-        write_hook_atomically(&hook_path, &content)?;
+    let intact = match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            metadata.is_file()
+                && !metadata.file_type().is_symlink()
+                && metadata.nlink() == 1
+                && metadata.permissions().mode() & 0o777 == 0o755
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error).context("reading managed hook metadata"),
+    };
+    if !intact || previous.as_deref() != Some(contents.as_bytes()) {
+        write_hook_atomically(path, contents.as_bytes(), fs::Permissions::from_mode(0o755))?;
     }
-
-    let mut perms = fs::metadata(&hook_path)?.permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&hook_path, perms)?;
-
     Ok(())
 }
 
-fn write_hook_atomically(hook_path: &Path, content: &str) -> Result<()> {
-    let hooks_dir = hook_path.parent().context("hook path has no parent")?;
-    let mut staged = tempfile::NamedTempFile::new_in(hooks_dir).with_context(|| {
-        let hook_path = hook_path.display();
-        format!("Failed to stage hook update: {hook_path}")
-    })?;
-    staged.write_all(content.as_bytes()).with_context(|| {
-        let hook_path = hook_path.display();
-        format!("Failed to write staged hook: {hook_path}")
-    })?;
-    let mut permissions = staged.as_file().metadata()?.permissions();
-    permissions.set_mode(0o755);
+fn write_hook_atomically(path: &Path, contents: &[u8], permissions: fs::Permissions) -> Result<()> {
+    let directory = path.parent().context("hook path has no parent")?;
+    let mut staged = tempfile::NamedTempFile::new_in(directory)?;
+    staged.write_all(contents)?;
     staged.as_file().set_permissions(permissions)?;
-    staged.as_file().sync_all().with_context(|| {
-        let hook_path = hook_path.display();
-        format!("Failed to sync staged hook: {hook_path}")
-    })?;
-    staged
-        .persist(hook_path)
-        .map_err(|error| error.error)
-        .with_context(|| {
-            let hook_path = hook_path.display();
-            format!("Failed to install hook: {hook_path}")
-        })?;
+    staged.as_file().sync_all()?;
+    staged.persist(path).map_err(|error| error.error)?;
     Ok(())
-}
-
-fn combine_host_hook(existing: &str, block: &str, placement: HostHookPlacement) -> String {
-    match placement {
-        HostHookPlacement::BeforeUser => {
-            let block = block.trim_end();
-            if let Some((shebang, body)) = existing.split_once('\n') {
-                if shebang.starts_with("#!") {
-                    return format!("{shebang}\n{block}\n{body}");
-                }
-            }
-            if existing.starts_with("#!") {
-                return format!("{existing}\n{block}\n");
-            }
-            format!("#!/bin/sh\n{block}\n{existing}")
-        }
-        HostHookPlacement::AfterUser => {
-            let separator = if existing.ends_with('\n') {
-                "\n"
-            } else {
-                "\n\n"
-            };
-            format!("{existing}{separator}{block}")
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::symlink;
-
-    use super::*;
+    use super::strip_host_hooks;
 
     #[test]
-    fn installing_post_receive_preserves_existing_hook() {
-        let temporary = tempfile::tempdir().expect("create hook directory");
-        let hooks = temporary.path();
-        let hook = hooks.join("post-receive");
-        let user_hook = "#!/bin/sh\nprintf 'user hook\\n'\n";
-        fs::write(&hook, user_hook).expect("write user hook");
-        let block =
-            "# Installed by rumpelpod (host post-receive)\nrumpel git-hook host-post-receive\n";
-
-        install_host_hook(hooks, "post-receive", block, HostHookPlacement::BeforeUser)
-            .expect("install rumpelpod post-receive hook");
-        let installed_inode = fs::metadata(&hook).expect("read installed metadata").ino();
-        install_host_hook(hooks, "post-receive", block, HostHookPlacement::BeforeUser)
-            .expect("reinstall rumpelpod post-receive hook");
-
-        let installed = fs::read_to_string(&hook).expect("read installed hook");
-        assert_eq!(
-            fs::metadata(&hook)
-                .expect("read reinstalled metadata")
-                .ino(),
-            installed_inode,
-            "an unchanged hook was rewritten"
-        );
-        assert!(installed.starts_with("#!/bin/sh\n"));
-        let notification_position = installed
-            .find(HOST_POST_RECEIVE_COMMENT)
-            .expect("installed notification");
-        let user_hook_position = installed
-            .find("printf 'user hook\\n'")
-            .expect("preserved user hook");
-        assert!(notification_position < user_hook_position);
-        assert_eq!(installed.matches(HOST_POST_RECEIVE_COMMENT).count(), 1);
-        let stripped = strip_host_hooks(&installed);
-        assert!(stripped.contains("printf 'user hook\\n'"));
-        assert!(!stripped.contains(HOST_POST_RECEIVE_COMMENT));
-    }
-
-    #[test]
-    fn post_receive_notification_runs_before_user_exit() {
-        let temporary = tempfile::tempdir().expect("create hook directory");
-        let hooks = temporary.path();
-        let hook = hooks.join("post-receive");
-        fs::write(&hook, "#!/bin/sh\nexit 0\n").expect("write user hook");
-        let notification = temporary.path().join("notification-ran");
-        let notification = crate::devcontainer::shell_escape(&notification.to_string_lossy());
-        let block = format!("{HOST_POST_RECEIVE_COMMENT}\nprintf notification > {notification}\n");
-
-        install_host_hook(hooks, "post-receive", &block, HostHookPlacement::BeforeUser)
-            .expect("install rumpelpod post-receive hook");
-        Command::new(&hook)
-            .success()
-            .expect("run installed post-receive hook");
-
-        assert!(temporary.path().join("notification-ran").exists());
-    }
-
-    #[test]
-    fn post_receive_notification_failure_does_not_prevent_user_hook() {
-        let temporary = tempfile::tempdir().expect("create hook directory");
-        let hooks = temporary.path();
-        let hook = hooks.join("post-receive");
-        let user_notification = temporary.path().join("user-hook-ran");
-        let user_notification =
-            crate::devcontainer::shell_escape(&user_notification.to_string_lossy());
-        fs::write(
-            &hook,
-            format!("#!/bin/sh -e\nprintf user > {user_notification}\n"),
-        )
-        .expect("write user hook");
-        let block = format!(
-            "{HOST_POST_RECEIVE_COMMENT}\n\
-             false || printf '%s\\n' 'notification failed' >&2\n"
-        );
-
-        install_host_hook(hooks, "post-receive", &block, HostHookPlacement::BeforeUser)
-            .expect("install rumpelpod post-receive hook");
-        Command::new(&hook)
-            .success()
-            .expect("run installed post-receive hook");
-
-        assert!(temporary.path().join("user-hook-ran").exists());
-    }
-
-    #[test]
-    fn installing_host_hook_does_not_replace_non_utf8_user_hook() {
-        let temporary = tempfile::tempdir().expect("create hook directory");
-        let hooks = temporary.path();
-        let hook = hooks.join("post-receive");
-        let original = b"#!/bin/sh\n# \xff\n";
-        fs::write(&hook, original).expect("write non-UTF-8 user hook");
-        let block =
-            "# Installed by rumpelpod (host post-receive)\nrumpel git-hook host-post-receive\n";
-
-        let error = install_host_hook(hooks, "post-receive", block, HostHookPlacement::BeforeUser)
-            .expect_err("non-UTF-8 hook must be preserved");
-
-        assert!(format!("{error:#}").contains("Failed to read hook"));
-        assert_eq!(fs::read(&hook).expect("read preserved hook"), original);
-    }
-
-    #[test]
-    fn installing_host_hook_rejects_user_symlink() {
-        let temporary = tempfile::tempdir().expect("create hook directory");
-        let hooks = temporary.path();
-        let target = hooks.join("shared-post-receive");
-        let hook = hooks.join("post-receive");
-        let original = "#!/bin/sh\nprintf 'user hook\\n'\n";
-        fs::write(&target, original).expect("write hook target");
-        symlink("shared-post-receive", &hook).expect("link user hook");
-        let block =
-            "# Installed by rumpelpod (host post-receive)\nrumpel git-hook host-post-receive\n";
-
-        let error = install_host_hook(hooks, "post-receive", block, HostHookPlacement::BeforeUser)
-            .expect_err("symlinked hook must be rejected");
-
-        assert!(format!("{error:#}").contains("symbolic link"));
-        assert!(
-            fs::symlink_metadata(&hook)
-                .expect("read installed hook metadata")
-                .file_type()
-                .is_symlink(),
-            "installation replaced the user hook symlink"
-        );
-        let installed = fs::read_to_string(&target).expect("read installed hook target");
-        assert_eq!(installed, original);
-    }
-
-    #[test]
-    fn installing_host_hook_rejects_multiply_linked_file() {
-        let temporary = tempfile::tempdir().expect("create hook directory");
-        let hooks = temporary.path();
-        let target = hooks.join("shared-post-receive");
-        let hook = hooks.join("post-receive");
-        let original = "#!/bin/sh\nprintf 'user hook\\n'\n";
-        fs::write(&target, original).expect("write hook target");
-        fs::hard_link(&target, &hook).expect("link user hook");
-        let block =
-            "# Installed by rumpelpod (host post-receive)\nrumpel git-hook host-post-receive\n";
-
-        let error = install_host_hook(hooks, "post-receive", block, HostHookPlacement::BeforeUser)
-            .expect_err("multiply linked hook must be rejected");
-
-        assert!(format!("{error:#}").contains("multiply linked file"));
-        assert_eq!(
-            fs::read_to_string(&hook).expect("read preserved hook"),
-            original
-        );
-        assert_eq!(
-            fs::read_to_string(&target).expect("read preserved hook target"),
-            original
-        );
+    fn legacy_receive_fragments_are_removed_without_changing_user_hooks() {
+        let hook = indoc::indoc! {r#"
+            #!/bin/sh
+            # Installed by rumpelpod (host post-receive)
+            /old/rumpel git-hook host-post-receive --repo-path /old/repo || printf warning
+            cat > updates
+            exit 0
+            # Installed by rumpelpod (host pre-receive)
+            exec /old/rumpel git-hook host-pre-receive "$@"
+        "#};
+        assert_eq!(strip_host_hooks(hook), "#!/bin/sh\ncat > updates\nexit 0\n");
     }
 }

@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+pub(crate) mod checkouts;
+mod compatibility;
 mod connections;
 mod creation;
 pub mod db;
@@ -9,6 +11,7 @@ mod inventory;
 pub mod pod_connection;
 pub mod protocol;
 pub mod reconnect;
+mod recreate_checkpoint;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -48,10 +51,10 @@ use protocol::{
     LaunchResult, PodInfo, PodLaunchParams, PodListMode, PodName, PodStatus, PortInfo,
     PreparedPodConnection,
 };
+use recreate_checkpoint::RecreateCheckpoint;
 
 use crate::pod::types::{ClaudeState, CodexState, GitSetupParams};
 use crate::pod::PodClient;
-use crate::RetryPolicy;
 
 /// Environment variable to override the daemon socket path for testing.
 pub const SOCKET_PATH_ENV: &str = "RUMPELPOD_DAEMON_SOCKET";
@@ -123,17 +126,6 @@ fn make_build_output(
             log::debug!("build output channel closed");
         }
     }) as crate::image::BuildOutputFn)
-}
-
-/// Runtime snapshots already contain client substitutions. Expanding them
-/// again would interpret captured literal environment values as expressions.
-fn parse_stored_devcontainer(
-    json: &str,
-    _repo_path: &Path,
-    _pod_name: &str,
-    _local_env: &HashMap<String, String>,
-) -> Result<DevContainer> {
-    json5::from_str(json).context("parsing stored devcontainer runtime settings")
 }
 
 /// Sorted list of the resolved `containerEnv` key names (after
@@ -496,13 +488,7 @@ impl DaemonServer {
         }
 
         // Host configuration edits must not change a running pod's workspace.
-        let local_env = deserialize_local_env(&record.local_env)?;
-        let devcontainer = parse_stored_devcontainer(
-            &record.devcontainer_json,
-            &request.repo_path,
-            &request.pod_name,
-            &local_env,
-        )?;
+        let devcontainer = compatibility::parse_devcontainer(&record)?;
         let host = connection.host();
         connection.request_connection();
         Ok(Some(PreparedPodConnection {
@@ -1205,11 +1191,59 @@ struct BindSource {
     target: String,
 }
 
+struct ForkSnapshot {
+    patch: Option<Vec<u8>>,
+    agents: Vec<(&'static str, Arc<[u8]>)>,
+}
+
+#[derive(Clone, Copy)]
+enum CreationRestore<'a> {
+    Recreate(&'a RecreateCheckpoint),
+    Fork(&'a ForkSnapshot),
+}
+
+impl CreationRestore<'_> {
+    async fn restore(
+        &self,
+        pod: &PodClient,
+        executor: &crate::executor::Executor,
+        container: &str,
+        workspace: &Path,
+    ) -> Result<Vec<&'static str>> {
+        match self {
+            Self::Recreate(checkpoint) => {
+                checkpoint
+                    .restore(pod, executor, container, workspace)
+                    .await
+            }
+            Self::Fork(snapshot) => {
+                for (agent, contents) in &snapshot.agents {
+                    pod.put_agent_files_async(
+                        agent,
+                        std::io::Cursor::new(Arc::clone(contents)),
+                        None,
+                    )
+                    .await
+                    .with_context(|| format!("restoring {agent} state to fork"))?;
+                }
+                if let Some(patch) = &snapshot.patch {
+                    pod.git_patch_apply_async(patch)
+                        .await
+                        .context("applying source changes to fork")?;
+                }
+                Ok(snapshot.agents.iter().map(|(agent, _)| *agent).collect())
+            }
+        }
+    }
+}
+
 /// Inputs to `create_pod_container`, produced by either the fresh-pod
 /// launch path or the fork-mode launch path.  Holds everything the
 /// docker/k8s creation step needs after image resolution and gateway
 /// setup are done.
-struct ResolvedLaunch {
+struct ResolvedLaunch<'a> {
+    restoration: Option<CreationRestore<'a>>,
+    protocol: db::PodProtocol,
     pod_name: PodName,
     repo_path: PathBuf,
     docker_host: Host,
@@ -2654,22 +2688,15 @@ impl DaemonServer {
             )?));
         }
         let repo_path = Path::new(&record.repo_path);
-        let local_env = deserialize_local_env(&record.local_env)?;
-        let devcontainer = parse_stored_devcontainer(
-            &record.devcontainer_json,
-            repo_path,
-            &record.name,
-            &local_env,
-        )?;
+        let devcontainer = compatibility::parse_devcontainer(record)?;
         let all_mounts = devcontainer.resolved_mounts()?;
         check_no_unresolved_mount_vars(&all_mounts)?;
         let (mounts, _) = split_bind_mounts(all_mounts, host, &record.name);
-        let logical_name = PodName(record.name.clone());
-        let project_id = crate::pod_metadata::pod_id(&logical_name, repo_path)?;
+        let project_id = compatibility::pod_id(record)?;
         let host_conn = self.connections.get_or_create_host(host)?;
         let docker_socket = self.engine_cli_socket(&host_conn)?;
         Ok(Some(crate::compose::Project::new(
-            &format!("{}-{}", project_id, &creation::id(&record.token)[..8]),
+            &compatibility::compose_project_name(record.protocol, &project_id, &record.token),
             crate::compose::Model::parse(record.compose_config.clone())?,
             &record.agent_service,
             &record.name,
@@ -2745,7 +2772,6 @@ impl DaemonServer {
         }
         let executor = self.host_executor(&host)?;
         let pod_name = PodName(pod_connection.key().pod_name().to_string());
-        let pod_id = crate::pod_metadata::pod_id(&pod_name, pod_connection.key().repo_path())?;
         let record = {
             let conn = self.db.lock().unwrap();
             db::get_pod(
@@ -2753,6 +2779,10 @@ impl DaemonServer {
                 pod_connection.key().repo_path(),
                 pod_connection.key().pod_name(),
             )?
+        };
+        let pod_id = match record.as_ref() {
+            Some(record) => compatibility::pod_id(record)?,
+            None => crate::pod_metadata::pod_id(&pod_name, pod_connection.key().repo_path())?,
         };
         let compose_project = record
             .as_ref()
@@ -2795,6 +2825,20 @@ impl DaemonServer {
                 }
             }
         }
+        let backend_container = if let Some(record) = record
+            .as_ref()
+            .filter(|record| record.protocol == db::PodProtocol::Legacy)
+        {
+            let lifecycle = self
+                .lifecycle_locks
+                .for_pod(Path::new(&record.repo_path), &record.name);
+            let Ok(_lease) = lifecycle.lease.clone().try_lock_owned() else {
+                return Ok(());
+            };
+            block_on(self.resolve_legacy_record(record))?.container_id
+        } else {
+            backend_container
+        };
         if !pod_connection.git_tunnel_is_alive() {
             pod_connection.remove_git_tunnel();
             let target = format!("127.0.0.1:{}", self.localhost_server_port);
@@ -2861,6 +2905,14 @@ impl DaemonServer {
     fn restore_processing_pod(&self, pod: &db::PodRecord) -> Result<()> {
         let host: Host = serde_json::from_str(&pod.host)?;
         let host = host.resolve_docker_engine()?;
+        let lifecycle = self
+            .lifecycle_locks
+            .for_pod(Path::new(&pod.repo_path), &pod.name);
+        let _lease = lifecycle
+            .lease
+            .clone()
+            .try_lock_owned()
+            .context("pod lifecycle is busy during restoration")?;
         let connection = self.configure_pod_connection_ssh_agent(
             &PodName(pod.name.clone()),
             Path::new(&pod.repo_path),
@@ -3019,7 +3071,10 @@ impl DaemonServer {
         record: &db::PodRecord,
         options: ReconnectOptions,
     ) -> ReconnectPodResult {
-        if record.container_id.is_empty() && !matches!(docker_host, Host::Kubernetes { .. }) {
+        if record.protocol == db::PodProtocol::MultiClient
+            && record.container_id.is_empty()
+            && !matches!(docker_host, Host::Kubernetes { .. })
+        {
             return ReconnectPodResult::Unavailable(anyhow::anyhow!(
                 "pod creation did not record a container identity. Delete or recreate the pod"
             ));
@@ -3045,7 +3100,7 @@ impl DaemonServer {
             Host::Kubernetes {
                 context, namespace, ..
             } => {
-                let pod_id = match crate::pod_metadata::pod_id(pod_name, repo_path) {
+                let pod_id = match compatibility::pod_id(record) {
                     Ok(id) => id,
                     Err(error) => return ReconnectPodResult::Unavailable(error),
                 };
@@ -3113,7 +3168,7 @@ impl DaemonServer {
                     Ok(executor) => executor,
                     Err(e) => return ReconnectPodResult::Unavailable(e),
                 };
-                let pod_id = match crate::pod_metadata::pod_id(pod_name, repo_path) {
+                let pod_id = match compatibility::pod_id(record) {
                     Ok(id) => id,
                     Err(error) => return ReconnectPodResult::Unavailable(error),
                 };
@@ -3191,10 +3246,17 @@ impl DaemonServer {
         }
     }
 
-    fn validate_connect_status(pod_name: &str, status: db::PodStatus) -> Result<()> {
+    fn validate_connect_status(
+        pod_name: &str,
+        status: db::PodStatus,
+        protocol: db::PodProtocol,
+    ) -> Result<()> {
         match status {
             db::PodStatus::Ready | db::PodStatus::Error => Ok(()),
-            db::PodStatus::Initializing => Err(anyhow::anyhow!("pod '{pod_name}' is still initializing. Refresh with list --sync after creation finishes")),
+            db::PodStatus::Initializing => match protocol {
+                db::PodProtocol::Legacy => Ok(()),
+                db::PodProtocol::MultiClient => Err(anyhow::anyhow!("pod '{pod_name}' is still initializing. Refresh with list --sync after creation finishes")),
+            },
             db::PodStatus::Stopping => Err(anyhow::anyhow!("pod '{pod_name}' is stopping")),
             db::PodStatus::Deleting => Err(anyhow::anyhow!("pod '{pod_name}' is being deleted")),
             db::PodStatus::DeleteFailed => {
@@ -3216,7 +3278,7 @@ impl DaemonServer {
                 .with_context(|| format!("pod '{}' not found", pod_name.0))?
         };
         self.validate_pod_scope(&record, &repo_path, client_context.host)?;
-        Self::validate_connect_status(&pod_name.0, record.status)?;
+        Self::validate_connect_status(&pod_name.0, record.status, record.protocol)?;
         let host: Host =
             serde_json::from_str(&record.host).context("parsing stored host for pod")?;
         let host = host
@@ -3227,12 +3289,7 @@ impl DaemonServer {
             .context("configuring SSH agent")?;
 
         let local_env_vars = deserialize_local_env(&record.local_env)?;
-        let devcontainer = parse_stored_devcontainer(
-            &record.devcontainer_json,
-            &repo_path,
-            &pod_name.0,
-            &local_env_vars,
-        )?;
+        let devcontainer = compatibility::parse_devcontainer(&record)?;
 
         let host_connection = self
             .connections
@@ -3251,7 +3308,7 @@ impl DaemonServer {
                         let executor = crate::executor::Executor::new_async(&host_connection)
                             .await
                             .context("opening host connection for pod resources")?;
-                        let pod_id = crate::pod_metadata::pod_id(&pod_name, &repo_path)?;
+                        let pod_id = compatibility::pod_id(&record)?;
                         let compose_project = self.compose_project_from_record(&record, &host)?;
                         let agent_container = match compose_project.as_ref() {
                             Some(project) => {
@@ -3266,6 +3323,11 @@ impl DaemonServer {
                                     record.container_id.clone()
                                 }
                             }
+                        };
+                        let agent_container = if record.protocol == db::PodProtocol::Legacy {
+                            self.resolve_legacy_record(&record).await?.container_id
+                        } else {
+                            agent_container
                         };
                         if needs_git_tunnel {
                             self.ensure_git_tunnel_async(&connection, &executor, &agent_container)
@@ -3351,6 +3413,8 @@ impl DaemonServer {
         record: &db::PodRecord,
         repair_pod_server: bool,
     ) -> Result<LaunchResult> {
+        let bound = self.resolve_legacy_record(record).await?;
+        let record = &bound;
         let token = record.token.clone();
         let pod_connection = self
             .configure_pod_connection_ssh_agent_async(pod_name, repo_path, docker_host, &token)
@@ -3381,7 +3445,7 @@ impl DaemonServer {
         }
 
         // Readiness check: PodClient::new polls /events.
-        let _pod = PodClient::new_async(&container_url, &token, RetryPolicy::UserBlocking).await?;
+        let _pod = PodClient::new_async(&container_url, &token).await?;
 
         {
             let conn = self.db.lock().unwrap();
@@ -3444,9 +3508,17 @@ impl DaemonServer {
         record: &db::PodRecord,
         options: ReconnectOptions,
     ) -> Result<LaunchResult> {
+        let legacy_record;
+        let agent_container = if record.protocol == db::PodProtocol::Legacy {
+            legacy_record = self.resolve_legacy_record(record).await?;
+            legacy_record.container_id.as_str()
+        } else {
+            agent_container
+        };
         // A failed restart may leave a running container without its server.
         // The Git checkpoint is required regardless of the container's state.
-        if record.status == db::PodStatus::Error {
+        if record.protocol == db::PodProtocol::MultiClient && record.status == db::PodStatus::Error
+        {
             let (metadata, _) = executor.read_manifest(agent_container).await?;
             metadata.validate(&record.repo_name, &record.name)?;
             if metadata.token != record.token || !metadata.git_initialized {
@@ -3498,10 +3570,12 @@ impl DaemonServer {
                 ));
             }
         }
-        if let Some(project) = compose_project {
-            project
-                .inject_rumpel_into_sidecars_async(&record.agent_service)
-                .await?;
+        if record.protocol == db::PodProtocol::MultiClient {
+            if let Some(project) = compose_project {
+                project
+                    .inject_rumpel_into_sidecars_async(&record.agent_service)
+                    .await?;
+            }
         }
 
         let token = record.token.clone();
@@ -3543,7 +3617,7 @@ impl DaemonServer {
             .ensure_pod_server_route(
                 &pod_connection,
                 executor,
-                &crate::pod_metadata::pod_id(pod_name, repo_path)?,
+                &compatibility::pod_id(record)?,
                 Some(agent_container),
                 docker_host,
                 &token,
@@ -3560,7 +3634,7 @@ impl DaemonServer {
                 .await;
         }
 
-        let _pod = PodClient::new_async(&container_url, &token, RetryPolicy::UserBlocking).await?;
+        let _pod = PodClient::new_async(&container_url, &token).await?;
 
         {
             let conn = self.db.lock().unwrap();
@@ -3652,6 +3726,7 @@ impl DaemonServer {
     #[allow(clippy::too_many_arguments)]
     async fn launch_pod_k8s(
         &self,
+        protocol: db::PodProtocol,
         pod_name: &PodName,
         repo_path: &Path,
         docker_host: &Host,
@@ -3660,8 +3735,9 @@ impl DaemonServer {
         image_built: bool,
         git_setup: &GitSetupParams,
         local_env_vars: &HashMap<String, String>,
-        _raw_devcontainer_json: &str,
+        raw_devcontainer_json: &str,
         progress_tx: &std::sync::mpsc::Sender<crate::image::OutputLine>,
+        restoration: Option<CreationRestore<'_>>,
     ) -> Result<LaunchResult> {
         let (node_selector, tolerations) = match docker_host {
             Host::Kubernetes {
@@ -3674,19 +3750,22 @@ impl DaemonServer {
 
         let container_repo_path = devcontainer.container_repo_path(repo_path);
 
-        let exec_pod_id = crate::pod_metadata::pod_id(pod_name, repo_path)?;
+        let exec_pod_id = compatibility::creation_id(protocol, pod_name, repo_path)?;
         let executor = self.host_executor_async(docker_host).await?;
 
         let token = SharedGitServerState::generate_token();
 
         let mut stored = devcontainer.clone();
         stored.workspace_folder = Some(container_repo_path.display().to_string());
-        let runtime_json = serde_json::to_string(&stored)?;
+        let runtime_json = match protocol {
+            db::PodProtocol::Legacy => raw_devcontainer_json.to_string(),
+            db::PodProtocol::MultiClient => serde_json::to_string(&stored)?,
+        };
         // Create pod record in database and persist token.
         let local_env_json = serialize_local_env(local_env_vars);
         let pod_id = {
             let conn = self.db.lock().unwrap();
-            db::create_pod(
+            db::create_pod_with_compose_protocol(
                 &conn,
                 repo_path,
                 &pod_name.0,
@@ -3694,7 +3773,10 @@ impl DaemonServer {
                 &token,
                 image,
                 &runtime_json,
+                "",
+                "",
                 &local_env_json,
+                protocol,
             )?
         };
 
@@ -3741,6 +3823,17 @@ impl DaemonServer {
             backend_container_id,
         );
 
+        if protocol == db::PodProtocol::Legacy {
+            let record = db::get_pod_by_id_internal(&self.db.lock().unwrap(), pod_id)?
+                .context("legacy pod record missing")?;
+            self.bind_legacy_checkout(&record)?;
+            crate::pod_metadata::claim_legacy_refs(
+                repo_path,
+                docker_host,
+                &pod_name.0,
+                &creation::id(&token),
+            )?;
+        }
         // Start exec tunnel so the container can reach the git HTTP
         // server on a loopback port.  Must be up before container-serve
         // starts, because container-serve clones the repo at startup.
@@ -3795,6 +3888,13 @@ impl DaemonServer {
         upload_bind_mounts(&pod, &bind_sources)
             .await
             .map_err(|e| mark_error(e.context("populating bind mount volumes")))?;
+
+        if let Some(restoration) = restoration {
+            restoration
+                .restore(&pod, &executor, exec_pod_id.as_str(), &container_repo_path)
+                .await
+                .map_err(&mark_error)?;
+        }
 
         {
             let conn = self.db.lock().unwrap();
@@ -3865,6 +3965,7 @@ impl DaemonServer {
         params: PodLaunchParams,
         build_tx: std::sync::mpsc::Sender<crate::image::OutputLine>,
         initialize_mode: InitializeMode,
+        checkpoint: Option<&RecreateCheckpoint>,
     ) -> Result<LaunchResult> {
         let PodLaunchParams {
             pod_name,
@@ -3901,7 +4002,7 @@ impl DaemonServer {
                 db::get_pod(&conn, &repo_path, &pod_name.0)?
             };
             if let Some(existing) = existing {
-                Self::validate_connect_status(&pod_name.0, existing.status)?;
+                Self::validate_connect_status(&pod_name.0, existing.status, existing.protocol)?;
                 self.validate_pod_scope(&existing, &repo_path, scope_host.clone())?;
                 let existing_host: Host = serde_json::from_str(&existing.host)
                     .context("parsing stored host for existing pod")?;
@@ -3918,7 +4019,7 @@ impl DaemonServer {
                 let status = if is_compose {
                     PodStatus::Running
                 } else {
-                    let pod_id = crate::pod_metadata::pod_id(&pod_name, &repo_path)?;
+                    let pod_id = compatibility::pod_id(&existing)?;
                     self.host_executor_async(&existing_host)
                         .await?
                         .status_async(if existing.container_id.is_empty() {
@@ -3936,12 +4037,7 @@ impl DaemonServer {
                     self.forget_gone_pod(&repo_path, &pod_name.0).await?;
                 } else {
                     let reconnect_local_env = deserialize_local_env(&existing.local_env)?;
-                    let devcontainer = parse_stored_devcontainer(
-                        &existing.devcontainer_json,
-                        &repo_path,
-                        &pod_name.0,
-                        &reconnect_local_env,
-                    )?;
+                    let devcontainer = compatibility::parse_devcontainer(&existing)?;
                     match self
                         .reconnect_pod_async(
                             &pod_name,
@@ -4345,6 +4441,8 @@ impl DaemonServer {
 
         self.create_pod_container(
             ResolvedLaunch {
+                restoration: checkpoint.map(CreationRestore::Recreate),
+                protocol: db::PodProtocol::MultiClient,
                 pod_name,
                 repo_path,
                 docker_host,
@@ -4377,6 +4475,7 @@ impl DaemonServer {
     #[allow(clippy::too_many_arguments)]
     async fn launch_pod_from_source(
         &self,
+        protocol: db::PodProtocol,
         pod_name: PodName,
         repo_path: PathBuf,
         docker_host: Host,
@@ -4389,6 +4488,7 @@ impl DaemonServer {
         source_compose_config: String,
         source_env: HashMap<String, String>,
         git_setup: GitSetupParams,
+        snapshot: &ForkSnapshot,
         build_tx: std::sync::mpsc::Sender<crate::image::OutputLine>,
     ) -> Result<LaunchResult> {
         // Parse the source pod's stored devcontainer.json instead of
@@ -4400,7 +4500,8 @@ impl DaemonServer {
         // derived vars would silently disappear because the stored raw
         // devcontainer.json keeps `--env-file` in `runArgs` and we no
         // longer re-read it from disk.
-        let mut devcontainer = parse_stored_devcontainer(
+        let mut devcontainer = compatibility::parse_runtime_config(
+            protocol,
             &source_devcontainer_json,
             &repo_path,
             &pod_name.0,
@@ -4501,6 +4602,8 @@ impl DaemonServer {
 
         self.create_pod_container(
             ResolvedLaunch {
+                restoration: Some(CreationRestore::Fork(snapshot)),
+                protocol,
                 pod_name,
                 repo_path,
                 docker_host,
@@ -4537,10 +4640,12 @@ impl DaemonServer {
     /// bind-mount upload) should be reflected in both.
     async fn create_pod_container(
         &self,
-        resolved: ResolvedLaunch,
+        resolved: ResolvedLaunch<'_>,
         progress_tx: std::sync::mpsc::Sender<crate::image::OutputLine>,
     ) -> Result<LaunchResult> {
         let ResolvedLaunch {
+            restoration,
+            protocol,
             pod_name,
             repo_path,
             docker_host,
@@ -4568,6 +4673,7 @@ impl DaemonServer {
         if matches!(&docker_host, Host::Kubernetes { .. }) {
             let result = self
                 .launch_pod_k8s(
+                    protocol,
                     &pod_name,
                     &repo_path,
                     &docker_host,
@@ -4578,14 +4684,15 @@ impl DaemonServer {
                     &local_env_vars,
                     &raw_devcontainer_json,
                     &progress_tx,
+                    restoration,
                 )
                 .await?;
             return Ok(result);
         }
 
-        let exec_pod_id = crate::pod_metadata::pod_id(&pod_name, &repo_path)?;
+        let exec_pod_id = compatibility::creation_id(protocol, &pod_name, &repo_path)?;
         let token = SharedGitServerState::generate_token();
-        let compose_name = format!("{}-{}", exec_pod_id, &creation::id(&token)[..8]);
+        let compose_name = compatibility::compose_project_name(protocol, &exec_pod_id, &token);
         let compose_project = match (&compose_model, &agent_service) {
             (Some(model), Some(service)) => Some(crate::compose::Project::new(
                 &compose_name,
@@ -4612,45 +4719,51 @@ impl DaemonServer {
 
         let mut stored_devcontainer = devcontainer.clone();
         stored_devcontainer.workspace_folder = Some(container_repo_path.display().to_string());
-        let stored_json = serde_json::to_string(&stored_devcontainer)?;
-        let manifest = crate::pod_metadata::Manifest {
-            schema: 1,
-            initialized: false,
-            git_initialized: false,
-            creator_client: self.client_id(&repo_path)?,
-            repo_name: crate::pod_metadata::repo_name(&repo_path)?,
-            pod_name: pod_name.0.clone(),
-            instance: creation::id(&token),
-            created_at: chrono::Utc::now().to_rfc3339(),
-            creator_version: env!("CARGO_PKG_VERSION").into(),
-            source_repo_path: repo_path.clone(),
-            image: image.0.clone(),
-            raw_devcontainer: raw_devcontainer_json.clone(),
-            devcontainer: stored_devcontainer,
-            workspace: container_repo_path.clone(),
-            local_env: local_env_vars.clone(),
-            token: token.clone(),
-            agent_service: agent_service.clone().unwrap_or_default(),
-            compose_project: if compose_project.is_some() {
-                compose_name
-            } else {
-                String::new()
-            },
-            compose_override: compose_project
-                .as_ref()
-                .map(|p| p.override_yaml().to_string())
-                .unwrap_or_default(),
-            compose_config: compose_project
-                .as_ref()
-                .map(|p| p.model())
-                .as_ref()
-                .map(|m| m.json().to_string())
-                .unwrap_or_default(),
+        let stored_json = match protocol {
+            db::PodProtocol::Legacy => raw_devcontainer_json.clone(),
+            db::PodProtocol::MultiClient => serde_json::to_string(&stored_devcontainer)?,
+        };
+        let manifest = match protocol {
+            db::PodProtocol::Legacy => None,
+            db::PodProtocol::MultiClient => Some(crate::pod_metadata::Manifest {
+                schema: 1,
+                initialized: false,
+                git_initialized: false,
+                creator_client: self.client_id(&repo_path)?,
+                repo_name: crate::pod_metadata::repo_name(&repo_path)?,
+                pod_name: pod_name.0.clone(),
+                instance: creation::id(&token),
+                created_at: chrono::Utc::now().to_rfc3339(),
+                creator_version: env!("CARGO_PKG_VERSION").into(),
+                source_repo_path: repo_path.clone(),
+                image: image.0.clone(),
+                raw_devcontainer: raw_devcontainer_json.clone(),
+                devcontainer: stored_devcontainer,
+                workspace: container_repo_path.clone(),
+                local_env: local_env_vars.clone(),
+                token: token.clone(),
+                agent_service: agent_service.clone().unwrap_or_default(),
+                compose_project: if compose_project.is_some() {
+                    compose_name
+                } else {
+                    String::new()
+                },
+                compose_override: compose_project
+                    .as_ref()
+                    .map(|p| p.override_yaml().to_string())
+                    .unwrap_or_default(),
+                compose_config: compose_project
+                    .as_ref()
+                    .map(|p| p.model())
+                    .as_ref()
+                    .map(|m| m.json().to_string())
+                    .unwrap_or_default(),
+            }),
         };
         let local_env_json = serialize_local_env(&local_env_vars);
         let pod_id = {
             let conn = self.db.lock().unwrap();
-            db::create_pod_with_compose(
+            db::create_pod_with_compose_protocol(
                 &conn,
                 &repo_path,
                 &pod_name.0,
@@ -4664,6 +4777,7 @@ impl DaemonServer {
                     .map(crate::compose::Model::json)
                     .unwrap_or(""),
                 &local_env_json,
+                protocol,
             )?
         };
 
@@ -4696,29 +4810,31 @@ impl DaemonServer {
                 .ok();
             let mut anchor_id = None;
             let agent_container = if let Some(project) = compose_project.as_ref() {
-                let mut spec = build_docker_pod_spec(
-                    &pod_name,
-                    &image,
-                    &repo_path,
-                    &container_repo_path,
-                    docker_host.container_engine().expect("Docker engine"),
-                    &devcontainer,
-                    &[],
-                    &publish_ports,
-                    &progress_tx,
-                )?;
-                spec.mounts.clear();
-                spec.env.clear();
-                spec.labels.remove(crate::executor::LABEL_DOCKER_REPO_PATH);
-                spec.labels
-                    .insert(crate::executor::LABEL_CREATION.into(), creation::id(&token));
-                spec.labels
-                    .insert("dev.rumpelpod.role".into(), "anchor".into());
-                anchor_id = Some(
-                    executor
-                        .reserve_with_manifest(&exec_pod_id, spec, &manifest)
-                        .await?,
-                );
+                if let Some(manifest) = manifest.as_ref() {
+                    let mut spec = build_docker_pod_spec(
+                        &pod_name,
+                        &image,
+                        &repo_path,
+                        &container_repo_path,
+                        docker_host.container_engine().expect("Docker engine"),
+                        &devcontainer,
+                        &[],
+                        &publish_ports,
+                        &progress_tx,
+                    )?;
+                    spec.mounts.clear();
+                    spec.env.clear();
+                    spec.labels.remove(crate::executor::LABEL_DOCKER_REPO_PATH);
+                    spec.labels
+                        .insert(crate::executor::LABEL_CREATION.into(), creation::id(&token));
+                    spec.labels
+                        .insert("dev.rumpelpod.role".into(), "anchor".into());
+                    anchor_id = Some(
+                        executor
+                            .reserve_with_manifest(&exec_pod_id, spec, manifest)
+                            .await?,
+                    );
+                }
                 project.up_async(&compose_services, &progress_tx).await?;
                 let service = agent_service
                     .as_deref()
@@ -4729,8 +4845,12 @@ impl DaemonServer {
                         "compose agent service '{service}' exited instead of staying running; configure a long-running command or set overrideCommand to true"
                     ));
                 }
+                // New sidecars need the TCP forwarding utility. The agent's
+                // control runtime still comes from its inherited image.
                 project.inject_rumpel_into_sidecars_async(service).await?;
-                executor.write_manifest(&container, &manifest).await?;
+                if let Some(manifest) = manifest.as_ref() {
+                    executor.write_manifest(&container, manifest).await?;
+                }
                 container
             } else {
                 let mut spec = build_docker_pod_spec(
@@ -4748,17 +4868,42 @@ impl DaemonServer {
                 )?;
                 spec.labels
                     .insert(crate::executor::LABEL_CREATION.into(), creation::id(&token));
-                executor
-                    .launch_with_manifest(&exec_pod_id, spec, &manifest)
-                    .await?
+                match manifest.as_ref() {
+                    Some(manifest) => {
+                        executor
+                            .launch_with_manifest(&exec_pod_id, spec, manifest)
+                            .await?
+                    }
+                    None => {
+                        spec.labels.remove(crate::pod_metadata::LABEL_REPO);
+                        spec.labels.remove(crate::pod_metadata::LABEL_SCHEMA);
+                        executor.launch_async(&exec_pod_id, spec).await?
+                    }
+                }
             };
             intent.confirmed()?;
-            self.save_pod_metadata(
-                pod_id,
-                &agent_container,
-                &manifest,
-                &crate::pod_metadata::source_token(&repo_path, &manifest.instance)?,
-            )?;
+            if let Some(manifest) = manifest.as_ref() {
+                self.save_pod_metadata(
+                    pod_id,
+                    &agent_container,
+                    manifest,
+                    &crate::pod_metadata::source_token(&repo_path, &manifest.instance)?,
+                )?;
+            } else {
+                self.db.lock().unwrap().execute(
+                    "UPDATE pods SET container_id = ? WHERE id = ?",
+                    rusqlite::params![agent_container, i64::from(pod_id)],
+                )?;
+                let record = db::get_pod_by_id_internal(&self.db.lock().unwrap(), pod_id)?
+                    .context("legacy pod record missing")?;
+                self.bind_legacy_checkout(&record)?;
+                crate::pod_metadata::claim_legacy_refs(
+                    &repo_path,
+                    &docker_host,
+                    &pod_name.0,
+                    &creation::id(&token),
+                )?;
+            }
             self.container_ids.lock().unwrap().ids.insert(
                 (repo_path.clone(), pod_name.0.clone()),
                 agent_container.clone(),
@@ -4819,22 +4964,38 @@ impl DaemonServer {
                 .await
                 .context("populating bind mount volumes")?;
 
-            pod_inner
-                .complete_creation()
-                .await
-                .context("finalizing pod creation after uploads")?;
-            let mut ready_manifest = manifest.clone();
-            ready_manifest.initialized = true;
-            ready_manifest.git_initialized = true;
-            if let Some(anchor) = anchor_id {
-                executor.write_manifest(&anchor, &ready_manifest).await?;
+            // Other clients can attach after creation completes. Restore pod
+            // work before publishing that state so they cannot edit a partial
+            // replacement that might still need recovery.
+            if let Some(restoration) = restoration {
+                restoration
+                    .restore(
+                        &pod_inner,
+                        &executor,
+                        backend_container,
+                        &container_repo_path,
+                    )
+                    .await?;
             }
-            self.save_pod_metadata(
-                pod_id,
-                backend_container,
-                &ready_manifest,
-                &crate::pod_metadata::source_token(&repo_path, &ready_manifest.instance)?,
-            )?;
+
+            if let Some(manifest) = manifest.as_ref() {
+                pod_inner
+                    .complete_creation()
+                    .await
+                    .context("finalizing pod creation after uploads")?;
+                let mut ready_manifest = manifest.clone();
+                ready_manifest.initialized = true;
+                ready_manifest.git_initialized = true;
+                if let Some(anchor) = anchor_id {
+                    executor.write_manifest(&anchor, &ready_manifest).await?;
+                }
+                self.save_pod_metadata(
+                    pod_id,
+                    backend_container,
+                    &ready_manifest,
+                    &crate::pod_metadata::source_token(&repo_path, &ready_manifest.instance)?,
+                )?;
+            }
             Ok((container_id, container_url_inner))
         };
 
@@ -4871,6 +5032,10 @@ impl DaemonServer {
             }
             Err(e) if e.downcast_ref::<crate::executor::NameConflict>().is_some() => {
                 creation::forget(&repo_path, &pod_name.0)?;
+                if protocol == db::PodProtocol::Legacy {
+                    db::delete_pod(&self.db.lock().unwrap(), &repo_path, &pod_name.0)?;
+                    return Err(anyhow::anyhow!("A legacy container already uses pod name '{}'. Its original database is needed to reconnect.", pod_name.0));
+                }
                 let imported = self
                     .import_pod(&repo_path, &docker_host, exec_pod_id.as_str(), &pod_name.0)
                     .await;
@@ -4945,20 +5110,8 @@ impl DaemonServer {
         })
     }
 
-    /// Core fork logic.  Runs on a worker thread off the axum request
-    /// task; the CLI blocks on the launch-progress SSE stream until
-    /// this returns, so the new pod is fully ready by then.
-    ///
-    /// 1. Validate names; load source row from DB.
-    /// 2. Read agent state (no HTTP); enforce `--allow-processing` for
-    ///    mid-turn sources.
-    /// 3. Push source's branches to the host so the new pod can fetch
-    ///    them; then GET /state and /git/patch.
-    /// 4. Build a fork-aware `GitSetupParams` (rewritten upstreams) and
-    ///    hand it plus the source pod's image, raw devcontainer.json,
-    ///    and container-env snapshot to `launch_pod_from_source`.
-    /// 5. Stream agent files from source to new pod, apply the dirty
-    ///    patch, and inherit copied-config flags for restored agents.
+    /// Capture the source before launch so it can disconnect while its child
+    /// starts. Restore before publishing creation completion to other clients.
     async fn fork_pod_impl(
         &self,
         request: ForkPodRequest,
@@ -5037,18 +5190,21 @@ impl DaemonServer {
                      or re-enter the pod and try again"
                 )
             })?;
-        let source_pod =
-            PodClient::new_async(&source_url, &source_record.token, RetryPolicy::UserBlocking)
-                .await?;
+        let source_pod = PodClient::new_async(&source_url, &source_record.token).await?;
 
         // Flush any local-only branches to the host before fetching.
         let _ = build_tx.send(OutputLine::Stderr(
             "pushing source pod's branches to the host...".into(),
         ));
-        source_pod
-            .git_push_async(&self.client_id(&repo_path)?)
-            .await
-            .context("git push on source pod")?;
+        match source_record.protocol {
+            db::PodProtocol::Legacy => source_pod.git_push_legacy_async().await,
+            db::PodProtocol::MultiClient => {
+                gateway::install_host_hooks(&repo_path)?;
+                let capabilities = crate::pod_metadata::ClientCapabilities::capture(&repo_path)?;
+                source_pod.git_push_async(&capabilities).await
+            }
+        }
+        .context("git push on source pod")?;
 
         let _ = build_tx.send(OutputLine::Stderr("reading source pod state...".into()));
         let state = source_pod
@@ -5077,10 +5233,7 @@ impl DaemonServer {
             None
         };
 
-        // Snapshot agent state up-front; PUT happens after the new pod
-        // is Ready.  Buffered as gzip in memory (matches recreate's
-        // approach for the same reason: the source could go away while
-        // we are bringing the new one up).
+        // The source may disconnect while the child is being created.
         let mut agent_buffers: Vec<(&'static str, Vec<u8>)> = Vec::new();
         if state.has_claude_state {
             if let Some(buf) = snapshot_agent_files(&source_pod, "claude")
@@ -5157,19 +5310,30 @@ impl DaemonServer {
             description_file: state.description_file,
         };
 
-        let source_raw_devcontainer_json = match &docker_host {
-            Host::Localhost { .. } | Host::Ssh { .. } => {
-                serde_json::from_str::<crate::pod_metadata::Manifest>(&source_record.manifest)?
-                    .raw_devcontainer
-            }
-            Host::Kubernetes { .. } => source_record.devcontainer_json.clone(),
+        let source_raw_devcontainer_json = match source_record.protocol {
+            db::PodProtocol::Legacy => source_record.devcontainer_json.clone(),
+            db::PodProtocol::MultiClient => match &docker_host {
+                Host::Localhost { .. } | Host::Ssh { .. } => {
+                    serde_json::from_str::<crate::pod_metadata::Manifest>(&source_record.manifest)?
+                        .raw_devcontainer
+                }
+                Host::Kubernetes { .. } => source_record.devcontainer_json.clone(),
+            },
         };
         let new_pod_name = PodName(new_name.clone());
         self.configure_pod_connection_ssh_agent_async(&new_pod_name, &repo_path, &docker_host, "")
             .await
             .context("configuring SSH agent before pod creation")?;
+        let snapshot = ForkSnapshot {
+            patch: dirty_patch,
+            agents: agent_buffers
+                .into_iter()
+                .map(|(agent, bytes)| (agent, Arc::from(bytes)))
+                .collect(),
+        };
         let result = match self
             .launch_pod_from_source(
+                source_record.protocol,
                 new_pod_name,
                 repo_path.clone(),
                 docker_host,
@@ -5182,6 +5346,7 @@ impl DaemonServer {
                 source_record.compose_config.clone(),
                 source_env,
                 git_setup,
+                &snapshot,
                 build_tx,
             )
             .await
@@ -5193,29 +5358,8 @@ impl DaemonServer {
             }
         };
 
-        // New pod is up -- restore agent state and dirty patch.
-        let new_pod = PodClient::new_async(
-            &result.container_url,
-            &result.container_token,
-            RetryPolicy::UserBlocking,
-        )
-        .await?;
-
-        let restored_agent_names: Vec<&'static str> =
-            agent_buffers.iter().map(|(agent, _)| *agent).collect();
-        for (agent, buf) in agent_buffers {
-            new_pod
-                .put_agent_files_async(agent, std::io::Cursor::new(buf), None)
-                .await
-                .with_context(|| format!("uploading {agent} state to new pod"))?;
-        }
-
-        if let Some(p) = dirty_patch {
-            new_pod
-                .git_patch_apply_async(&p)
-                .await
-                .context("applying source's dirty patch to new pod")?;
-        }
+        let restored_agent_names: Vec<_> =
+            snapshot.agents.iter().map(|(agent, _)| *agent).collect();
 
         let conn = self.db.lock().unwrap();
         let copied_configs = copied_agent_configs(&conn, source_record.id)?;
@@ -5243,251 +5387,115 @@ impl DaemonServer {
         params.host = params.host.resolve_container_tools()?;
         let pod_name = params.pod_name.clone();
         let repo_path = params.repo_path.clone();
-        let docker_host = params.host.clone();
-        let (existing_host, existing_token) = {
-            let conn = self.db.lock().unwrap();
-            let record = db::get_pod(&conn, &repo_path, &pod_name.0)?
-                .with_context(|| format!("pod '{}' not found", pod_name.0))?;
-            let host: Host =
-                serde_json::from_str(&record.host).context("parsing stored host for pod")?;
-            (host.resolve_docker_engine()?, record.token)
-        };
-        self.configure_pod_connection_ssh_agent_async(
-            &pod_name,
-            &repo_path,
-            &existing_host,
-            &existing_token,
-        )
-        .await
-        .context("configuring SSH agent before pod recreation")?;
-
-        let docker_socket = initialize_docker_socket(&docker_host);
-        let ssh_auth_sock = params.client_context.ssh_auth_sock.clone();
-        crate::initialize::run_async(
-            &repo_path,
-            params.devcontainer_path.as_deref(),
-            &pod_name.0,
-            &docker_host,
-            docker_socket.as_deref(),
-            ssh_auth_sock.as_deref(),
-            &mut params.local_env_vars,
-            &build_tx,
-        )
-        .await?;
-
-        if let Host::Kubernetes { .. } = &docker_host {
-            let pod_id = crate::pod_metadata::pod_id(&pod_name, &repo_path)?;
-            let executor = self.host_executor_async(&docker_host).await?;
-
-            // 1. Snapshot dirty files and per-agent state if the pod is running
-            let mut patch: Option<Vec<u8>> = None;
-            let mut agent_snapshots: Vec<(&'static str, Vec<u8>)> = Vec::new();
-            let copied_configs = {
-                let conn = self.db.lock().unwrap();
-                match db::get_pod(&conn, &repo_path, &pod_name.0)? {
-                    Some(record) => copied_agent_configs(&conn, record.id)?,
-                    None => CopiedAgentConfigs::default(),
-                }
-            };
-
-            let status = executor.status_async(&pod_id).await?;
-            if status == PodStatus::Running {
-                // Snapshot through the already-running exec proxy if
-                // the daemon has one; otherwise skip snapshotting.
-                // The proxy is normally set up by launch_pod_k8s /
-                // reconnect_k8s before recreate is invoked.
-                let endpoint = self.connections.pod_endpoint(&repo_path, &pod_name.0);
-
-                if let Some(endpoint) = endpoint {
-                    let container_url = endpoint.url;
-                    let token_out = executor
-                        .exec_async(
-                            &pod_id,
-                            crate::executor::ExecRequest {
-                                cmd: vec!["cat".into(), crate::pod::TOKEN_FILE.to_string()],
-                                workdir: None,
-                                env: Vec::new(),
-                                stdin: None,
-                            },
-                        )
-                        .await;
-                    if let Ok(out) = token_out {
-                        let token = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                        if let Ok(old_pod) =
-                            PodClient::new_async(&container_url, &token, RetryPolicy::Background)
-                                .await
-                        {
-                            let p = old_pod
-                                .git_patch_get_async()
-                                .await
-                                .context("snapshotting dirty files in k8s pod")?;
-                            patch = if p.is_empty() { None } else { Some(p) };
-
-                            for agent in AGENT_NAMES {
-                                if let Some(buf) = snapshot_agent_files(&old_pod, agent)
-                                    .await
-                                    .with_context(|| format!("snapshotting {agent} state"))?
-                                {
-                                    agent_snapshots.push((agent, buf));
-                                }
-                            }
-                        }
-                    }
-                }
+        RecreateCheckpoint::require_resolved(&repo_path, &pod_name.0)?;
+        let record = db::get_pod(&self.db.lock().unwrap(), &repo_path, &pod_name.0)?
+            .with_context(|| format!("pod '{}' does not exist", pod_name.0))?;
+        self.validate_pod_scope(&record, &repo_path, params.client_context.host.clone())?;
+        let record = self.resolve_legacy_record(&record).await?;
+        let host: Host = serde_json::from_str(&record.host)?;
+        let host = host.resolve_docker_engine()?;
+        let executor = self.host_executor_async(&host).await?;
+        self.configure_pod_connection_ssh_agent_async(&pod_name, &repo_path, &host, &record.token)
+            .await
+            .context("configuring SSH agent before pod recreation")?;
+        let existing_id = compatibility::pod_id(&record)?;
+        if record.protocol == db::PodProtocol::Legacy {
+            let replacement = crate::pod_metadata::pod_id(&pod_name, &repo_path)?;
+            if replacement != existing_id
+                && executor.status_async(&replacement).await? != PodStatus::Gone
+            {
+                return Err(anyhow::anyhow!("A current pod named '{}' already exists on this host. The legacy pod was not changed.", pod_name.0));
             }
-
-            // 2. Delete the pod
-            self.delete_pod_impl_async(
-                pod_name.clone(),
-                repo_path.clone(),
-                true,
-                None,
-                PodConnectionDisposition::Preserve,
-            )
-            .await?;
-
-            // Reuse the task so delete also cancels snapshot restoration.
-            let launch_result = self
-                .launch_pod_impl(params, build_tx, InitializeMode::AlreadyRun)
-                .await?;
-
-            // 4. Restore snapshots
-            if patch.is_some() || !agent_snapshots.is_empty() {
-                let new_pod = PodClient::new_async(
-                    &launch_result.container_url,
-                    &launch_result.container_token,
-                    RetryPolicy::UserBlocking,
-                )
-                .await?;
-
-                if let Some(patch_content) = patch {
-                    new_pod
-                        .git_patch_apply_async(&patch_content)
-                        .await
-                        .context("applying snapshot patch to new k8s pod")?;
-                }
-
-                let restored_agent_names: Vec<&'static str> =
-                    agent_snapshots.iter().map(|(agent, _)| *agent).collect();
-                for (agent, buf) in agent_snapshots {
-                    new_pod
-                        .put_agent_files_async(agent, std::io::Cursor::new(buf), None)
-                        .await
-                        .with_context(|| format!("restoring {agent} state to new k8s pod"))?;
-                }
-
-                if !restored_agent_names.is_empty() {
-                    let conn = self.db.lock().unwrap();
-                    let new_record = db::get_pod(&conn, &repo_path, &pod_name.0)?
-                        .context("new k8s pod row missing right after recreate")?;
-                    mark_restored_agent_configs(
-                        &conn,
-                        new_record.id,
-                        copied_configs,
-                        &restored_agent_names,
-                    )?;
-                }
-            }
-
-            return Ok(launch_result);
         }
-
-        let executor = self.host_executor_async(&docker_host).await?;
-        let pod_id = crate::pod_metadata::pod_id(&pod_name, &repo_path)?;
-
-        // 1. Snapshot dirty files and per-agent state if container exists
-        let mut patch: Option<Vec<u8>> = None;
-        let mut agent_snapshots: Vec<(&'static str, Vec<u8>)> = Vec::new();
-        let (copied_configs, old_record) = {
-            let conn = self.db.lock().unwrap();
-            match db::get_pod(&conn, &repo_path, &pod_name.0)? {
-                Some(record) => (copied_agent_configs(&conn, record.id)?, Some(record)),
-                None => (CopiedAgentConfigs::default(), None),
-            }
-        };
-
-        let compose_project = old_record
-            .as_ref()
-            .map(|record| self.compose_project_from_record(record, &docker_host))
-            .transpose()?
-            .flatten();
-        let agent_container = match (&compose_project, &old_record) {
-            (Some(project), Some(record)) => {
+        let container = match self.compose_project_from_record(&record, &host)? {
+            Some(project) => {
                 let containers = project
                     .service_containers_async(&record.agent_service)
                     .await?;
                 match containers.as_slice() {
-                    [container] => Some(container.clone()),
-                    [] => None,
+                    [container] => container.clone(),
+                    [] => record.container_id.clone(),
                     _ => {
                         return Err(anyhow::anyhow!(
-                            "compose agent service '{}' has {} containers; expected exactly one",
-                            record.agent_service,
-                            containers.len()
-                        ));
+                            "The Compose agent service has multiple containers."
+                        ))
                     }
                 }
             }
-            (None, Some(record)) => {
-                (!record.container_id.is_empty()).then(|| record.container_id.clone())
-            }
-            (None, None) => None,
-            (Some(_), None) => {
-                return Err(anyhow::anyhow!(
-                    "compose project exists without a stored pod record"
-                ));
-            }
+            None if record.container_id.is_empty() => existing_id.to_string(),
+            None => record.container_id.clone(),
         };
-        let status = match agent_container.as_deref() {
-            Some(container) => executor.status_async(container).await?,
-            None => PodStatus::Gone,
+        let mut status = if container.is_empty() {
+            PodStatus::Gone
+        } else {
+            executor.status_async(&container).await?
         };
-        if status == PodStatus::Running {
-            let agent_container = agent_container
-                .as_deref()
-                .expect("a running compose agent has a container");
-            // Look up the old pod's token so we can authenticate to
-            // its server for snapshotting.
-            let old_token = old_record.as_ref().map(|record| record.token.clone());
-            if let Some(old_token) = old_token {
-                if let Ok(serve_port) =
-                    read_container_server_port_async(&executor, agent_container).await
-                {
-                    if let Ok(proxy) = (crate::exec_proxy::start_pod_http_proxy_in_container(
-                        executor.clone(),
-                        agent_container.to_string(),
-                        serve_port,
-                    ))
-                    .await
-                    {
-                        let port = proxy.port;
-                        let url = format!("http://127.0.0.1:{port}");
-                        if let Ok(old_pod) =
-                            PodClient::new_async(&url, &old_token, RetryPolicy::Background).await
-                        {
-                            let p = old_pod
-                                .git_patch_get_async()
-                                .await
-                                .context("snapshotting dirty files")?;
-                            patch = if p.is_empty() { None } else { Some(p) };
-
-                            for agent in AGENT_NAMES {
-                                if let Some(buf) = snapshot_agent_files(&old_pod, agent)
-                                    .await
-                                    .with_context(|| format!("snapshotting {agent} state"))?
-                                {
-                                    agent_snapshots.push((agent, buf));
-                                }
-                            }
-                        }
-                    }
+        let copied_configs = copied_agent_configs(&self.db.lock().unwrap(), record.id)?;
+        let devcontainer = compatibility::parse_devcontainer(&record)?;
+        let workspace = devcontainer.container_repo_path(&repo_path);
+        if status == PodStatus::Stopped && record.protocol == db::PodProtocol::MultiClient {
+            // The existing instance must serve its files before replacement.
+            // Restart with its saved settings, not the requested new image's.
+            let local_env = deserialize_local_env(&record.local_env)?;
+            match self
+                .reconnect_pod_async(
+                    &pod_name,
+                    &repo_path,
+                    &host,
+                    &devcontainer,
+                    &local_env,
+                    &record,
+                    ReconnectOptions {
+                        repair_pod_server: false,
+                        start_stopped: true,
+                    },
+                )
+                .await
+            {
+                ReconnectPodResult::Connected(_) => status = PodStatus::Running,
+                ReconnectPodResult::Gone(error) | ReconnectPodResult::Unavailable(error) => {
+                    return Err(error.context(
+                        "Cannot restart the pod to save its files. The pod was not deleted.",
+                    ));
                 }
             }
         }
-
-        if old_record.is_some() {
-            // A Compose project can retain sidecars after its agent disappears,
-            // so its stored project must always be torn down before relaunch.
+        let checkpoint = match status {
+            PodStatus::Running => Some(
+                RecreateCheckpoint::capture(
+                    &executor,
+                    &container,
+                    &record.token,
+                    &workspace,
+                    &repo_path,
+                    &pod_name.0,
+                )
+                .await?,
+            ),
+            PodStatus::Gone => None,
+            PodStatus::Starting
+            | PodStatus::Stopped
+            | PodStatus::Disconnected
+            | PodStatus::Stopping
+            | PodStatus::Deleting
+            | PodStatus::Broken => {
+                return Err(anyhow::anyhow!("Pod '{}' must be running before recreation so its files and credentials can be saved.", pod_name.0));
+            }
+        };
+        let result = async {
+            let docker_socket = initialize_docker_socket(&params.host);
+            let ssh_auth_sock = params.client_context.ssh_auth_sock.clone();
+            crate::initialize::run_async(
+                &repo_path,
+                params.devcontainer_path.as_deref(),
+                &pod_name.0,
+                &params.host,
+                docker_socket.as_deref(),
+                ssh_auth_sock.as_deref(),
+                &mut params.local_env_vars,
+                &build_tx,
+            )
+            .await?;
             self.delete_pod_impl_async(
                 pod_name.clone(),
                 repo_path.clone(),
@@ -5496,65 +5504,41 @@ impl DaemonServer {
                 PodConnectionDisposition::Preserve,
             )
             .await?;
-        } else {
-            match status {
-                PodStatus::Starting => {
-                    panic!("container backend returned a daemon-only startup status")
-                }
-                PodStatus::Gone => {}
-                PodStatus::Running
-                | PodStatus::Stopped
-                | PodStatus::Disconnected
-                | PodStatus::Stopping
-                | PodStatus::Deleting
-                | PodStatus::Broken => executor.delete_async(&pod_id).await?,
-            }
-        }
-
-        // Reuse the task so delete also cancels snapshot restoration.
-        let launch_result = self
-            .launch_pod_impl(params, build_tx, InitializeMode::AlreadyRun)
-            .await?;
-
-        // 4. Restore snapshots
-        if patch.is_some() || !agent_snapshots.is_empty() {
-            let new_pod = PodClient::new_async(
-                &launch_result.container_url,
-                &launch_result.container_token,
-                RetryPolicy::UserBlocking,
-            )
-            .await?;
-
-            if let Some(patch_content) = patch {
-                new_pod
-                    .git_patch_apply_async(&patch_content)
-                    .await
-                    .context("applying snapshot patch")?;
-            }
-
-            let restored_agent_names: Vec<&'static str> =
-                agent_snapshots.iter().map(|(agent, _)| *agent).collect();
-            for (agent, buf) in agent_snapshots {
-                new_pod
-                    .put_agent_files_async(agent, std::io::Cursor::new(buf), None)
-                    .await
-                    .with_context(|| format!("restoring {agent} state"))?;
-            }
-
-            if !restored_agent_names.is_empty() {
+            let result = self
+                .launch_pod_impl(
+                    params,
+                    build_tx,
+                    InitializeMode::AlreadyRun,
+                    checkpoint.as_ref(),
+                )
+                .await?;
+            if let Some(checkpoint) = &checkpoint {
                 let conn = self.db.lock().unwrap();
                 let new_record = db::get_pod(&conn, &repo_path, &pod_name.0)?
-                    .context("new pod row missing right after recreate")?;
+                    .context("Restored pod is missing from the local database.")?;
                 mark_restored_agent_configs(
                     &conn,
                     new_record.id,
                     copied_configs,
-                    &restored_agent_names,
+                    &checkpoint.agents,
                 )?;
             }
+            Ok::<_, anyhow::Error>(result)
         }
-
-        Ok(launch_result)
+        .await;
+        let result = match result {
+            Ok(result) => result,
+            Err(error) => {
+                return Err(match checkpoint.as_ref() {
+                    Some(checkpoint) => checkpoint.failure(error),
+                    None => error,
+                })
+            }
+        };
+        if let Some(checkpoint) = checkpoint {
+            checkpoint.finish()?;
+        }
+        Ok(result)
     }
 
     /// Reference to the daemon's screen-session registry, exposed
@@ -5669,6 +5653,32 @@ impl DaemonServer {
             self.emit_status_changed(&repo_path, &pod_name.0);
             return Ok(());
         }
+        let mut legacy_creation_only = false;
+        let pod_record = match pod_record {
+            Some(record) if record.protocol == db::PodProtocol::Legacy => {
+                if matches!(
+                    record.status,
+                    db::PodStatus::Initializing | db::PodStatus::Error
+                ) {
+                    legacy_creation_only = true;
+                    Some(record)
+                } else {
+                    match self.resolve_legacy_record(&record).await {
+                        Ok(record) => Some(record),
+                        Err(error)
+                            if error
+                                .downcast_ref::<compatibility::MissingLegacyPod>()
+                                .is_some() =>
+                        {
+                            legacy_creation_only = true;
+                            Some(record)
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+            record => record,
+        };
         let host = match pod_record.as_ref() {
             Some(record) => serde_json::from_str::<Host>(&record.host)?,
             None => Host::Localhost {
@@ -5677,10 +5687,15 @@ impl DaemonServer {
             .resolve_container_tools()?,
         };
 
-        let logical_id = crate::pod_metadata::pod_id(&pod_name, &repo_path)?;
-        let identity_missing = pod_record
-            .as_ref()
-            .is_some_and(|record| record.container_id.is_empty());
+        let logical_id = compatibility::pod_id(
+            pod_record
+                .as_ref()
+                .context("pod disappeared during delete")?,
+        )?;
+        let identity_missing = legacy_creation_only
+            || pod_record.as_ref().is_some_and(|record| {
+                record.protocol == db::PodProtocol::MultiClient && record.container_id.is_empty()
+            });
         let instance = creation::id(
             &pod_record
                 .as_ref()
@@ -5694,11 +5709,15 @@ impl DaemonServer {
             .unwrap_or_else(|| logical_id.to_string());
         let is_k8s = matches!(host, Host::Kubernetes { .. });
         let executor = self.host_executor_async(&host).await?;
-        let compose_project = pod_record
-            .as_ref()
-            .map(|record| self.compose_project_from_record(record, &host))
-            .transpose()?
-            .flatten();
+        let compose_project = if legacy_creation_only {
+            None
+        } else {
+            pod_record
+                .as_ref()
+                .map(|record| self.compose_project_from_record(record, &host))
+                .transpose()?
+                .flatten()
+        };
 
         if let Some(ref record) = pod_record {
             let conn = self.db.lock().unwrap();
@@ -5852,12 +5871,18 @@ impl DaemonServer {
                 let name = &pod.name;
                 format!("creating sync client for pod '{name}'")
             })?;
-            client
-                .git_push(&self.client_id(repo_path)?)
-                .with_context(|| {
-                    let name = &pod.name;
-                    format!("syncing refs from pod '{name}'")
-                })?;
+            match pod.protocol {
+                db::PodProtocol::Legacy => client.git_push_legacy(),
+                db::PodProtocol::MultiClient => {
+                    gateway::install_host_hooks(repo_path)?;
+                    let capabilities = crate::pod_metadata::ClientCapabilities::capture(repo_path)?;
+                    client.git_push(&capabilities)
+                }
+            }
+            .with_context(|| {
+                let name = &pod.name;
+                format!("syncing refs from pod '{name}'")
+            })?;
         }
 
         Ok(())
@@ -5951,7 +5976,7 @@ impl Daemon for DaemonServer {
                 let mut resources =
                     this.startup_resources(&params.repo_path, &params.pod_name.0)?;
                 let result = this
-                    .launch_pod_impl(params, tx, InitializeMode::IfCreating)
+                    .launch_pod_impl(params, tx, InitializeMode::IfCreating, None)
                     .await;
                 resources.retain |= result.is_ok();
                 result
@@ -6046,7 +6071,11 @@ impl Daemon for DaemonServer {
             .as_ref()
             .with_context(|| format!("pod '{pod_name}' is not known locally"))?;
         self.validate_pod_scope(record, &repo_path, None)?;
-        if record.container_id.is_empty()
+        let bound = block_on(self.resolve_legacy_record(record))?;
+        let pod_record = Some(bound);
+        let record = pod_record.as_ref().context("pod disappeared during stop")?;
+        if record.protocol == db::PodProtocol::MultiClient
+            && record.container_id.is_empty()
             && !matches!(
                 serde_json::from_str::<Host>(&record.host)?,
                 Host::Kubernetes { .. }
@@ -6073,7 +6102,7 @@ impl Daemon for DaemonServer {
                 pod_name.0
             ));
         }
-        let logical_id = crate::pod_metadata::pod_id(&pod_name, &repo_path)?;
+        let logical_id = compatibility::pod_id(record)?;
         let pod_id = pod_record
             .as_ref()
             .filter(|record| !record.container_id.is_empty())
@@ -6481,13 +6510,7 @@ impl Daemon for DaemonServer {
             let ports = db::list_forwarded_ports(&conn, pod_rec.id)?;
             (pod_rec, ports)
         };
-        let local_env = deserialize_local_env(&pod_rec.local_env)?;
-        let devcontainer = parse_stored_devcontainer(
-            &pod_rec.devcontainer_json,
-            &repo_path,
-            &pod_name.0,
-            &local_env,
-        )?;
+        let devcontainer = compatibility::parse_devcontainer(&pod_rec)?;
         let ports_attributes = devcontainer.ports_attributes.unwrap_or_default();
         let other_ports_attributes = devcontainer.other_ports_attributes;
         let agent_service = if pod_rec.agent_service.is_empty() {
@@ -6518,6 +6541,10 @@ impl Daemon for DaemonServer {
     }
 
     fn add_forwarded_port(&self, request: AddForwardedPortRequest) -> Result<PortInfo> {
+        let lifecycle = self
+            .lifecycle_locks
+            .for_pod(&request.repo_path, &request.pod_name.0);
+        let _lease = lifecycle.queue()?.acquire(|| {})?;
         self.validate_named_scope(&request.repo_path, &request.pod_name.0, None)?;
         let AddForwardedPortRequest {
             pod_name,
@@ -6562,6 +6589,7 @@ impl Daemon for DaemonServer {
                 serde_json::from_str(&pod_rec.host).context("parsing stored host for pod")?;
             (pod_rec, host, service)
         };
+        let pod_record = block_on(self.resolve_legacy_record(&pod_record))?;
         let db_pod_id = pod_record.id;
         let pod_connection = self.configure_pod_connection_ssh_agent(
             &pod_name,
@@ -6571,7 +6599,7 @@ impl Daemon for DaemonServer {
         )?;
 
         let executor = self.host_executor(&host)?;
-        let exec_pod_id = crate::pod_metadata::pod_id(&pod_name, &repo_path)?;
+        let exec_pod_id = compatibility::pod_id(&pod_record)?;
         let compose_project = self.compose_project_from_record(&pod_record, &host)?;
         let agent_container = match compose_project.as_ref() {
             Some(project) => project.one_service_container(&pod_record.agent_service)?,
@@ -6583,8 +6611,10 @@ impl Daemon for DaemonServer {
                 }
             }
         };
-        if let Some(project) = compose_project.as_ref() {
-            project.inject_rumpel_into_sidecars(&pod_record.agent_service)?;
+        if pod_record.protocol == db::PodProtocol::MultiClient {
+            if let Some(project) = compose_project.as_ref() {
+                project.inject_rumpel_into_sidecars(&pod_record.agent_service)?;
+            }
         }
         let target_container = forwarding_container(
             &service,
@@ -6669,7 +6699,7 @@ impl Daemon for DaemonServer {
             let conn = self.db.lock().unwrap();
             let record = db::get_pod(&conn, &request.repo_path, &request.pod_name)?
                 .with_context(|| format!("pod '{}' not found", request.pod_name))?;
-            Self::validate_connect_status(&request.pod_name, record.status)?;
+            Self::validate_connect_status(&request.pod_name, record.status, record.protocol)?;
             serde_json::from_str::<Host>(&record.host)?.to_string()
         };
         let lock = self
@@ -6735,11 +6765,7 @@ impl Daemon for DaemonServer {
             pod_rec.id
         };
 
-        let pod = PodClient::new(
-            &request.container_url,
-            &request.container_token,
-            RetryPolicy::UserBlocking,
-        )?;
+        let pod = PodClient::new(&request.container_url, &request.container_token)?;
 
         copy_claude_config_via_pod(
             &pod,
@@ -6765,11 +6791,7 @@ impl Daemon for DaemonServer {
                 .context("Pod not found")?;
         };
 
-        let pod = PodClient::new(
-            &request.container_url,
-            &request.container_token,
-            RetryPolicy::UserBlocking,
-        )?;
+        let pod = PodClient::new(&request.container_url, &request.container_token)?;
 
         if pod
             .get_state()

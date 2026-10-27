@@ -19,7 +19,6 @@ use tokio_util::io::StreamReader;
 use super::types::*;
 use crate::async_runtime::block_on;
 use crate::jitter;
-use crate::RetryPolicy;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct ErrorResponse {
@@ -34,20 +33,17 @@ pub struct PodClient {
 
 impl PodClient {
     /// Synchronous entry point for CLI callers waiting on a pod.
-    pub fn new(url: &str, token: &str, policy: RetryPolicy) -> Result<Self> {
-        block_on(Self::new_async(url, token, policy))
+    pub fn new(url: &str, token: &str) -> Result<Self> {
+        block_on(Self::new_async(url, token))
     }
 
-    pub async fn new_async(url: &str, token: &str, policy: RetryPolicy) -> Result<Self> {
+    pub async fn new_async(url: &str, token: &str) -> Result<Self> {
         let pod = Self {
             client: reqwest::Client::builder().gzip(true).build()?,
             url: url.trim_end_matches('/').to_string(),
             token: token.to_string(),
         };
-        let progress = move |msg: &str| match policy {
-            RetryPolicy::UserBlocking => eprintln!("{msg}"),
-            RetryPolicy::Background => {}
-        };
+        let progress = |msg: &str| eprintln!("{msg}");
         pod.wait_ready_async(Some(&progress), true).await?;
         Ok(pod)
     }
@@ -60,7 +56,7 @@ impl PodClient {
     }
 
     pub fn connect(url: &str, token: &str) -> Result<Self> {
-        Self::new(url, token, RetryPolicy::UserBlocking)
+        Self::new(url, token)
     }
 
     pub fn connect_prepared(url: &str, token: &str) -> Result<Self> {
@@ -389,32 +385,25 @@ impl PodClient {
         response.json().await.context("parsing /state response")
     }
 
-    pub fn git_push(&self, client_id: &str) -> Result<()> {
-        crate::async_runtime::block_on(self.git_push_async(client_id))
+    pub fn git_push_legacy(&self) -> Result<()> {
+        crate::async_runtime::block_on(self.git_push_legacy_async())
     }
 
-    pub async fn git_push_async(&self, client_id: &str) -> Result<()> {
-        let base = &self.url;
-        let token = &self.token;
-        let url = format!("{base}/git/push");
-        let response = self
-            .client
-            .post(&url)
-            .header("X-Rumpelpod-Client", client_id)
-            .header("Authorization", format!("Bearer {token}"))
-            .send()
-            .await
-            .with_context(|| format!("sending request to {url}"))?;
+    pub async fn git_push_legacy_async(&self) -> Result<()> {
+        let _: serde_json::Value = self.post("/git/push", &serde_json::json!({})).await?;
+        Ok(())
+    }
 
-        if response.status().is_success() {
-            Ok(())
-        } else {
-            let error: ErrorResponse = response.json().await.unwrap_or_else(|_| ErrorResponse {
-                error: "unknown error".to_string(),
-            });
-            let err = &error.error;
-            Err(anyhow::anyhow!("POST /git/push: {err}"))
-        }
+    pub fn git_push(&self, capabilities: &crate::pod_metadata::ClientCapabilities) -> Result<()> {
+        crate::async_runtime::block_on(self.git_push_async(capabilities))
+    }
+
+    pub async fn git_push_async(
+        &self,
+        capabilities: &crate::pod_metadata::ClientCapabilities,
+    ) -> Result<()> {
+        let _: serde_json::Value = self.post("/git/push", capabilities).await?;
+        Ok(())
     }
 
     /// POST /git/patch -- apply a patch produced by GET /git/patch.

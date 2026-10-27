@@ -110,7 +110,6 @@ pub fn setup_git_impl(req: &GitSetupRequest) -> Result<()> {
     let repo_path = &req.repo_path;
     let pod_name = &req.pod_name;
     let token = &req.token;
-    let head_ref = crate::pod_metadata::host_head_ref(token);
     let push_refspec = format!("+refs/heads/*:refs/rumpelpod/*@{pod_name}");
     let repo_url = &req.url;
 
@@ -149,14 +148,13 @@ pub fn setup_git_impl(req: &GitSetupRequest) -> Result<()> {
         ])
         .current_dir(repo_path)
         .success()?;
-    // A token-scoped HEAD observation keeps worktrees from racing each other.
-    // even when the host is in detached-HEAD state.
+    // Upload-pack reads this checkout's HEAD directly, including detached HEAD.
     Command::new("git")
         .args([
             "config",
             "--add",
             "remote.host.fetch",
-            &format!("+{head_ref}:refs/remotes/host/HEAD"),
+            "+HEAD:refs/remotes/host/HEAD",
         ])
         .current_dir(repo_path)
         .success()?;
@@ -268,7 +266,7 @@ pub fn setup_git_impl(req: &GitSetupRequest) -> Result<()> {
 }
 
 pub(crate) fn refresh_gateway_urls_impl(req: &GitGatewayRefreshRequest) -> Result<()> {
-    let repo_url = format!("{}/rumpelpod.git", req.base_url);
+    let repo_url = crate::git_http::repository_url(&req.base_url, None, false)?;
     configure_gateway_urls(&req.repo_path, &repo_url, &req.token)?;
     refresh_submodule_gateway_urls(&req.repo_path, &req.base_url, &req.token)?;
     Ok(())
@@ -697,41 +695,38 @@ fn detect_submodules_from_gitmodules(
     prefix: &str,
 ) -> Result<Vec<SubmoduleEntry>> {
     let gitmodules_path = repo_path.join(".gitmodules");
-    if !gitmodules_path.exists() {
+    if !gitmodules_path
+        .try_exists()
+        .context("checking .gitmodules")?
+    {
         return Ok(Vec::new());
     }
-    let output = match Command::new("git")
-        .args([
-            "config",
-            "--file",
-            ".gitmodules",
-            "--get-regexp",
-            r"submodule\..*\.path",
-        ])
-        .current_dir(repo_path)
-        .output()
-    {
-        Ok(o) if o.status.success() => o,
-        _ => return Ok(Vec::new()),
-    };
+    // Subsection names and paths can contain spaces. Read them as separate
+    // fields instead of trying to split Git's human-readable config output.
+    let config = git2::Config::open(&gitmodules_path).context("reading .gitmodules")?;
+    let mut entries = config
+        .entries(Some(r"^submodule\..*\.path$"))
+        .context("listing submodule paths")?;
     let mut subs = Vec::new();
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        // Lines look like: submodule.foo.path libs/foo
-        let mut parts = line.splitn(2, ' ');
-        let key = match parts.next() {
-            Some(k) => k,
-            None => continue,
-        };
-        let path = match parts.next() {
-            Some(p) => p.to_string(),
-            None => continue,
-        };
-        // Extract name from "submodule.<name>.path"
+    while let Some(entry) = entries.next() {
+        let entry = entry.context("reading submodule path entry")?;
+        let key = entry.name().context("submodule name is not UTF-8")?;
         let name = key
             .strip_prefix("submodule.")
-            .and_then(|s| s.strip_suffix(".path"))
-            .unwrap_or(&path)
+            .and_then(|key| key.strip_suffix(".path"))
+            .filter(|name| !name.is_empty())
+            .context("invalid submodule path key")?
             .to_string();
+        if !entry.has_value() {
+            return Err(anyhow::anyhow!("Submodule '{name}' has no path."));
+        }
+        let path = entry
+            .value()
+            .context("submodule path is not UTF-8")?
+            .to_string();
+        if path.is_empty() {
+            return Err(anyhow::anyhow!("Submodule '{name}' has an empty path."));
+        }
         let displaypath = if prefix.is_empty() {
             path.clone()
         } else {
@@ -776,7 +771,11 @@ fn detect_existing_submodules_recursive(
         // placeholder directory in the worktree.  Git commands run
         // there resolve to the parent repo and would rewrite its
         // config, so only include submodules with a gitlink.
-        if !sub_worktree.join(".git").exists() {
+        if !sub_worktree
+            .join(".git")
+            .try_exists()
+            .context("checking initialized submodule")?
+        {
             continue;
         }
         all.push(sub.clone());
@@ -821,7 +820,7 @@ fn refresh_submodule_gateway_url(
 ) -> Result<()> {
     let sub_path = container_repo_path.join(&sub.displaypath);
     let displaypath = &sub.displaypath;
-    let sub_url = format!("{base_url}/submodules/{displaypath}/rumpelpod.git");
+    let sub_url = crate::git_http::repository_url(base_url, Some(displaypath), false)?;
 
     let parent_dir = submodule_parent_dir(container_repo_path, sub);
     let submodule_url_key = format!("submodule.{}.url", sub.name);
@@ -861,7 +860,7 @@ pub fn setup_submodules_impl(req: &GitSetupSubmodulesRequest) -> Result<()> {
             let mut all = Vec::new();
             for sub in &subs {
                 let displaypath = &sub.displaypath;
-                let sub_url = format!("{base_url}/submodules/{displaypath}/rumpelpod.git");
+                let sub_url = crate::git_http::repository_url(base_url, Some(displaypath), false)?;
 
                 Command::new("git")
                     .args(["submodule", "init", &sub.path])
@@ -952,14 +951,13 @@ fn configure_submodule(
     pod_name: &str,
     is_first_entry: bool,
 ) -> Result<()> {
-    let head_ref = crate::pod_metadata::host_head_ref(token);
     let sub_path = container_repo_path.join(&sub.displaypath);
     let displaypath = &sub.displaypath;
     Command::new("git")
         .args(["config", "rumpelpod.pod-name", pod_name])
         .current_dir(&sub_path)
         .success()?;
-    let sub_url = format!("{base_url}/submodules/{displaypath}/rumpelpod.git");
+    let sub_url = crate::git_http::repository_url(base_url, Some(displaypath), false)?;
     let push_refspec = format!("+refs/heads/*:refs/rumpelpod/*@{pod_name}");
 
     // Resolve the git dir (submodules use gitlink files)
@@ -996,7 +994,7 @@ fn configure_submodule(
             "config",
             "--add",
             "remote.host.fetch",
-            &format!("+{head_ref}:refs/remotes/host/HEAD"),
+            "+HEAD:refs/remotes/host/HEAD",
         ])
         .current_dir(&sub_path)
         .success()?;

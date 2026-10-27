@@ -174,6 +174,11 @@ fn git_lfs_available(repo_path: &Path) -> Result<bool> {
     Err(anyhow::anyhow!("git lfs version failed: {stderr}"))
 }
 
+/// A portable image snapshot only needs payloads referenced by its Git history.
+pub(crate) fn lfs_oids_in_repository(repo_path: &Path) -> Result<Vec<String>> {
+    lfs_oids_for_ref_update(repo_path, &[], "--all")
+}
+
 fn lfs_oids_for_ref_update(
     repo_path: &Path,
     oldvalues: &[String],

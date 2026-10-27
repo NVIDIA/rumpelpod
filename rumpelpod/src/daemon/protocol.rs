@@ -116,7 +116,8 @@ impl PodName {
     /// that aren't DNS-1123.
     pub fn new(s: impl Into<String>) -> Result<Self, String> {
         let s = s.into();
-        validate_dns_1123_label(&s).map_err(|e| format!("invalid pod name {s:?}: {e}"))?;
+        crate::executor::validate_dns_1123_label(&s)
+            .map_err(|e| format!("invalid pod name {s:?}: {e}"))?;
         Ok(Self(s))
     }
 }
@@ -138,31 +139,6 @@ impl std::fmt::Display for PodName {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
     }
-}
-
-fn validate_dns_1123_label(s: &str) -> Result<(), &'static str> {
-    if s.is_empty() {
-        return Err("empty");
-    }
-    if s.len() > 63 {
-        return Err("too long (>63 chars)");
-    }
-    let bytes = s.as_bytes();
-    let first = bytes[0];
-    if !first.is_ascii_lowercase() && !first.is_ascii_digit() {
-        return Err("must start with [a-z0-9]");
-    }
-    let last = bytes[bytes.len() - 1];
-    if !last.is_ascii_lowercase() && !last.is_ascii_digit() {
-        return Err("must end with [a-z0-9]");
-    }
-    for &b in bytes {
-        let ok = b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
-        if !ok {
-            return Err("must match [-a-z0-9]*");
-        }
-    }
-    Ok(())
 }
 
 /// Status of a pod container.

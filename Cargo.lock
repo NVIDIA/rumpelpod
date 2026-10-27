@@ -2333,6 +2333,7 @@ dependencies = [
  "log",
  "nix 0.31.3",
  "notify",
+ "percent-encoding",
  "portable-pty",
  "rand 0.10.1",
  "reflink-copy",

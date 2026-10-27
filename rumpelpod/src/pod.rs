@@ -13,5 +13,5 @@ mod ssh_agent;
 pub mod types;
 
 pub use client::PodClient;
-pub use server::{run_container_server, SSH_AGENT_SOCK_PATH, TOKEN_FILE};
+pub use server::{run_container_server, SSH_AGENT_SOCK_PATH};
 pub use types::*;

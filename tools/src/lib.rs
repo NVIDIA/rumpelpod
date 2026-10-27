@@ -22,6 +22,7 @@ pub mod command_ext;
 
 pub use command_ext::CommandExt;
 
+pub mod legacy_fixture;
 pub mod xtest_timeouts;
 
 use std::collections::HashMap;

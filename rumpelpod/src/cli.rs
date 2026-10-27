@@ -8,23 +8,12 @@ use clap::{Args, Parser, Subcommand, ValueEnum, ValueHint};
 
 use crate::completions::PodNameCompleter;
 use crate::config::{ContainerEngine, Host, WorkspaceCloneMode};
+use crate::daemon::protocol::PodName;
 
-/// Validate that a pod name contains only Docker/git-safe characters:
-/// ASCII alphanumeric, hyphens, underscores, and dots.
+/// CLI and protocol inputs must obey the same name restrictions before any
+/// repository or container state is changed.
 pub(crate) fn validate_pod_name(name: &str) -> Result<String, String> {
-    if name.is_empty() {
-        return Err("pod name must not be empty".to_string());
-    }
-    if let Some(bad) = name
-        .chars()
-        .find(|c| !c.is_ascii_alphanumeric() && *c != '-' && *c != '_' && *c != '.')
-    {
-        return Err(format!(
-            "invalid character '{}' in pod name, allowed: ASCII letters, digits, hyphens, underscores, dots",
-            bad
-        ));
-    }
-    Ok(name.to_string())
+    PodName::new(name).map(|name| name.0)
 }
 
 /// Shared flags for selecting the container configuration and target host.
@@ -233,7 +222,7 @@ pub enum Command {
     /// unchanged, while failed or missing connections are restored.
     #[command(verbatim_doc_comment)]
     Connect(ConnectCommand),
-    /// Show the pod's creation-time metadata from the local cache.
+    /// Show the pod's saved creation metadata from the local cache.
     Inspect(InspectCommand),
 
     /// Spawn a new pod by cloning an existing, running one.

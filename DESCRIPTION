@@ -20,3 +20,27 @@ Allow secondary enter, exec, cp, agents, and forks while the primary is
 offline. Each fork uses its creating checkout as its own primary host.
 Protect ref ownership through backend completion and apply the same
 access checks to root repositories and initialized submodules.
+
+Keep version 0.16.0 pods on their original runtime until recreation.
+Migrate their saved bindings without changing running containers, and
+use the recorded protocol for reconnect, Git transfers, and forks.
+Exercise compatibility with binaries built from the pinned baseline.
+
+Run the mandatory receive guard before configured user hooks so hooks
+that consume input or exit early cannot bypass the pod ref namespace.
+Use shared Git and LFS endpoint parsing to preserve submodule paths.
+Refresh submodule delivery capabilities through explicit sync without
+adding requests to connected commands.
+
+Build images from independent Git snapshots so linked worktrees and
+object alternates work without copying private checkout metadata.
+
+Keep bindings tied to checkout and Git store identities so moved paths
+can be reconciled without allowing old credentials to serve a
+replacement repository. Preserve prior local metadata when a new
+checkout attaches.
+
+Preserve committed, staged, and working content in a durable recreation
+checkpoint before removing the original pod. Keep recovery data after
+failures. Restore fork and recreation state before publishing the pod as
+ready so another client cannot edit an unfinished workspace.

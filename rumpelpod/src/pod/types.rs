@@ -13,13 +13,13 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::git::{GitIdentity, GitRemote};
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegisterClientRequest {
     pub client: crate::pod_metadata::ClientRoute,
     pub base_url: String,
 }
-
-use crate::git::{GitIdentity, GitRemote};
 
 // ---------------------------------------------------------------------------
 // Filesystem

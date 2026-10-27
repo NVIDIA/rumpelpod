@@ -770,6 +770,20 @@ fn multi_client_submodule_lfs_and_deleted_branches_catch_up() {
         .args(["enter", "test", "--", "true"])
         .success()
         .unwrap();
+    let checkout_id = rumpelpod::pod_metadata::client_identity(b.path(), false)
+        .unwrap()
+        .id;
+    let old_registration = pod_command(&b, &b_daemon)
+        .args([
+            "exec",
+            "test",
+            "--",
+            "cat",
+            &format!("/opt/rumpelpod/client-{checkout_id}.json"),
+        ])
+        .success()
+        .unwrap();
+    let old_registration: serde_json::Value = serde_json::from_slice(&old_registration).unwrap();
     Command::new("git")
         .args([
             "-c",
@@ -781,20 +795,59 @@ fn multi_client_submodule_lfs_and_deleted_branches_catch_up() {
         .current_dir(b.path())
         .success()
         .unwrap();
-    // A new directory must not start receiving writes under an assumed store
-    // identity. Reconnect registers its actual common Git directory first.
-    let pending = pod_command(&b, &b_daemon)
+    let modules_path = b.path().join(".gitmodules");
+    let modules = fs::read(&modules_path).unwrap();
+    fs::write(&modules_path, "[broken").unwrap();
+    let invalid = pod_command(&b, &b_daemon)
         .args(["list", "--sync"])
         .output()
         .unwrap();
-    assert!(!pending.status.success());
-    assert!(String::from_utf8_lossy(&pending.stderr).contains("reconnect"));
-    b_daemon.kill();
-    let mut b_daemon = TestDaemon::start(&b_home);
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("listing initialized submodules"));
+    fs::write(&modules_path, modules).unwrap();
+    let stale_capabilities =
+        rumpelpod::pod_metadata::ClientCapabilities::capture(b.path()).unwrap();
+    // Explicit sync refreshes destination capabilities without restarting the
+    // daemon or reconnecting the pod's healthy tunnel.
     pod_command(&b, &b_daemon)
-        .args(["enter", "test", "--", "true"])
+        .args(["list", "--sync"])
         .success()
         .unwrap();
+    let daemon_client = DaemonClient::new_unix(&b_daemon.socket_path);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let binding = loop {
+        let binding = daemon_client
+            .prepared_pod_connection(ConnectPodRequest {
+                pod_name: "test".into(),
+                repo_path: b.path().to_path_buf(),
+                client_context: ClientContext::default(),
+            })
+            .unwrap();
+        if let Some(binding) = binding {
+            break binding;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    // A transport registration completing after this sync must retain the
+    // newer capability snapshot rather than reject or undo it.
+    reqwest::blocking::Client::new()
+        .post(format!("{}/clients", binding.container_url))
+        .bearer_auth(&binding.container_token)
+        .json(&old_registration)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let stale = reqwest::blocking::Client::new()
+        .post(format!("{}/git/push", binding.container_url))
+        .bearer_auth(&binding.container_token)
+        .json(&stale_capabilities)
+        .send()
+        .unwrap();
+    assert!(!stale.status().is_success());
+    let stale: serde_json::Value = stale.json().unwrap();
+    assert!(stale["error"].as_str().unwrap().contains("out of date"));
     let deadline = Instant::now() + Duration::from_secs(20);
     for directory in [b.path().to_path_buf(), b.path().join("child")] {
         while !Command::new("git")
@@ -1404,4 +1457,236 @@ fn multi_client_lfs_delivery_keeps_its_captured_commit() {
         .join(&oid[2..4])
         .join(oid);
     assert_eq!(fs::read(object).unwrap(), b"second\n");
+}
+
+#[test]
+fn multi_client_sync_reports_incompatible_metadata_without_adoption() {
+    match executor_mode() {
+        ExecutorMode::Docker => {}
+        ExecutorMode::Podman | ExecutorMode::Ssh | ExecutorMode::K8s => {
+            crate::executor::skip_test();
+            return;
+        }
+    }
+    let a = TestRepo::new();
+    let b = TestRepo::new();
+    let a_home = TestHome::new();
+    let b_home = TestHome::new();
+    let _executor = ExecutorResources::setup(&a_home);
+    b_home.link_local_bin("docker");
+    let a_daemon = TestDaemon::start(&a_home);
+    let b_daemon = TestDaemon::start(&b_home);
+    write_test_devcontainer(&a, "", "");
+    fs::write(
+        b.path().join(".rumpelpod.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "repoName": a.path().file_name().unwrap().to_str().unwrap()
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    pod_command(&a, &a_daemon).args(["enter", "--create", "test", "--", "sh", "-c",
+        "echo original > /tmp/identity && sed -i 's/\"schema\":1/\"schema\":999/' /opt/rumpelpod/manifest.json"])
+        .success().unwrap();
+    let rejected = pod_command(&b, &b_daemon)
+        .args(["list", "--sync"])
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    let error = String::from_utf8_lossy(&rejected.stderr);
+    assert!(error.contains("Pod 'test'"), "{error}");
+    assert!(
+        error.contains("unsupported pod metadata schema 999"),
+        "{error}"
+    );
+    let marker = pod_command(&a, &a_daemon)
+        .args(["exec", "test", "--", "cat", "/tmp/identity"])
+        .success()
+        .unwrap();
+    assert_eq!(marker, b"original\n");
+    let database =
+        rumpelpod::daemon::db::open_db(&b_home.path().join("state/rumpelpod/db.sqlite")).unwrap();
+    assert!(rumpelpod::daemon::db::get_pod(&database, b.path(), "test")
+        .unwrap()
+        .is_none());
+    pod_command(&a, &a_daemon)
+        .args([
+            "exec",
+            "test",
+            "--",
+            "sed",
+            "-i",
+            "s/\"schema\":999/\"schema\":1/",
+            "/opt/rumpelpod/manifest.json",
+        ])
+        .success()
+        .unwrap();
+}
+
+#[test]
+fn multi_client_fork_stays_initializing_until_snapshot_restore_finishes() {
+    match executor_mode() {
+        ExecutorMode::Docker => {}
+        ExecutorMode::Podman | ExecutorMode::Ssh | ExecutorMode::K8s => {
+            crate::executor::skip_test();
+            return;
+        }
+    }
+    let a = TestRepo::new();
+    let b = TestRepo::new();
+    let a_home = TestHome::new();
+    let b_home = TestHome::new();
+    let _executor = ExecutorResources::setup(&a_home);
+    b_home.link_local_bin("docker");
+    let a_daemon = TestDaemon::start(&a_home);
+    let b_daemon = TestDaemon::start(&b_home);
+    write_test_devcontainer(
+        &a,
+        indoc! {r#"
+        RUN mkdir -p /opt/fork-gate
+        COPY .devcontainer/git-gate /opt/fork-gate/git
+        RUN chmod 755 /opt/fork-gate/git
+        ENV PATH=/opt/fork-gate:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    "#},
+        r#", "userEnvProbe": "none""#,
+    );
+    fs::write(a.path().join(".devcontainer/git-gate"), indoc! {r#"
+        #!/bin/sh
+        set -eu
+        if [ "${1-}" = apply ] && [ "${2-}" = - ] && [ "$(/usr/bin/git config --get rumpelpod.pod-name)" = forked ]; then
+            touch /tmp/fork-restore-blocked
+            count=0
+            while [ ! -f /tmp/release-fork-restore ]; do
+                count=$((count + 1))
+                test "$count" -lt 600
+                sleep 0.05
+            done
+        fi
+        exec /usr/bin/git "$@"
+    "#}).unwrap();
+    let namespace = a.path().file_name().unwrap().to_str().unwrap();
+    fs::write(
+        b.path().join(".rumpelpod.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "repoName": namespace,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    pod_command(&a, &a_daemon)
+        .args([
+            "enter",
+            "--create",
+            "src",
+            "--",
+            "sh",
+            "-c",
+            indoc! {r#"
+        set -eu
+        printf '%s\n' 'source dirty work' > dirty.txt
+        mkdir -p "$HOME/.claude"
+        printf '%s\n' '{"forkFixture":"keep"}' > "$HOME/.claude/.credentials.json"
+    "#},
+        ])
+        .success()
+        .unwrap();
+    let mut fork = TestProcess::spawn(pod_command(&a, &a_daemon).args(["fork", "src", "forked"]));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let container = loop {
+        let output = Command::new("docker")
+            .args([
+                "ps",
+                "-q",
+                "--filter",
+                &format!("label=dev.rumpelpod.repo_name={namespace}"),
+                "--filter",
+                "label=dev.rumpelpod.name=forked",
+            ])
+            .success()
+            .unwrap();
+        let containers = String::from_utf8(output).unwrap();
+        if let Some(container) = containers.lines().next() {
+            let held = Command::new("docker")
+                .args(["exec", container, "test", "-f", "/tmp/fork-restore-blocked"])
+                .output()
+                .unwrap();
+            if held.status.success() {
+                break container.to_string();
+            }
+        }
+        assert!(
+            fork.child.try_wait().unwrap().is_none(),
+            "fork exited before restoration: {}",
+            fork.output()
+        );
+        assert!(
+            Instant::now() < deadline,
+            "fork did not reach restoration: {}",
+            fork.output()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    // The wrapper is inside git apply, so setup has finished and restoration
+    // is pending. A lifecycle-only gate would not exercise this boundary.
+    let manifest = Command::new("docker")
+        .args(["exec", &container, "cat", "/opt/rumpelpod/manifest.json"])
+        .success()
+        .unwrap();
+    let manifest: serde_json::Value = serde_json::from_slice(&manifest).unwrap();
+    pod_command(&b, &b_daemon)
+        .args(["list", "--sync"])
+        .success()
+        .unwrap();
+    let early = pod_command(&b, &b_daemon)
+        .args([
+            "enter",
+            "forked",
+            "--",
+            "touch",
+            "/tmp/unexpected-attachment",
+        ])
+        .output()
+        .unwrap();
+    // Release before checking the result so a failure does not strand the fork.
+    Command::new("docker")
+        .args(["exec", &container, "touch", "/tmp/release-fork-restore"])
+        .success()
+        .unwrap();
+    fork.success(Duration::from_secs(30), "fork restoration did not finish");
+    assert_eq!(manifest["initialized"], false);
+    assert!(!early.status.success());
+    assert!(String::from_utf8_lossy(&early.stderr).contains("initializing"));
+    pod_command(&b, &b_daemon)
+        .args(["list", "--sync"])
+        .success()
+        .unwrap();
+    let work = pod_command(&b, &b_daemon)
+        .args(["enter", "forked", "--", "cat", "dirty.txt"])
+        .success()
+        .unwrap();
+    assert_eq!(work, b"source dirty work\n");
+    let credentials = pod_command(&b, &b_daemon)
+        .args([
+            "exec",
+            "forked",
+            "--",
+            "sh",
+            "-c",
+            "cat \"$HOME/.claude/.credentials.json\"",
+        ])
+        .success()
+        .unwrap();
+    assert_eq!(credentials, b"{\"forkFixture\":\"keep\"}\n");
+    pod_command(&b, &b_daemon)
+        .args([
+            "exec",
+            "forked",
+            "--",
+            "test",
+            "!",
+            "-f",
+            "/tmp/unexpected-attachment",
+        ])
+        .success()
+        .unwrap();
 }

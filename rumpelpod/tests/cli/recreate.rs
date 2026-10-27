@@ -5,6 +5,8 @@
 
 use std::fs;
 
+use indoc::indoc;
+
 use crate::common::{
     ensure_pi_config_via_daemon, launch_pod_via_daemon, pod_command, write_host_pi_settings,
     write_test_devcontainer, write_test_devcontainer_with_fake_pi, TestDaemon, TestHome, TestRepo,
@@ -226,4 +228,290 @@ fn recreate_nonexistent_pod_fails() {
         stderr.contains("does not exist"),
         "should report pod does not exist: {stderr}",
     );
+}
+
+#[test]
+fn recreate_preserves_pod_commits_branches_and_dirty_files() {
+    let repo = TestRepo::new();
+    let home = TestHome::new();
+    let executor = ExecutorResources::setup(&home);
+    let daemon = TestDaemon::start(&home);
+    write_test_devcontainer(&repo, "RUN apk add --no-cache git-lfs", "");
+    fs::write(repo.path().join(".rumpelpod.json"), &executor.json).unwrap();
+    pod_command(&repo, &daemon)
+        .args([
+            "enter",
+            "--create",
+            "test",
+            "--",
+            "sh",
+            "-c",
+            indoc! {r#"
+                set -eu
+                git lfs install --local
+                git lfs track '*.bin'
+                printf 'committed LFS content\n' > payload.bin
+                printf 'pod commit\n' > committed.txt
+                git add committed.txt .gitattributes payload.bin
+                git commit --no-verify -m 'Committed only in the pod'
+                git checkout -b feature
+                printf 'feature content\n' > feature.txt
+                git add feature.txt
+                git commit --no-verify -m 'Independent pod branch'
+                git update-ref refs/remotes/archive/work "$(git commit-tree HEAD^{tree} -p HEAD -m 'Fetched archive branch')"
+                git checkout test
+                printf 'dirty edit\n' >> committed.txt
+                printf 'untracked content\n' > untracked.txt
+                printf 'staged text\n' > staged.txt
+                printf 'staged LFS content\n' > payload.bin
+                git add staged.txt payload.bin
+                printf 'working text\n' > staged.txt
+                printf 'working LFS content\n' > payload.bin
+            "#},
+        ])
+        .success()
+        .unwrap();
+    let branches = pod_command(&repo, &daemon)
+        .args([
+            "exec",
+            "test",
+            "--",
+            "git",
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            "refs/heads/test",
+            "refs/heads/feature",
+            "refs/remotes/archive/work",
+        ])
+        .success()
+        .unwrap();
+
+    pod_command(&repo, &daemon)
+        .args(["recreate", "test"])
+        .success()
+        .unwrap();
+
+    let restored = pod_command(&repo, &daemon)
+        .args([
+            "exec",
+            "test",
+            "--",
+            "git",
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            "refs/heads/test",
+            "refs/heads/feature",
+            "refs/remotes/archive/work",
+        ])
+        .success()
+        .unwrap();
+    assert_eq!(restored, branches);
+    let current = pod_command(&repo, &daemon)
+        .args(["exec", "test", "--", "git", "branch", "--show-current"])
+        .success()
+        .unwrap();
+    assert_eq!(String::from_utf8(current).unwrap().trim(), "test");
+    let dirty = pod_command(&repo, &daemon)
+        .args(["exec", "test", "--", "cat", "committed.txt"])
+        .success()
+        .unwrap();
+    assert_eq!(dirty, b"pod commit\ndirty edit\n");
+    let untracked = pod_command(&repo, &daemon)
+        .args(["exec", "test", "--", "cat", "untracked.txt"])
+        .success()
+        .unwrap();
+    assert_eq!(untracked, b"untracked content\n");
+    let feature = pod_command(&repo, &daemon)
+        .args(["exec", "test", "--", "git", "show", "feature:feature.txt"])
+        .success()
+        .unwrap();
+    assert_eq!(feature, b"feature content\n");
+    let staged = pod_command(&repo, &daemon)
+        .args(["exec", "test", "--", "git", "show", ":staged.txt"])
+        .success()
+        .unwrap();
+    assert_eq!(staged, b"staged text\n");
+    let working = pod_command(&repo, &daemon)
+        .args(["exec", "test", "--", "cat", "staged.txt"])
+        .success()
+        .unwrap();
+    assert_eq!(working, b"working text\n");
+    let staged_lfs = pod_command(&repo, &daemon)
+        .args([
+            "exec",
+            "test",
+            "--",
+            "sh",
+            "-c",
+            "git show :payload.bin | git lfs smudge",
+        ])
+        .success()
+        .unwrap();
+    assert_eq!(staged_lfs, b"staged LFS content\n");
+    let working_lfs = pod_command(&repo, &daemon)
+        .args(["exec", "test", "--", "cat", "payload.bin"])
+        .success()
+        .unwrap();
+    assert_eq!(working_lfs, b"working LFS content\n");
+}
+
+#[test]
+fn recreate_build_failure_retains_checkpoint_and_blocks_another_recreation() {
+    let repo = TestRepo::new();
+    let home = TestHome::new();
+    let executor = ExecutorResources::setup(&home);
+    let daemon = TestDaemon::start(&home);
+    write_test_devcontainer(&repo, "", "");
+    fs::write(repo.path().join(".rumpelpod.json"), &executor.json).unwrap();
+    pod_command(&repo, &daemon)
+        .args([
+            "enter",
+            "--create",
+            "test",
+            "--",
+            "sh",
+            "-c",
+            "printf 'recover this file\n' > dirty.txt",
+        ])
+        .success()
+        .unwrap();
+    write_test_devcontainer(&repo, "RUN exit 1", "");
+    let failed = pod_command(&repo, &daemon)
+        .args(["recreate", "test"])
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    let root = home.path().join("state/rumpelpod/recreate-checkpoints");
+    assert!(
+        root.is_dir(),
+        "No recovery directory was retained. {}",
+        String::from_utf8_lossy(&failed.stderr)
+    );
+    let bundles: Vec<_> = walkdir::WalkDir::new(&root)
+        .into_iter()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| entry.file_name() == "repository.bundle")
+        .map(|entry| entry.into_path())
+        .collect();
+    assert_eq!(
+        bundles.len(),
+        1,
+        "expected one retained checkpoint under {}",
+        root.display()
+    );
+    let checkpoint = bundles[0].parent().unwrap();
+    let checkpoint_text = checkpoint.to_string_lossy();
+    let error = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        error.contains(checkpoint_text.as_ref()),
+        "checkpoint location missing from error: {error}"
+    );
+    for name in ["repository.bundle", "changes.patch", "README"] {
+        let path = checkpoint.join(name);
+        assert!(path.is_file(), "missing checkpoint file {}", path.display());
+        assert!(
+            fs::metadata(path).unwrap().len() > 0,
+            "empty checkpoint file {name}"
+        );
+    }
+    let saved_patch = fs::read(checkpoint.join("changes.patch")).unwrap();
+    assert!(String::from_utf8_lossy(&saved_patch).contains("recover this file"));
+
+    // Fixing the build must not replace an unresolved recovery checkpoint.
+    write_test_devcontainer(&repo, "", "");
+    let retry = pod_command(&repo, &daemon)
+        .args(["recreate", "test"])
+        .output()
+        .unwrap();
+    assert!(!retry.status.success());
+    let error = String::from_utf8_lossy(&retry.stderr);
+    assert!(
+        error.contains(checkpoint_text.as_ref()),
+        "pending checkpoint was not reported: {error}"
+    );
+    assert_eq!(
+        fs::read(checkpoint.join("changes.patch")).unwrap(),
+        saved_patch
+    );
+    assert!(checkpoint.join("repository.bundle").is_file());
+}
+
+#[test]
+fn recreate_refuses_initialized_and_retained_submodule_repositories() {
+    let repo = TestRepo::new();
+    let home = TestHome::new();
+    let executor = ExecutorResources::setup(&home);
+    let daemon = TestDaemon::start(&home);
+    write_test_devcontainer(&repo, "", "");
+    fs::write(repo.path().join(".rumpelpod.json"), &executor.json).unwrap();
+    pod_command(&repo, &daemon)
+        .args(["enter", "--create", "test", "--", "sh", "-c", indoc! {r#"
+            set -eu
+            git init /tmp/submodule-source
+            git -C /tmp/submodule-source -c user.name=Test -c user.email=test@example.com commit --allow-empty -m Base
+            git -c protocol.file.allow=always submodule add /tmp/submodule-source module
+            git -C module -c user.name=Test -c user.email=test@example.com commit --allow-empty -m Unpublished
+            touch /tmp/original-pod
+        "#}]).success().unwrap();
+    let saved = pod_command(&repo, &daemon)
+        .args([
+            "exec",
+            "test",
+            "--",
+            "git",
+            "--git-dir",
+            ".git/modules/module",
+            "rev-parse",
+            "HEAD",
+        ])
+        .success()
+        .unwrap();
+    for state in ["initialized", "deinitialized"] {
+        if state == "deinitialized" {
+            pod_command(&repo, &daemon)
+                .args([
+                    "exec",
+                    "test",
+                    "--",
+                    "git",
+                    "submodule",
+                    "deinit",
+                    "-f",
+                    "module",
+                ])
+                .success()
+                .unwrap();
+        }
+        let output = pod_command(&repo, &daemon)
+            .args(["recreate", "test"])
+            .output()
+            .unwrap();
+        assert!(
+            !output.status.success(),
+            "recreation accepted {state} submodule data"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("submodule"),
+            "{state}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let preserved = pod_command(&repo, &daemon)
+            .args([
+                "exec",
+                "test",
+                "--",
+                "git",
+                "--git-dir",
+                ".git/modules/module",
+                "rev-parse",
+                "HEAD",
+            ])
+            .success()
+            .unwrap();
+        assert_eq!(preserved, saved, "{state}");
+        pod_command(&repo, &daemon)
+            .args(["exec", "test", "--", "test", "-f", "/tmp/original-pod"])
+            .success()
+            .unwrap();
+    }
 }

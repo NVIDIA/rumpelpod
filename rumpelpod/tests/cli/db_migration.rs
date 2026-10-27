@@ -337,3 +337,191 @@ fn daemon_restore_failure_keeps_recovery_commands_available() {
         .unwrap()
         .is_none());
 }
+
+#[test]
+fn database_version_errors_preserve_existing_data() {
+    for fault in ["unknown-version", "missing-version", "missing-table"] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("db.sqlite");
+        let connection = db::open_db(&path).unwrap();
+        connection.execute_batch("CREATE TABLE preserved (value TEXT NOT NULL); INSERT INTO preserved VALUES ('pod state');").unwrap();
+        match fault {
+            "unknown-version" => connection
+                .execute(
+                    "UPDATE db_meta SET value = 'unknown' WHERE key = 'schema_version'",
+                    [],
+                )
+                .unwrap(),
+            "missing-version" => connection
+                .execute("DELETE FROM db_meta WHERE key = 'schema_version'", [])
+                .unwrap(),
+            "missing-table" => connection.execute("DROP TABLE db_meta", []).unwrap(),
+            _ => unreachable!(),
+        };
+        drop(connection);
+        let error = db::open_db(&path).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("was not changed"), "{message}");
+        assert!(!message.contains("rm "), "{message}");
+        let connection = Connection::open(&path).unwrap();
+        let value: String = connection
+            .query_row("SELECT value FROM preserved", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(value, "pod state");
+    }
+}
+
+#[test]
+fn database_initialization_recovers_only_empty_files() {
+    let directory = tempfile::tempdir().unwrap();
+    let empty = directory.path().join("empty.sqlite");
+    fs::write(&empty, []).unwrap();
+    let connection = db::open_db(&empty).unwrap();
+    let count: i64 = connection
+        .query_row("SELECT count(*) FROM pods", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
+    let invalid = directory.path().join("invalid.sqlite");
+    let content = b"An existing file must not be replaced just because it is not SQLite.";
+    fs::write(&invalid, content).unwrap();
+    assert!(db::open_db(&invalid).is_err());
+    assert_eq!(fs::read(invalid).unwrap(), content);
+}
+
+const HOST_MAIN_SCHEMA_SQL: &str = indoc! {"
+    CREATE TABLE pods (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        repo_path TEXT NOT NULL,
+        name TEXT NOT NULL,
+        host TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'initializing',
+        on_create_ran INTEGER NOT NULL DEFAULT 0,
+        post_create_ran INTEGER NOT NULL DEFAULT 0,
+        claude_config_copied INTEGER NOT NULL DEFAULT 0,
+        agent_processing INTEGER NOT NULL DEFAULT 0,
+        token TEXT NOT NULL,
+        image TEXT NOT NULL,
+        devcontainer_json TEXT NOT NULL,
+        agent_service TEXT NOT NULL,
+        compose_config TEXT NOT NULL,
+        local_env TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(repo_path, name)
+    );
+
+    CREATE INDEX idx_pods_lookup
+        ON pods(repo_path, name);
+
+    CREATE TABLE forwarded_ports (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        pod_id INTEGER NOT NULL REFERENCES pods(id) ON DELETE CASCADE,
+        service TEXT NOT NULL,
+        container_port INTEGER NOT NULL,
+        local_port INTEGER NOT NULL,
+        label TEXT NOT NULL DEFAULT ''
+    );
+
+    CREATE INDEX idx_forwarded_ports_pod
+        ON forwarded_ports(pod_id);
+
+    CREATE UNIQUE INDEX idx_forwarded_ports_local
+        ON forwarded_ports(local_port);
+
+    CREATE TABLE db_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    );
+"};
+
+#[test]
+fn host_main_migration_preserves_legacy_rows_and_creates_current_pods() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("db.sqlite");
+    let repo = TestRepo::new();
+    let connection = Connection::open(&path).unwrap();
+    connection.execute_batch(HOST_MAIN_SCHEMA_SQL).unwrap();
+    let hash = hex::encode(Sha256::digest(HOST_MAIN_SCHEMA_SQL));
+    assert_eq!(
+        hash,
+        "83531e13ac28b99284d005317280abaeb828a7b1ec6cde42ee4887883d5f0b64"
+    );
+    connection
+        .execute("INSERT INTO db_meta VALUES ('schema_version', ?)", [&hash])
+        .unwrap();
+    let raw_config = r#"{"workspaceFolder":"${localEnv:WORKSPACE}","containerEnv":{"TOKEN":"${localEnv:TOKEN}"}}"#;
+    let local_env = r#"["WORKSPACE=/old/workspace","TOKEN=original"]"#;
+    for (name, service, compose) in [
+        ("plain", "", ""),
+        (
+            "compose",
+            "agent",
+            r#"{"services":{"agent":{"image":"original"}}}"#,
+        ),
+    ] {
+        connection.execute(
+            "INSERT INTO pods (repo_path, name, host, status, token, image, devcontainer_json, agent_service, compose_config, local_env, created_at, updated_at, agent_processing, claude_config_copied)
+             VALUES (?, ?, '\"Localhost\"', 'ready', 'old-token', 'original-image', ?, ?, ?, ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 1, 1)",
+            rusqlite::params![repo.path().to_string_lossy(), name, raw_config, service, compose, local_env],
+        ).unwrap();
+    }
+    connection.execute("INSERT INTO forwarded_ports (pod_id, service, container_port, local_port, label) VALUES (1, '', 8080, 60000, 'existing')", []).unwrap();
+    drop(connection);
+
+    let connection = db::open_db(&path).unwrap();
+    assert!(db::get_pod_by_token(&connection, "").unwrap().is_none());
+    for name in ["plain", "compose"] {
+        let record = db::get_pod(&connection, repo.path(), name)
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.protocol, db::PodProtocol::Legacy);
+        assert_eq!(record.token, "old-token");
+        assert_eq!(record.image, "original-image");
+        assert_eq!(record.devcontainer_json, raw_config);
+        assert_eq!(record.local_env, local_env);
+        assert!(record.agent_processing);
+        assert!(record.manifest.is_empty());
+        assert!(record.container_id.is_empty());
+        assert!(record.repo_name.is_empty());
+        assert!(db::has_claude_config_copied(&connection, record.id).unwrap());
+    }
+    let old = db::get_pod(&connection, repo.path(), "plain")
+        .unwrap()
+        .unwrap();
+    let ports = db::list_forwarded_ports(&connection, old.id).unwrap();
+    assert_eq!(ports.len(), 1);
+    assert_eq!(ports[0].local_port, 60000);
+    db::create_pod(
+        &connection,
+        repo.path(),
+        "new",
+        &Host::Localhost {
+            engine: ContainerEngine::Docker,
+        },
+        "new-token",
+        "new-image",
+        "{}",
+        "[]",
+    )
+    .unwrap();
+    let current = db::get_pod(&connection, repo.path(), "new")
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.protocol, db::PodProtocol::MultiClient);
+    drop(connection);
+    let connection = db::open_db(&path).unwrap();
+    assert_eq!(
+        db::get_pod(&connection, repo.path(), "plain")
+            .unwrap()
+            .unwrap()
+            .protocol,
+        db::PodProtocol::Legacy
+    );
+    assert_eq!(
+        db::get_pod(&connection, repo.path(), "new")
+            .unwrap()
+            .unwrap()
+            .protocol,
+        db::PodProtocol::MultiClient
+    );
+}

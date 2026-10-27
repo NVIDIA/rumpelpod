@@ -27,7 +27,7 @@ pub use spec::{
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use anyhow::{bail, Result};
+use anyhow::Result;
 use sha2::{Digest, Sha256};
 
 use crate::daemon::protocol::PodName;
@@ -150,28 +150,32 @@ impl std::fmt::Display for Hostname {
     }
 }
 
-fn validate_dns_1123_label(s: &str) -> Result<()> {
-    if s.is_empty() {
-        bail!("DNS-1123 label is empty");
+pub(crate) fn validate_dns_1123_label(name: &str) -> Result<()> {
+    if name.is_empty() {
+        return Err(anyhow::anyhow!("must not be empty"));
     }
-    if s.len() > 63 {
-        let n = s.len();
-        bail!("DNS-1123 label too long ({n} > 63): {s:?}");
+    if name.len() > 63 {
+        return Err(anyhow::anyhow!("must contain at most 63 ASCII characters"));
     }
-    let bytes = s.as_bytes();
-    let first = bytes[0];
-    if !first.is_ascii_lowercase() && !first.is_ascii_digit() {
-        bail!("DNS-1123 label must start with [a-z0-9]: {s:?}");
+    let bytes = name.as_bytes();
+    if !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit() {
+        return Err(anyhow::anyhow!(
+            "must start with a lowercase ASCII letter or digit"
+        ));
     }
     let last = bytes[bytes.len() - 1];
     if !last.is_ascii_lowercase() && !last.is_ascii_digit() {
-        bail!("DNS-1123 label must end with [a-z0-9]: {s:?}");
+        return Err(anyhow::anyhow!(
+            "must end with a lowercase ASCII letter or digit"
+        ));
     }
-    for &b in bytes {
-        let ok = b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
-        if !ok {
-            bail!("DNS-1123 label must match [-a-z0-9]*: {s:?}");
-        }
+    if !bytes
+        .iter()
+        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+    {
+        return Err(anyhow::anyhow!(
+            "only lowercase ASCII letters, digits, and hyphens are allowed"
+        ));
     }
     Ok(())
 }

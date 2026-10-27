@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use nix::fcntl::{fcntl, FcntlArg, FdFlag};
-use std::io::BufRead;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Seek};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt as UnixCommandExt;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -75,7 +77,6 @@ fn read_ref_updates() -> Result<Vec<(String, String, String)>> {
     Ok(updates)
 }
 
-// Host disconnects are routine; automatic sync must not interrupt local work.
 // -- Pod repo hooks ----------------------------------------------------------
 
 /// Pod reference-transaction: push branch updates to the host repo.
@@ -181,24 +182,75 @@ fn fail_description_check(msg: &str) -> ! {
 /// returning an error rejects the push.
 pub fn host_pre_receive() -> Result<()> {
     let pod_name = std::env::var("POD_NAME").ok();
-
-    for (_old_oid, _new_oid, refname) in read_ref_updates()? {
-        check_push_access(&refname, pod_name.as_deref())?;
+    let mut updates = receive_updates()?;
+    for line in BufReader::new(&mut updates).lines() {
+        let line = line?;
+        let fields: Vec<_> = line.splitn(3, ' ').collect();
+        if fields.len() != 3 {
+            return Err(anyhow::anyhow!("Invalid receive-pack ref update."));
+        }
+        check_push_access(fields[2], pod_name.as_deref())?;
     }
-
-    Ok(())
+    updates.rewind()?;
+    run_user_receive_hook("pre-receive", updates)
 }
 
-/// Notify the daemon after receive-pack committed refs in the host repo.
-///
-/// This hook does not consume stdin, leaving the updates available to a user
-/// hook after rumpelpod's notification runs.
+/// Notification failures cannot undo committed refs or prevent the user's
+/// post-receive hook from processing its own copy of the update list.
 pub fn host_post_receive(repo_path: &Path) -> Result<()> {
-    let pod_name = std::env::var("POD_NAME").context("POD_NAME is not set")?;
-    let socket_path = daemon::socket_path()?;
-    let client = DaemonClient::new_unix_with_timeout(&socket_path, Some(Duration::from_secs(2)));
-    let served = std::env::var_os("RUMPELPOD_REF_REPO").map(std::path::PathBuf::from);
-    client.notify_pod_review_changed(served.as_deref().unwrap_or(repo_path), &pod_name)
+    let updates = receive_updates()?;
+    let notification = (|| -> Result<()> {
+        let pod_name = std::env::var("POD_NAME").context("POD_NAME is not set")?;
+        let socket_path = daemon::socket_path()?;
+        let client =
+            DaemonClient::new_unix_with_timeout(&socket_path, Some(Duration::from_secs(2)));
+        let served = std::env::var_os("RUMPELPOD_REF_REPO").map(std::path::PathBuf::from);
+        client.notify_pod_review_changed(served.as_deref().unwrap_or(repo_path), &pod_name)
+    })();
+    if let Err(error) = notification {
+        eprintln!("Failed to notify the rumpelpod daemon: {error:#}");
+    }
+    run_user_receive_hook("post-receive", updates)
+}
+
+fn receive_updates() -> Result<File> {
+    let mut updates = tempfile::tempfile().context("capturing receive-pack updates")?;
+    std::io::copy(&mut std::io::stdin().lock(), &mut updates)?;
+    updates.rewind()?;
+    Ok(updates)
+}
+
+fn run_user_receive_hook(name: &str, updates: File) -> Result<()> {
+    let Some(directory) = std::env::var_os("RUMPELPOD_USER_HOOKS") else {
+        return Ok(());
+    };
+    let hook = Path::new(&directory).join(name);
+    let metadata = match fs::metadata(&hook) {
+        Ok(metadata) => metadata,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(())
+        }
+        Err(error) => return Err(error).context("reading configured receive hook"),
+    };
+    if metadata.permissions().mode() & 0o111 == 0 {
+        return Ok(());
+    }
+    let count = std::env::var("RUMPELPOD_USER_CONFIG_COUNT")?;
+    let status = Command::new(&hook)
+        .env("GIT_CONFIG_COUNT", count)
+        .env_remove("RUMPELPOD_USER_HOOKS")
+        .stdin(Stdio::from(updates))
+        .status()
+        .with_context(|| format!("running user {name} hook"))?;
+    if !status.success() {
+        return Err(anyhow::anyhow!("User {name} hook failed with {status}."));
+    }
+    Ok(())
 }
 
 fn check_push_access(refname: &str, pod_name: Option<&str>) -> Result<()> {
@@ -235,6 +287,33 @@ pub fn host_backend() -> Result<u8> {
     let instance = std::env::var("RUMPELPOD_REF_INSTANCE")?;
     let repo = std::env::var("RUMPELPOD_REF_REPO")?;
     let pod = std::env::var("POD_NAME")?;
+    let binding = std::env::var("RUMPELPOD_BINDING_ID").unwrap_or_default();
+    let binding_guard = if binding.is_empty() {
+        None
+    } else {
+        let id = crate::daemon::db::PodId::from(binding.parse::<i64>()?);
+        let database = std::env::var("RUMPELPOD_BINDING_DB")?;
+        let guard = crate::daemon::checkouts::lock_binding(Path::new(&database), id, false)?;
+        let connection = rusqlite::Connection::open_with_flags(
+            &database,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let record = crate::daemon::db::get_pod_by_id_internal(&connection, id)?
+            .context("The checkout binding was retired. Run rumpel list --sync.")?;
+        if record.repo_path != repo
+            || record.checkout_id != std::env::var("RUMPELPOD_CHECKOUT_ID")?
+            || record.store_id != std::env::var("RUMPELPOD_STORE_ID")?
+        {
+            return Err(anyhow::anyhow!(
+                "The checkout binding changed. Run rumpel list --sync."
+            ));
+        }
+        crate::daemon::checkouts::validate_identity(&record, Path::new(&repo))?;
+        Some(guard)
+    };
+    if let Some(guard) = &binding_guard {
+        fcntl(&**guard, FcntlArg::F_SETFD(FdFlag::empty()))?;
+    }
     let _guard = if instance.is_empty() {
         None
     } else {

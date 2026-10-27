@@ -134,12 +134,47 @@ fn git_config(repo: &Path, key: &str, value: &str) -> Result<()> {
 
 pub fn register(repo: &Path, pod: &str, request: &RegisterClientRequest) -> Result<bool> {
     let _lock = lock()?;
+    register_request_locked(repo, pod, request)
+}
+
+fn register_request_locked(
+    repo: &Path,
+    pod: &str,
+    request: &RegisterClientRequest,
+) -> Result<bool> {
     let request = resolve_registration_locked(request)?;
     validate_generation(&request)?;
-    let primary = register_locked(repo, pod, &request)?;
+    let primary = register_locked(repo, pod, &request, None)?;
     register_submodules_locked(repo, pod, &request)?;
     store_registration_locked(&request)?;
     Ok(primary)
+}
+
+pub fn refresh_capabilities(
+    repo: &Path,
+    pod: &str,
+    capabilities: &crate::pod_metadata::ClientCapabilities,
+) -> Result<()> {
+    let _lock = lock()?;
+    let mut request = registrations()?
+        .into_iter()
+        .find(|request| request.client.id == capabilities.id)
+        .context("This checkout is not connected to the pod.")?;
+    // Explicit sync can discover newly initialized submodules without replacing
+    // the transport or accepting a new source identity or credential.
+    if capabilities.generation < request.client.capabilities_generation {
+        return Err(anyhow::anyhow!(
+            "This checkout's connection state is out of date. Retry the command."
+        ));
+    }
+    request.client.capabilities_generation = capabilities.generation;
+    request.client.store_id.clone_from(&capabilities.store_id);
+    request
+        .client
+        .submodule_stores
+        .clone_from(&capabilities.submodule_stores);
+    register_request_locked(repo, pod, &request)?;
+    Ok(())
 }
 
 fn validate_generation(request: &RegisterClientRequest) -> Result<()> {
@@ -153,6 +188,7 @@ fn validate_generation(request: &RegisterClientRequest) -> Result<()> {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric())
         || request.client.generation == 0
+        || request.client.capabilities_generation == 0
     {
         return Err(anyhow::anyhow!("invalid client generation"));
     }
@@ -160,11 +196,21 @@ fn validate_generation(request: &RegisterClientRequest) -> Result<()> {
     match fs::read(path) {
         Ok(bytes) => {
             let previous: RegisterClientRequest = serde_json::from_slice(&bytes)?;
+            let same_transport = previous.base_url == request.base_url
+                && previous.client.token == request.client.token
+                && previous.client.source_token == request.client.source_token
+                && previous.client.primary == request.client.primary;
+            let same_capabilities = previous.client.store_id == request.client.store_id
+                && previous.client.submodule_stores == request.client.submodule_stores;
             if previous.client.generation > request.client.generation
-                || (previous.client.generation == request.client.generation && previous != *request)
+                || (previous.client.generation == request.client.generation && !same_transport)
+                || previous.client.capabilities_generation > request.client.capabilities_generation
+                || (previous.client.capabilities_generation
+                    == request.client.capabilities_generation
+                    && !same_capabilities)
             {
                 return Err(anyhow::anyhow!(
-                    "This connection is out of date. Reconnect to the pod."
+                    "This checkout's connection state is out of date. Retry the command."
                 ));
             }
         }
@@ -201,6 +247,18 @@ fn resolve_registration_locked(request: &RegisterClientRequest) -> Result<Regist
     if !is_primary(&request.client)? {
         request.client.source_token = None;
     }
+    if let Some(previous) = registrations()?
+        .into_iter()
+        .find(|registered| registered.client.id == request.client.id)
+    {
+        // Tunnel startup can finish after an explicit sync refresh. Transport
+        // admission must not discard capabilities published in the meantime.
+        if previous.client.capabilities_generation > request.client.capabilities_generation {
+            request.client.capabilities_generation = previous.client.capabilities_generation;
+            request.client.store_id = previous.client.store_id;
+            request.client.submodule_stores = previous.client.submodule_stores;
+        }
+    }
     Ok(request)
 }
 
@@ -209,9 +267,8 @@ fn register_submodules_locked(
     pod: &str,
     request: &RegisterClientRequest,
 ) -> Result<()> {
-    for submodule in crate::gateway::detect_submodules(repo) {
+    for submodule in crate::gateway::try_detect_submodules(repo)? {
         let mut route = request.clone();
-        route.base_url = format!("{}/submodules/{}", request.base_url, submodule.displaypath);
         let Some(store) = request.client.submodule_stores.get(&submodule.displaypath) else {
             let remote = format!("rumpelpod-client-{}", request.client.id);
             let path = repo.join(&submodule.displaypath);
@@ -220,14 +277,19 @@ fn register_submodules_locked(
                 &path,
                 &format!("remote.{remote}.rumpelpod-unavailable"),
                 &format!(
-                    "Initialize submodule '{}' in this checkout and reconnect.",
+                    "Initialize submodule '{}' in this checkout, then run rumpel list --sync.",
                     submodule.displaypath
                 ),
             )?;
             continue;
         };
         route.client.store_id.clone_from(store);
-        register_locked(&repo.join(&submodule.displaypath), pod, &route)?;
+        register_locked(
+            &repo.join(&submodule.displaypath),
+            pod,
+            &route,
+            Some(&submodule.displaypath),
+        )?;
     }
     if is_primary(&request.client)? {
         crate::pod::git_setup::refresh_gateway_urls_impl(
@@ -245,11 +307,16 @@ fn register_submodules_locked(
     Ok(())
 }
 
-fn register_locked(repo: &Path, pod: &str, request: &RegisterClientRequest) -> Result<bool> {
+fn register_locked(
+    repo: &Path,
+    pod: &str,
+    request: &RegisterClientRequest,
+    submodule: Option<&str>,
+) -> Result<bool> {
     git_config(repo, "rumpelpod.pod-name", pod)?;
     let id = &request.client.id;
     let remote = format!("rumpelpod-client-{id}");
-    let url = format!("{}/delivery/rumpelpod.git", request.base_url);
+    let url = crate::git_http::repository_url(&request.base_url, submodule, true)?;
     git_config(
         repo,
         &format!("http.{url}.extraHeader"),
@@ -257,7 +324,6 @@ fn register_locked(repo: &Path, pod: &str, request: &RegisterClientRequest) -> R
     )?;
     git_config(repo, &format!("http.{url}.followRedirects"), "false")?;
     git_config(repo, &format!("remote.{remote}.url"), &url)?;
-    git_config(repo, &format!("remote.{remote}.rumpelpod-unavailable"), "")?;
     git_config(repo, &format!("remote.{remote}.rumpelpod-client"), id)?;
     git_config(
         repo,
@@ -280,6 +346,9 @@ fn register_locked(repo: &Path, pod: &str, request: &RegisterClientRequest) -> R
     if primary {
         git_config(repo, "rumpelpod.primary-client", id)?;
     }
+    // A previously unavailable submodule becomes usable only after its route
+    // and destination identity have both been installed.
+    git_config(repo, &format!("remote.{remote}.rumpelpod-unavailable"), "")?;
     Ok(primary)
 }
 
@@ -309,7 +378,7 @@ fn write_json(path: &Path, value: &impl serde::Serialize) -> Result<()> {
 pub fn sync_workspace(repo: &Path, pod: &str, client_id: Option<&str>) -> Result<()> {
     let mut paths = vec![repo.to_path_buf()];
     paths.extend(
-        crate::gateway::detect_submodules(repo)
+        crate::gateway::try_detect_submodules(repo)?
             .into_iter()
             .map(|sub| repo.join(sub.displaypath)),
     );

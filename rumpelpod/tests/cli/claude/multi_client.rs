@@ -10,7 +10,7 @@ use crate::common::{pod_command, TestDaemon, TestHome, TestRepo};
 use crate::executor::{executor_mode, skip_test, ExecutorMode};
 
 #[test]
-fn multi_client_claude_preserves_credentials_and_session() {
+fn multi_client_claude_preserves_credentials_across_secondary_restart() {
     match executor_mode() {
         ExecutorMode::Docker => {}
         ExecutorMode::Podman | ExecutorMode::Ssh | ExecutorMode::K8s => {

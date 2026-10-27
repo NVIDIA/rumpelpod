@@ -29,6 +29,34 @@ pub struct ClientRoute {
     pub token: String,
     pub primary: bool,
     pub generation: u64,
+    pub capabilities_generation: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientCapabilities {
+    pub id: String,
+    pub generation: u64,
+    pub store_id: String,
+    pub submodule_stores: HashMap<String, String>,
+}
+
+impl ClientCapabilities {
+    pub fn capture(repo: &Path) -> Result<Self> {
+        let identity = client_identity(repo, true)?;
+        let submodule_stores = crate::gateway::try_detect_submodules(repo)?
+            .into_iter()
+            .map(|submodule| {
+                let store = ref_store_id(&repo.join(&submodule.displaypath))?;
+                Ok((submodule.displaypath, store))
+            })
+            .collect::<Result<HashMap<_, _>>>()?;
+        Ok(Self {
+            id: identity.id,
+            generation: identity.generation,
+            store_id: ref_store_id(repo)?,
+            submodule_stores,
+        })
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -86,18 +114,57 @@ fn identity_in(directory: &Path, advance: bool) -> Result<ClientIdentity> {
     Ok(identity)
 }
 
-pub fn host_head_ref(token: &str) -> String {
-    let hash = hex::encode(Sha256::digest(token.as_bytes()));
-    format!("refs/rumpelpod-host-head/{hash}")
+// Backend labels and local ownership records identify the instance without
+// publishing the pod's API credential.
+pub fn instance_id(token: &str) -> String {
+    hex::encode(Sha256::digest(token.as_bytes()))[..32].to_string()
 }
 
 // Keep route credentials outside the disposable daemon database. A reconnect
 // after inventory reconstruction must still reach the same source checkout.
 pub fn source_token(repo: &Path, instance: &str) -> Result<String> {
-    let secret = client_identity(repo, false)?.secret;
-    Ok(hex::encode(Sha256::digest(format!(
-        "source:{secret}:{instance}"
-    ))))
+    Ok(source_token_for(&client_identity(repo, false)?, instance))
+}
+
+pub fn source_token_for(identity: &ClientIdentity, instance: &str) -> String {
+    hex::encode(Sha256::digest(format!(
+        "source:{}:{instance}",
+        identity.secret
+    )))
+}
+
+/// Authentication and prepared commands must not create an identity when the
+/// checkout at a previously registered path has been removed or replaced.
+pub fn read_client_identity(repo: &Path) -> Result<Option<ClientIdentity>> {
+    let repository = match git2::Repository::open(repo) {
+        Ok(repository) => repository,
+        Err(error) if error.code() == git2::ErrorCode::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    match fs::read(repository.path().join("rumpelpod-client.json")) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub fn checkout_matches(repo: &Path, checkout_id: &str, store_id: &str) -> Result<bool> {
+    if checkout_id.is_empty() || store_id.is_empty() {
+        return Ok(false);
+    }
+    let Some(identity) = read_client_identity(repo)? else {
+        return Ok(false);
+    };
+    if identity.id != checkout_id {
+        return Ok(false);
+    }
+    let repository = git2::Repository::open(repo)?;
+    let bytes = match fs::read(repository.commondir().join("rumpelpod-client.json")) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    Ok(serde_json::from_slice::<ClientIdentity>(&bytes)?.id == store_id)
 }
 
 pub fn delivery_token(source_token: &str) -> String {
@@ -197,6 +264,7 @@ struct RefOwner {
 }
 
 fn ref_owner_path(repo: &Path, pod: &str) -> Result<PathBuf> {
+    PodName::new(pod).map_err(anyhow::Error::msg)?;
     let output = std::process::Command::new("git")
         .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
         .current_dir(repo)
@@ -208,7 +276,38 @@ fn ref_owner_path(repo: &Path, pod: &str) -> Result<PathBuf> {
 }
 
 pub fn claim_refs(repo: &Path, host: &crate::config::Host, manifest: &Manifest) -> Result<()> {
-    let path = ref_owner_path(repo, &manifest.pod_name)?;
+    claim_ref_owner(
+        repo,
+        &manifest.pod_name,
+        RefOwner {
+            repo_name: manifest.repo_name.clone(),
+            host: host.clone(),
+            instance: manifest.instance.clone(),
+        },
+    )
+}
+
+/// Legacy pods still belong to their original checkout path. Keep that scope
+/// distinct from a new repository namespace sharing the same local Git store.
+pub fn claim_legacy_refs(
+    repo: &Path,
+    host: &crate::config::Host,
+    pod: &str,
+    instance: &str,
+) -> Result<()> {
+    claim_ref_owner(
+        repo,
+        pod,
+        RefOwner {
+            repo_name: format!("legacy:{}", repo.display()),
+            host: host.clone(),
+            instance: instance.to_string(),
+        },
+    )
+}
+
+fn claim_ref_owner(repo: &Path, pod: &str, owner: RefOwner) -> Result<()> {
+    let path = ref_owner_path(repo, pod)?;
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -217,21 +316,16 @@ pub fn claim_refs(repo: &Path, host: &crate::config::Host, manifest: &Manifest) 
     let _lock = Flock::lock(lock, FlockArg::LockExclusive).map_err(|(_, error)| error)?;
     match fs::read(&path) {
         Ok(bytes) => {
-            let owner: RefOwner = serde_json::from_slice(&bytes)?;
-            if owner.instance != manifest.instance
-                && (owner.repo_name != manifest.repo_name || owner.host != *host)
+            let previous: RefOwner = serde_json::from_slice(&bytes)?;
+            if previous.instance != owner.instance
+                && (previous.repo_name != owner.repo_name || previous.host != owner.host)
             {
-                return Err(anyhow::anyhow!("pod '{}' refs already belong to another repository namespace or host. Choose another pod name or independent clone", manifest.pod_name));
+                return Err(anyhow::anyhow!("pod '{pod}' refs already belong to another repository namespace or host. Choose another pod name or independent clone"));
             }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    let owner = RefOwner {
-        repo_name: manifest.repo_name.clone(),
-        host: host.clone(),
-        instance: manifest.instance.clone(),
-    };
     let mut file =
         tempfile::NamedTempFile::new_in(path.parent().context("missing ref owner directory")?)?;
     file.write_all(&serde_json::to_vec(&owner)?)?;
@@ -299,8 +393,7 @@ impl Manifest {
                 "pod metadata does not match requested repository and name"
             ));
         }
-        let instance = hex::encode(Sha256::digest(self.token.as_bytes()));
-        if self.token.is_empty() || self.instance != instance[..32] {
+        if self.token.is_empty() || self.instance != instance_id(&self.token) {
             return Err(anyhow::anyhow!("invalid pod instance metadata"));
         }
         Ok(())

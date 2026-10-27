@@ -7,7 +7,7 @@
 //! every time a container is created.
 
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -32,7 +32,7 @@ const CLAUDE_CODE_DIST_BUCKET: &str =
 
 /// Bump this when the Dockerfile template or provisioning changes in a way that
 /// invalidates previously built prepared images.
-const SCHEMA_VERSION: u32 = 13;
+const SCHEMA_VERSION: u32 = 14;
 
 /// File baked into the prepared image listing the container env var
 /// names the daemon resolved from `containerEnv` and `--env-file` at
@@ -443,8 +443,8 @@ fn compute_prepared_tag(
 
 /// Generate the Dockerfile content for the prepared image.
 ///
-/// In local clone mode, the host `.git` dir travels as a `gateway-git/`
-/// copy in the build context, exposed through the `gateway` stage and bind-mounted into
+/// In local clone mode, a portable bare snapshot travels as `gateway-git/`
+/// in the build context, exposed through the `gateway` stage and bind-mounted into
 /// the prepare-image step, so its contents never end up in a layer of
 /// the prepared image.  A named build context would avoid the copy but
 /// Podman's remote API does not transfer additional build contexts, so
@@ -632,32 +632,98 @@ fn assemble_build_context(
         .context("writing container-env-keys to build context")?;
 
     match workspace_clone {
-        WorkspaceCloneMode::Local => copy_git_dir_into_context(git_dir, tmp.path())?,
+        WorkspaceCloneMode::Local => export_git_snapshot(git_dir, tmp.path())?,
         WorkspaceCloneMode::Skip => {}
     }
 
     Ok(tmp)
 }
 
-/// Copy the `.git` dir into the build context as `gateway-git/`.
-///
-/// A named build context would avoid this copy, but Podman's remote
-/// API cannot transfer additional build contexts, so the git dir
-/// travels inside the main context for every engine.  The copy is a
-/// snapshot: builds do not see concurrent mutation of the live `.git`.
-fn copy_git_dir_into_context(git_dir: &Path, build_context: &Path) -> Result<()> {
+/// Export Git's reachable data rather than copying a private Git directory.
+/// Linked worktrees keep their objects elsewhere, and a copied directory can
+/// also retain alternates, credentials, hooks, or rumpelpod's checkout identity.
+fn export_git_snapshot(git_dir: &Path, build_context: &Path) -> Result<()> {
     let resolved = fs::canonicalize(git_dir).with_context(|| {
         let dir = git_dir.display();
         format!("resolving git dir {dir}")
     })?;
-    let source = resolved.display();
+    let source = git2::Repository::open(&resolved).context("opening source Git repository")?;
     let dest = build_context.join("gateway-git");
-    Command::new("cp")
-        .arg("-a")
+    let mut clone = Command::new("git");
+    // Repository-specific process state must not redirect the destination's
+    // object writes into a source store outside the build context.
+    for key in [
+        "GIT_DIR",
+        "GIT_COMMON_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ] {
+        clone.env_remove(key);
+    }
+    clone
+        .args([
+            "clone",
+            "--mirror",
+            "--no-local",
+            "--template=",
+            "--origin",
+            "snapshot-source",
+            "--",
+        ])
         .arg(&resolved)
         .arg(&dest)
         .success()
-        .with_context(|| format!("copying git dir {source} into build context"))?;
+        .context("exporting an independent Git snapshot for the image")?;
+    Command::new("git")
+        .args(["config", "--file"])
+        .arg(dest.join("config"))
+        .args(["--remove-section", "remote.snapshot-source"])
+        .success()
+        .context("removing the snapshot's source connection")?;
+
+    let cache = source.commondir().join("lfs/objects");
+    match fs::metadata(&cache) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => {
+            return Err(anyhow::anyhow!(
+                "The Git LFS object cache is not a directory."
+            ))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).context("reading the Git LFS object cache"),
+    }
+    for oid in crate::git::lfs_oids_in_repository(&dest)? {
+        let suffix = Path::new(&oid[..2]).join(&oid[2..4]).join(&oid);
+        let mut input = match fs::File::open(cache.join(&suffix)) {
+            Ok(file) => file,
+            // Historical payloads can be intentionally absent from a partial
+            // LFS cache. The build clone decides which payloads it needs.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error).with_context(|| format!("reading cached LFS object {oid}"))
+            }
+        };
+        let target = dest.join("lfs/objects").join(suffix);
+        fs::create_dir_all(target.parent().context("LFS object has no directory")?)?;
+        let mut output = fs::File::create(&target)?;
+        let mut digest = Sha256::new();
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            let count = input.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            digest.update(&buffer[..count]);
+            output.write_all(&buffer[..count])?;
+        }
+        if hex::encode(digest.finalize()) != oid {
+            return Err(anyhow::anyhow!(
+                "Cached LFS object {oid} has unexpected contents."
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -1971,6 +2037,187 @@ mod tests {
             .expect("read generated Dockerfile");
         assert!(!dockerfile.contains("gateway"), "{dockerfile}");
         assert!(!dockerfile.contains(BUILD_GIT_DIR_PATH), "{dockerfile}");
+    }
+
+    #[test]
+    fn workspace_clone_local_snapshot_is_independent_of_worktrees_and_alternates() {
+        let temporary = tempfile::tempdir().unwrap();
+        let upstream = temporary.path().join("upstream");
+        let source = temporary.path().join("source");
+        let linked = temporary.path().join("linked");
+        Command::new("git")
+            .args(["init", "--initial-branch=main"])
+            .arg(&upstream)
+            .success()
+            .unwrap();
+        fs::write(upstream.join("marker.txt"), "main\n").unwrap();
+        Command::new("git")
+            .args(["add", "marker.txt"])
+            .current_dir(&upstream)
+            .success()
+            .unwrap();
+        Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "--no-gpg-sign",
+                "-m",
+                "Main source",
+            ])
+            .current_dir(&upstream)
+            .success()
+            .unwrap();
+        Command::new("git")
+            .args(["clone", "--shared", "--template="])
+            .arg(&upstream)
+            .arg(&source)
+            .success()
+            .unwrap();
+        assert!(source.join(".git/objects/info/alternates").exists());
+        Command::new("git")
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "worktree",
+                "add",
+                "-b",
+                "linked",
+            ])
+            .arg(&linked)
+            .current_dir(&source)
+            .success()
+            .unwrap();
+        fs::write(linked.join("marker.txt"), "linked\n").unwrap();
+        let payload = b"snapshot LFS data\n";
+        let oid = hex::encode(Sha256::digest(payload));
+        fs::write(
+            linked.join("payload.bin"),
+            formatdoc! {"
+            version https://git-lfs.github.com/spec/v1
+            oid sha256:{oid}
+            size {size}
+        ", size = payload.len()},
+        )
+        .unwrap();
+        Command::new("git")
+            .args(["add", "marker.txt", "payload.bin"])
+            .current_dir(&linked)
+            .success()
+            .unwrap();
+        Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "--no-gpg-sign",
+                "-m",
+                "Linked source",
+            ])
+            .current_dir(&linked)
+            .success()
+            .unwrap();
+        let linked_repo = git2::Repository::open(&linked).unwrap();
+        let linked_head = linked_repo.head().unwrap().target().unwrap();
+        let source_repo = git2::Repository::open(&source).unwrap();
+        let common = source_repo.commondir();
+        fs::write(
+            common.join("rumpelpod-client.json"),
+            "private checkout identity",
+        )
+        .unwrap();
+        source_repo
+            .config()
+            .unwrap()
+            .set_str(
+                "http.https://private.example/.extraHeader",
+                "Authorization: Bearer private-header",
+            )
+            .unwrap();
+        let lfs_object = common
+            .join("lfs/objects")
+            .join(&oid[..2])
+            .join(&oid[2..4])
+            .join(&oid);
+        fs::create_dir_all(lfs_object.parent().unwrap()).unwrap();
+        fs::write(&lfs_object, payload).unwrap();
+        let unused_oid = hex::encode(Sha256::digest(b"uncommitted private payload"));
+        let unused = common
+            .join("lfs/objects")
+            .join(&unused_oid[..2])
+            .join(&unused_oid[2..4])
+            .join(&unused_oid);
+        fs::create_dir_all(unused.parent().unwrap()).unwrap();
+        fs::write(unused, b"uncommitted private payload").unwrap();
+        let mut snapshots = Vec::new();
+        for detached in [false, true] {
+            if detached {
+                linked_repo.set_head_detached(linked_head).unwrap();
+                let names: Vec<_> = source_repo
+                    .references()
+                    .unwrap()
+                    .map(|reference| reference.unwrap().name().unwrap().to_string())
+                    .collect();
+                for name in names {
+                    source_repo.find_reference(&name).unwrap().delete().unwrap();
+                }
+            }
+            let context = tempfile::tempdir_in(temporary.path()).unwrap();
+            export_git_snapshot(linked_repo.path(), context.path()).unwrap();
+            let snapshot = context.path().join("gateway-git");
+            let repository = git2::Repository::open_bare(&snapshot).unwrap();
+            assert_eq!(repository.head().unwrap().target(), Some(linked_head));
+            assert!(repository.is_bare());
+            assert!(!snapshot.join("commondir").exists());
+            assert!(!snapshot.join("worktrees").exists());
+            assert!(!snapshot.join("objects/info/alternates").exists());
+            assert!(!snapshot.join("rumpelpod-client.json").exists());
+            let config = fs::read_to_string(snapshot.join("config")).unwrap();
+            assert!(!config.contains("private-header"));
+            assert!(!config.contains("snapshot-source"));
+            assert!(!config.contains(source.to_str().unwrap()));
+            let copied = snapshot
+                .join("lfs/objects")
+                .join(&oid[..2])
+                .join(&oid[2..4])
+                .join(&oid);
+            assert_eq!(fs::read(copied).unwrap(), payload);
+            assert!(!snapshot
+                .join("lfs/objects")
+                .join(&unused_oid[..2])
+                .join(&unused_oid[2..4])
+                .join(&unused_oid)
+                .exists());
+            snapshots.push(context);
+        }
+        // Neither snapshot may retain a dependency on either object store.
+        fs::remove_dir_all(&source).unwrap();
+        fs::remove_dir_all(&upstream).unwrap();
+        for (index, context) in snapshots.iter().enumerate() {
+            let snapshot = context.path().join("gateway-git");
+            Command::new("git")
+                .arg("--git-dir")
+                .arg(&snapshot)
+                .args(["fsck", "--full", "--no-reflogs"])
+                .success()
+                .unwrap();
+            let checkout = temporary.path().join(format!("checkout-{index}"));
+            Command::new("git")
+                .args(["clone", "--no-local", "--template="])
+                .arg(&snapshot)
+                .arg(&checkout)
+                .success()
+                .unwrap();
+            assert_eq!(fs::read(checkout.join("marker.txt")).unwrap(), b"linked\n");
+        }
     }
 
     #[test]

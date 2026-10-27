@@ -1100,10 +1100,6 @@ async fn fs_read_handler(
     })
 }
 
-// Dead copies of setup_git_impl, install_hook_impl, SubmoduleEntry,
-// detect_submodules_from_gitmodules, setup_submodules_impl, configure_submodule,
-// and sanitize_impl were removed -- they now live in git_setup.rs.
-
 /// GET /git/patch -- return the dirty working tree as a binary patch.
 ///
 /// Empty body means a clean tree.  The pod server knows its own
@@ -1334,7 +1330,7 @@ fn build_state_response(repo_path: &Path) -> Result<StateResponse> {
 /// `extra_host_fetch` needs them present.
 async fn git_push_handler(
     State(state): State<PodServerState>,
-    headers: axum::http::HeaderMap,
+    Json(capabilities): Json<crate::pod_metadata::ClientCapabilities>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     let repo_path = state
         .repo_path
@@ -1344,13 +1340,9 @@ async fn git_push_handler(
         .ok_or_else(|| err_json(anyhow::anyhow!("repo_path not set yet")))?;
     let pod_name = state.pod_name.clone();
 
-    let client_id = headers
-        .get("X-Rumpelpod-Client")
-        .map(|value| value.to_str().map(str::to_string))
-        .transpose()
-        .map_err(|error| err_json(error.into()))?;
     tokio::task::spawn_blocking(move || {
-        crate::pod_clients::sync_workspace(&repo_path, &pod_name, client_id.as_deref())
+        crate::pod_clients::refresh_capabilities(&repo_path, &pod_name, &capabilities)?;
+        crate::pod_clients::sync_workspace(&repo_path, &pod_name, Some(&capabilities.id))
     })
     .await
     .expect("git push task panicked")

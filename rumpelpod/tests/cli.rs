@@ -3,6 +3,8 @@
 
 #[path = "cli/agent_status.rs"]
 mod agent_status;
+#[path = "cli/checkout_identity.rs"]
+mod checkout_identity;
 #[path = "cli/claude/mod.rs"]
 mod claude;
 #[path = "cli/codex/mod.rs"]
@@ -43,6 +45,8 @@ mod gateway;
 mod grok;
 #[path = "cli/k8s/mod.rs"]
 mod k8s;
+#[path = "cli/legacy_pods.rs"]
+mod legacy_pods;
 #[path = "cli/list.rs"]
 mod list;
 #[path = "cli/merge.rs"]

@@ -424,6 +424,53 @@ impl Executor {
         }
     }
 
+    /// Resolve a saved creation binding before a legacy name can be used for
+    /// control operations. Docker names can be reused after external deletion.
+    pub(crate) async fn resolve_instance_id_async(
+        &self,
+        id: &str,
+        instance: &str,
+    ) -> Result<Option<String>> {
+        crate::control::bounded("checking pod creation identity", async {
+            let (identifier, labels) = match &self.inner {
+                Inner::Docker(backend) => {
+                    let Some(container) = docker_inspect_container_async(backend, id).await? else {
+                        return Ok(None);
+                    };
+                    let labels = container
+                        .config
+                        .and_then(|config| config.labels)
+                        .context("container has no creation labels")?;
+                    (container.id.context("container has no backend ID")?, labels)
+                }
+                Inner::Kubernetes(backend) => {
+                    let pods: kube::Api<k8s_openapi::api::core::v1::Pod> = kube::Api::namespaced(
+                        backend.client.client().clone(),
+                        backend.client.namespace(),
+                    );
+                    let Some(pod) = pods.get_opt(id).await? else {
+                        return Ok(None);
+                    };
+                    (
+                        pod.metadata.name.context("pod has no backend name")?,
+                        pod.metadata
+                            .labels
+                            .context("pod has no creation labels")?
+                            .into_iter()
+                            .collect(),
+                    )
+                }
+            };
+            if labels.get(super::LABEL_CREATION).map(String::as_str) != Some(instance) {
+                return Err(anyhow::anyhow!(
+                    "Container '{id}' no longer matches this pod's saved creation identity."
+                ));
+            }
+            Ok(Some(identifier))
+        })
+        .await
+    }
+
     /// Current pod status.  Returns `Gone` when the pod no longer
     /// exists on the backend.
     pub fn status<T: AsRef<str> + ?Sized>(&self, id: &T) -> Result<PodStatus> {
@@ -561,6 +608,26 @@ impl Executor {
             Inner::Kubernetes(k) => k8s_list_by_repo(k, repo_path),
         }
     }
+
+    /// Inspect only resources already recorded by a legacy checkout. This does
+    /// not make path-scoped containers discoverable by other checkouts.
+    pub fn list_legacy_by_repo(
+        &self,
+        repo_path: &Path,
+        backend_names: &[String],
+    ) -> Result<HashMap<String, PodBackendInfo>> {
+        match &self.inner {
+            Inner::Docker(backend) => {
+                let label = format!("{}={}", super::LABEL_DOCKER_REPO_PATH, repo_path.display());
+                docker_list_by_label(backend, &label, Some(backend_names))
+            }
+            Inner::Kubernetes(backend) => {
+                let mut inventory = k8s_list_by_repo(backend, repo_path)?;
+                inventory.retain(|_, info| backend_names.contains(&info.container_id));
+                Ok(inventory)
+            }
+        }
+    }
 }
 
 /// Info about a single pod returned by [`Executor::list_by_repo`].
@@ -657,6 +724,8 @@ impl DockerBackend {
 
 #[derive(Deserialize)]
 struct DockerContainerInspect {
+    #[serde(rename = "Name")]
+    name: Option<String>,
     #[serde(rename = "Id")]
     id: Option<String>,
     #[serde(rename = "Config")]
@@ -1339,6 +1408,14 @@ fn docker_list_by_repo(
 ) -> Result<HashMap<String, PodBackendInfo>> {
     let repo_name = crate::pod_metadata::repo_name(repo_path)?;
     let label_filter = format!("{}={repo_name}", crate::pod_metadata::LABEL_REPO);
+    docker_list_by_label(backend, &label_filter, None)
+}
+
+fn docker_list_by_label(
+    backend: &DockerBackend,
+    label_filter: &str,
+    backend_names: Option<&[String]>,
+) -> Result<HashMap<String, PodBackendInfo>> {
     let mut list = backend.command();
     let stdout = list
         .args(["container", "ls", "--all", "--quiet", "--filter"])
@@ -1366,6 +1443,18 @@ fn docker_list_by_repo(
 
     let mut out = HashMap::new();
     for container in containers {
+        if let Some(names) = backend_names {
+            let name = container
+                .name
+                .as_deref()
+                .context("Docker inspection omitted the container name")?;
+            if !names
+                .iter()
+                .any(|candidate| candidate == name.trim_start_matches('/'))
+            {
+                continue;
+            }
+        }
         let labels = container
             .config
             .and_then(|config| config.labels)
