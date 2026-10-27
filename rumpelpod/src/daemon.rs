@@ -2690,12 +2690,14 @@ impl DaemonServer {
         )?))
     }
 
+    // Reuse the tunnel handshake's observation rather than probing again when
+    // an interrupted restart left the container running without its server.
     async fn ensure_git_tunnel_async(
         &self,
         pod_connection: &PodConnection,
         executor: &crate::executor::Executor,
         backend_container: &str,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let _setup = crate::control::bounded("waiting for git tunnel setup", async {
             Ok(pod_connection.git_tunnel_setup_guard_async().await)
         })
@@ -2703,7 +2705,7 @@ impl DaemonServer {
         if pod_connection.git_tunnel_is_alive()
             && pod_connection.git_tunnel_targets_container(backend_container)
         {
-            return Ok(());
+            return Ok(false);
         }
 
         pod_connection.remove_git_tunnel();
@@ -2714,8 +2716,9 @@ impl DaemonServer {
         )?;
         let tunnel =
             (crate::tunnel::start_tunnel(executor, backend_container, &target, &route)).await?;
+        let server_missing = !tunnel.server_was_available();
         pod_connection.set_git_tunnel(tunnel);
-        Ok(())
+        Ok(server_missing)
     }
 
     fn try_repair_git_tunnel(
@@ -3446,12 +3449,14 @@ impl DaemonServer {
         record: &db::PodRecord,
         options: ReconnectOptions,
     ) -> Result<LaunchResult> {
-        if record.status == db::PodStatus::Error && status == PodStatus::Stopped {
+        // A failed restart may leave a running container without its server.
+        // The Git checkpoint is required regardless of the container's state.
+        if record.status == db::PodStatus::Error {
             let (metadata, _) = executor.read_manifest(agent_container).await?;
             metadata.validate(&record.repo_name, &record.name)?;
             if metadata.token != record.token || !metadata.git_initialized {
                 return Err(anyhow::anyhow!(
-                    "initial Git setup did not finish; recreate the pod before restarting it"
+                    "Initial Git setup did not finish. Recreate the pod before restarting it."
                 ));
             }
         }
@@ -3521,11 +3526,12 @@ impl DaemonServer {
         if was_stopped {
             pod_connection.remove_git_tunnel();
         }
-        self.ensure_git_tunnel_async(&pod_connection, executor, agent_container)
+        let server_missing = self
+            .ensure_git_tunnel_async(&pod_connection, executor, agent_container)
             .await
             .context("starting tunnel to existing docker container")?;
 
-        if was_stopped {
+        if was_stopped || server_missing {
             start_container_server_async(
                 executor,
                 agent_container,

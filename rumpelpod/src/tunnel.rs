@@ -165,13 +165,14 @@ async fn run_tunnel_server_async(client: crate::pod_metadata::ClientRoute) {
         client,
         base_url: format!("http://127.0.0.1:{actual_port}"),
     };
-    if let Err(e) = notify_container_server_gateway_port(&registration).await {
-        reject_setup(e.context("registering pod client"));
-    }
+    let server_available = match notify_container_server_gateway_port(&registration).await {
+        Ok(available) => available,
+        Err(error) => reject_setup(error.context("registering pod client")),
+    };
     if let Err(error) = crate::pod_clients::store_bootstrap_route(&registration) {
         reject_setup(error);
     }
-    eprintln!("tunnel listening on port {actual_port}");
+    eprintln!("tunnel listening on port {actual_port} server_available={server_available}");
 
     let stdout = Arc::new(Mutex::new(tokio::io::stdout()));
 
@@ -313,15 +314,15 @@ async fn wait_for_stalled_host(
 
 async fn notify_container_server_gateway_port(
     registration: &crate::pod::types::RegisterClientRequest,
-) -> Result<()> {
+) -> Result<bool> {
     let server_port_path = std::path::Path::new(crate::port_file::SERVER_PORT_FILE);
     let Some(server_port) = crate::port_file::read_preferred(server_port_path)? else {
-        return Ok(());
+        return Ok(false);
     };
     let token_path = std::path::Path::new(crate::pod::server::TOKEN_FILE);
     let token = match std::fs::read_to_string(token_path) {
         Ok(token) => token,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => {
             let path = token_path.display();
             return Err(anyhow::Error::new(e).context(format!("reading token file {path}")));
@@ -347,7 +348,7 @@ async fn notify_container_server_gateway_port(
         .await
     {
         Ok(response) => response,
-        Err(e) if e.is_connect() => return Ok(()),
+        Err(e) if e.is_connect() => return Ok(false),
         Err(e) => {
             return Err(anyhow::anyhow!(
                 "notifying container server at {server_url}: {e}"
@@ -356,7 +357,7 @@ async fn notify_container_server_gateway_port(
     };
 
     if response.status().is_success() {
-        return Ok(());
+        return Ok(true);
     }
 
     let status = response.status();
@@ -372,10 +373,15 @@ async fn notify_container_server_gateway_port(
 pub struct TunnelHandle {
     alive: Arc<AtomicBool>,
     target_container: String,
+    server_available: bool,
     _cancel_tx: tokio::sync::watch::Sender<bool>,
 }
 
 impl TunnelHandle {
+    pub fn server_was_available(&self) -> bool {
+        self.server_available
+    }
+
     /// Whether the mux task is still running.  Returns false once the
     /// WebSocket/pipe to the pod breaks or the task is cancelled.
     pub fn is_alive(&self) -> bool {
@@ -654,7 +660,7 @@ async fn start_tunnel_inner(
 
     // Wait for the "tunnel listening on port N" readiness line on stderr.
     let mut stderr_buf = Vec::new();
-    let mut ready = false;
+    let mut server_available = None;
     let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(10);
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -683,11 +689,23 @@ async fn start_tunnel_inner(
                     return Err(SetupRejected(message.trim().to_string()).into());
                 }
                 if line.starts_with("tunnel listening on port ") {
-                    ready = true;
+                    let (_, available) = line
+                        .trim_end()
+                        .rsplit_once(" server_available=")
+                        .context("tunnel readiness has no pod server status")?;
+                    server_available = Some(match available {
+                        "true" => true,
+                        "false" => false,
+                        _ => {
+                            return Err(anyhow::anyhow!(
+                                "invalid pod server status in tunnel readiness"
+                            ))
+                        }
+                    });
                     break;
                 }
             }
-            if ready {
+            if server_available.is_some() {
                 break;
             }
         }
@@ -725,6 +743,7 @@ async fn start_tunnel_inner(
     Ok(TunnelHandle {
         alive,
         target_container: container.to_string(),
+        server_available: server_available.context("tunnel did not report pod server status")?,
         _cancel_tx: cancel_tx,
     })
 }

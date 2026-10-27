@@ -20,3 +20,6 @@ creator disconnects, Compose snapshots, and warm-path discovery counts.
 Keep registered client names when a machine hostname changes. Reject
 another checkout with the same name and explain how clientName resolves
 the collision without replacing an existing registration.
+
+Recover an interrupted restart after a client name is rejected, using
+the existing tunnel handshake to detect a missing pod server.
