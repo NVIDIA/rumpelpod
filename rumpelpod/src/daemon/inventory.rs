@@ -28,14 +28,12 @@ impl DaemonServer {
     pub(super) fn cleanup_local_pod_refs(&self, repo: &Path, name: &PodName) -> Result<()> {
         let record = db::get_pod(&self.db.lock().unwrap(), repo, &name.0)?;
         if let Some(record) = record {
-            if record.protocol == db::PodProtocol::Legacy {
-                crate::pod_metadata::clean_owned_refs(
-                    repo,
-                    &name.0,
-                    &super::creation::id(&record.token),
-                    || super::cleanup_pod_refs(repo, name),
-                )?;
-            } else if record.manifest.is_empty() {
+            let host: Host = serde_json::from_str(&record.host)?;
+            if record.protocol == db::PodProtocol::MultiClient
+                && record.manifest.is_empty()
+                && matches!(host, Host::Kubernetes { .. })
+            {
+                // Kubernetes creation does not yet claim the ref namespace.
                 super::cleanup_pod_refs(repo, name)?;
             } else {
                 crate::pod_metadata::clean_owned_refs(

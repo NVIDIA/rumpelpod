@@ -44,3 +44,7 @@ Preserve committed, staged, and working content in a durable recreation
 checkpoint before removing the original pod. Keep recovery data after
 failures. Restore fork and recreation state before publishing the pod as
 ready so another client cannot edit an unfinished workspace.
+
+Record checkout identity before engine creation so cancellation can
+verify the binding even when the backend reply has not arrived. Never
+remove cached refs that an unfinished creation does not own.

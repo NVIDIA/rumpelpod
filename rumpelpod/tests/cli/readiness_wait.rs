@@ -584,6 +584,18 @@ fn startup_task_delete_removes_container_created_before_cancelled_reply() {
     let daemon = TestDaemon::start(&home);
     fs::write(repo.path().join(".rumpelpod.json"), &executor.json).unwrap();
     write_test_devcontainer(&repo, "", "");
+    // This creation has not delivered refs. Cancellation must preserve work
+    // already cached under the name before the request began.
+    let cached = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(repo.path())
+        .success()
+        .unwrap();
+    Command::new("git")
+        .args(["update-ref", "refs/rumpelpod/cancel-create", "HEAD"])
+        .current_dir(repo.path())
+        .success()
+        .unwrap();
     let mut launch = TestProcess::spawn(pod_command(&repo, &daemon).args([
         "enter",
         "--create",
@@ -611,6 +623,12 @@ fn startup_task_delete_removes_container_created_before_cancelled_reply() {
     );
     launch.failure(RECOVERY_TIMEOUT, "cancelled create must fail its launch");
     assert_process_exited(parent);
+    let preserved = Command::new("git")
+        .args(["rev-parse", "refs/rumpelpod/cancel-create"])
+        .current_dir(repo.path())
+        .success()
+        .unwrap();
+    assert_eq!(preserved, cached);
     let output = TestProcess::spawn(Command::new("docker").args([
         "ps",
         "-aq",

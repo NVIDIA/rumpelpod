@@ -3761,12 +3761,16 @@ impl DaemonServer {
             db::PodProtocol::Legacy => raw_devcontainer_json.to_string(),
             db::PodProtocol::MultiClient => serde_json::to_string(&stored)?,
         };
-        // Create pod record in database and persist token.
+        // Cancellation can arrive before the backend replies, so the initial
+        // record must already identify the checkout authorized to delete it.
+        let checkout_id = self.client_id(repo_path)?;
+        let store_id = crate::pod_metadata::ref_store_id(repo_path)?;
         let local_env_json = serialize_local_env(local_env_vars);
         let pod_id = {
-            let conn = self.db.lock().unwrap();
-            db::create_pod_with_compose_protocol(
-                &conn,
+            let mut conn = self.db.lock().unwrap();
+            let transaction = conn.transaction()?;
+            let pod_id = db::create_pod_with_compose_protocol(
+                &transaction,
                 repo_path,
                 &pod_name.0,
                 docker_host,
@@ -3777,7 +3781,13 @@ impl DaemonServer {
                 "",
                 &local_env_json,
                 protocol,
-            )?
+            )?;
+            transaction.execute(
+                "UPDATE pods SET checkout_id = ?, store_id = ? WHERE id = ?",
+                rusqlite::params![checkout_id, store_id, i64::from(pod_id)],
+            )?;
+            transaction.commit()?;
+            pod_id
         };
 
         self.emit_status_changed(repo_path.as_ref(), &pod_name.0);
@@ -4723,13 +4733,17 @@ impl DaemonServer {
             db::PodProtocol::Legacy => raw_devcontainer_json.clone(),
             db::PodProtocol::MultiClient => serde_json::to_string(&stored_devcontainer)?,
         };
+        // Cancellation can arrive before the backend replies, so the initial
+        // record must already identify the checkout authorized to delete it.
+        let checkout_id = self.client_id(&repo_path)?;
+        let store_id = crate::pod_metadata::ref_store_id(&repo_path)?;
         let manifest = match protocol {
             db::PodProtocol::Legacy => None,
             db::PodProtocol::MultiClient => Some(crate::pod_metadata::Manifest {
                 schema: 1,
                 initialized: false,
                 git_initialized: false,
-                creator_client: self.client_id(&repo_path)?,
+                creator_client: checkout_id.clone(),
                 repo_name: crate::pod_metadata::repo_name(&repo_path)?,
                 pod_name: pod_name.0.clone(),
                 instance: creation::id(&token),
@@ -4762,9 +4776,10 @@ impl DaemonServer {
         };
         let local_env_json = serialize_local_env(&local_env_vars);
         let pod_id = {
-            let conn = self.db.lock().unwrap();
-            db::create_pod_with_compose_protocol(
-                &conn,
+            let mut conn = self.db.lock().unwrap();
+            let transaction = conn.transaction()?;
+            let pod_id = db::create_pod_with_compose_protocol(
+                &transaction,
                 &repo_path,
                 &pod_name.0,
                 &docker_host,
@@ -4778,7 +4793,13 @@ impl DaemonServer {
                     .unwrap_or(""),
                 &local_env_json,
                 protocol,
-            )?
+            )?;
+            transaction.execute(
+                "UPDATE pods SET checkout_id = ?, store_id = ? WHERE id = ?",
+                rusqlite::params![checkout_id, store_id, i64::from(pod_id)],
+            )?;
+            transaction.commit()?;
+            pod_id
         };
 
         self.emit_status_changed(repo_path.as_ref(), &pod_name.0);
