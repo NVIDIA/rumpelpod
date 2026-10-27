@@ -54,11 +54,11 @@ fn compose_multi_client_uses_creation_snapshot_after_import() {
     let b_daemon = TestDaemon::start(&b_home);
     write_compose_devcontainer(&a, r#"["sleep", "infinity"]"#, "", "", "");
     let name = a.path().file_name().unwrap().to_str().unwrap();
-    for (repo, client_name) in [(&a, "laptop"), (&b, "desktop")] {
+    for repo in [&a, &b] {
         fs::write(
             repo.path().join(".rumpelpod.json"),
             serde_json::to_vec(&serde_json::json!({
-                "repoName": name, "clientName": client_name,
+                "repoName": name,
             }))
             .unwrap(),
         )

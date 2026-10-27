@@ -22,6 +22,7 @@
 //! upload new LFS objects.
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -85,6 +86,8 @@ struct PodInfo {
     submodule_git_dirs: Vec<(String, PathBuf)>,
     /// Name of the pod (used for access control in hooks).
     pod_name: String,
+    instance: Option<String>,
+    source_access: bool,
 }
 
 enum SshAgentBackend {
@@ -217,8 +220,10 @@ impl SharedGitServerState {
         drop(conn);
 
         let repo_path = PathBuf::from(&record.repo_path);
+        let mut instance = None;
         if !record.manifest.is_empty() {
             let manifest: crate::pod_metadata::Manifest = serde_json::from_str(&record.manifest)?;
+            instance = Some(manifest.instance.clone());
             if !crate::pod_metadata::owns_refs(&repo_path, &record.name, &manifest.instance)? {
                 return Ok(None);
             }
@@ -230,7 +235,15 @@ impl SharedGitServerState {
             })?;
         let submodule_git_dirs = crate::gateway::resolve_submodule_git_dirs(&repo_path);
 
+        let source_access = token
+            == if record.git_token.is_empty() {
+                &record.token
+            } else {
+                &record.git_token
+            };
         Ok(Some(PodInfo {
+            instance,
+            source_access,
             repo_path,
             git_dir,
             submodule_git_dirs,
@@ -345,6 +358,14 @@ fn build_router(
 ) -> Router {
     let mut router = Router::new()
         .route(
+            "/delivery/rumpelpod.git/info/lfs/objects/batch",
+            post(lfs_batch_handler),
+        )
+        .route(
+            "/delivery/rumpelpod.git/lfs/objects/{oid}",
+            get(lfs_download_handler).put(lfs_upload_handler),
+        )
+        .route(
             "/rumpelpod.git/info/lfs/objects/batch",
             post(lfs_batch_handler),
         )
@@ -436,7 +457,22 @@ fn authenticate(
     };
 
     match state.get_pod_info(token) {
-        Ok(Some(info)) => Ok((info, token.to_string())),
+        Ok(Some(mut info)) => {
+            let path = req.uri().path().replace("/delivery/", "/");
+            let Some(directory) = resolve_git_dir_for_request(&path, &info) else {
+                return Err(Box::new(StatusCode::NOT_FOUND.into_response()));
+            };
+            // LFS uses the common object store even when HEAD belongs to a
+            // linked worktree. Git HTTP itself still serves the private gitdir.
+            info.git_dir = match git2::Repository::open(&directory) {
+                Ok(repository) => repository.commondir().to_path_buf(),
+                Err(error) => {
+                    warn!("Cannot resolve LFS object store: {error}");
+                    return Err(Box::new(StatusCode::INTERNAL_SERVER_ERROR.into_response()));
+                }
+            };
+            Ok((info, token.to_string()))
+        }
         Ok(None) => Err(Box::new(StatusCode::UNAUTHORIZED.into_response())),
         Err(error) => {
             warn!("Failed to load pod information: {error:#}");
@@ -499,6 +535,12 @@ async fn lfs_batch_handler(
         .to_string();
 
     let auth_value = format!("Bearer {token}");
+    let lfs_base = req
+        .uri()
+        .path()
+        .strip_suffix("/info/lfs/objects/batch")
+        .expect("LFS batch route")
+        .to_string();
 
     let body_bytes = match axum::body::to_bytes(req.into_body(), 1024 * 1024).await {
         Ok(b) => b,
@@ -510,6 +552,9 @@ async fn lfs_batch_handler(
         Err(_) => return StatusCode::BAD_REQUEST.into_response(),
     };
 
+    if !info.source_access && batch_req.operation != "upload" {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let mut response_objects = Vec::new();
 
     for obj in &batch_req.objects {
@@ -528,7 +573,7 @@ async fn lfs_batch_handler(
                         "download".to_string(),
                         LfsAction {
                             href: format!(
-                                "http://{}/rumpelpod.git/lfs/objects/{}",
+                                "http://{}{lfs_base}/lfs/objects/{}",
                                 host_header, obj.oid
                             ),
                             header: Some(headers),
@@ -570,7 +615,7 @@ async fn lfs_batch_handler(
                         "upload".to_string(),
                         LfsAction {
                             href: format!(
-                                "http://{}/rumpelpod.git/lfs/objects/{}",
+                                "http://{}{lfs_base}/lfs/objects/{}",
                                 host_header, obj.oid
                             ),
                             header: Some(headers),
@@ -622,6 +667,9 @@ async fn lfs_download_handler(
         Err(resp) => return *resp,
     };
 
+    if !info.source_access {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let file_path = match lfs_object_path(&info.git_dir, &oid) {
         Some(path) => path,
         None => return StatusCode::BAD_REQUEST.into_response(),
@@ -683,8 +731,20 @@ async fn lfs_upload_handler(
         }
     }
 
-    match tokio::fs::write(&obj_path, &body_bytes).await {
-        Ok(_) => StatusCode::OK.into_response(),
+    let write = tokio::task::spawn_blocking(move || -> Result<()> {
+        let parent = obj_path.parent().context("LFS object has no directory")?;
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        file.write_all(&body_bytes)?;
+        file.persist(&obj_path)?;
+        Ok(())
+    })
+    .await;
+    match write {
+        Ok(Ok(())) => StatusCode::OK.into_response(),
+        Ok(Err(e)) => {
+            warn!("Failed to store LFS object {oid}: {e:#}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
         Err(e) => {
             warn!("Failed to write LFS object {oid}: {e}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -694,6 +754,20 @@ async fn lfs_upload_handler(
 
 /// Handle an incoming request by validating the bearer token and dispatching to git-http-backend.
 async fn handle_request(State(state): State<SharedGitServerState>, req: Request<Body>) -> Response {
+    if req.uri().path().ends_with("/info/lfs/objects/batch") {
+        if req.method() != axum::http::Method::POST {
+            return StatusCode::METHOD_NOT_ALLOWED.into_response();
+        }
+        return lfs_batch_handler(State(state), req).await;
+    }
+    if let Some((_, oid)) = req.uri().path().rsplit_once("/lfs/objects/") {
+        let oid = oid.to_string();
+        return match *req.method() {
+            axum::http::Method::GET => lfs_download_handler(State(state), AxumPath(oid), req).await,
+            axum::http::Method::PUT => lfs_upload_handler(State(state), AxumPath(oid), req).await,
+            _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+        };
+    }
     // Extract bearer token from Authorization header
     let auth_header = req
         .headers()
@@ -726,7 +800,20 @@ async fn handle_request(State(state): State<SharedGitServerState>, req: Request<
     // determines whether this targets the main repo or a submodule:
     //   /rumpelpod.git/...                          -> main repo
     //   /submodules/<displaypath>/rumpelpod.git/... -> submodule
-    let uri_path = req.uri().path();
+    let delivery = !info.source_access;
+    if delivery
+        && !(req.uri().path().ends_with("/git-receive-pack")
+            || (req.uri().path().ends_with("/info/refs")
+                && req.uri().query() == Some("service=git-receive-pack")))
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            "This checkout only receives pod branches.",
+        )
+            .into_response();
+    }
+    let normalized_path = req.uri().path().replace("/delivery/", "/");
+    let uri_path = normalized_path.as_str();
     let Some(served_git_dir) = resolve_git_dir_for_request(uri_path, &info) else {
         return (
             StatusCode::NOT_FOUND,
@@ -777,7 +864,21 @@ async fn handle_request(State(state): State<SharedGitServerState>, req: Request<
     }
     let req = Request::from_parts(parts, body);
 
-    let cgi_config = CgiConfig::new(git_http_backend_path())
+    let executable = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(error) => {
+            warn!("Cannot locate Git backend wrapper: {error}");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    let cgi_config = CgiConfig::new(executable.to_string_lossy())
+        .args(vec!["git-hook".into(), "host-backend".into()])
+        .env("RUMPELPOD_GIT_BACKEND", git_http_backend_path())
+        .env("RUMPELPOD_REF_REPO", info.repo_path.to_string_lossy())
+        .env(
+            "RUMPELPOD_REF_INSTANCE",
+            info.instance.as_deref().unwrap_or(""),
+        )
         .env("GIT_PROJECT_ROOT", project_root.to_string_lossy())
         .env("GIT_HTTP_EXPORT_ALL", "")
         .env(POD_NAME_ENV, &info.pod_name)
@@ -785,9 +886,15 @@ async fn handle_request(State(state): State<SharedGitServerState>, req: Request<
             crate::daemon::SOCKET_PATH_ENV,
             daemon_socket.to_string_lossy(),
         )
-        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_COUNT", if delivery { "4" } else { "1" })
         .env("GIT_CONFIG_KEY_0", "http.receivepack")
         .env("GIT_CONFIG_VALUE_0", "true")
+        .env("GIT_CONFIG_KEY_1", "receive.hideRefs")
+        .env("GIT_CONFIG_VALUE_1", "refs/")
+        .env("GIT_CONFIG_KEY_2", "receive.hideRefs")
+        .env("GIT_CONFIG_VALUE_2", "!refs/rumpelpod/")
+        .env("GIT_CONFIG_KEY_3", "transfer.hideRefs")
+        .env("GIT_CONFIG_VALUE_3", "HEAD")
         .script_name("");
 
     let mut cgi_service = CgiService::with_config(cgi_config);
@@ -861,6 +968,9 @@ async fn ssh_agent_handler(
         }
     };
 
+    if !info.source_access {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let ssh_agent = match load_json_config(&info.repo_path) {
         Ok(config) => match config.ssh_agent.ambient {
             true => SshAgentBackend::Ambient,

@@ -30,7 +30,7 @@
 //! A pre-receive hook on the host repo restricts pod writes:
 //! - A pod identified by POD_NAME can only push to `refs/rumpelpod/*@<pod>`
 //!   and `refs/rumpelpod/<pod>` (primary shortcut).
-//! - Reading (fetch) is unrestricted.
+//! - Source credentials allow fetches. Delivery credentials cannot fetch.
 //!
 //! The pod name is determined server-side by the git HTTP server based on
 //! the bearer token.  The server sets `POD_NAME` which hooks can trust.
@@ -218,7 +218,11 @@ pub fn install_host_hooks(repo_path: &Path) -> Result<()> {
     let rumpel_exe = crate::devcontainer::shell_escape(&rumpel_exe);
     let escaped_repo_path = crate::devcontainer::shell_escape(&repo_path.to_string_lossy());
 
-    let hooks_dir = repo_path.join(".git").join("hooks");
+    let common = Command::new("git")
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .current_dir(repo_path)
+        .success()?;
+    let hooks_dir = PathBuf::from(String::from_utf8(common)?.trim()).join("hooks");
 
     let pre_receive_block =
         format!("{HOST_PRE_RECEIVE_COMMENT}\nexec {rumpel_exe} git-hook host-pre-receive \"$@\"\n");

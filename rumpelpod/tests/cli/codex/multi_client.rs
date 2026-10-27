@@ -25,11 +25,10 @@ fn multi_client_codex_preserves_pod_credentials() {
     setup_controlled_home(&b_home);
     let b_daemon = TestDaemon::start_with_local_llm_clis(&b_home);
     let namespace = a.path().file_name().unwrap().to_str().unwrap();
-    for (repo, client) in [(&a, "laptop"), (&b, "desktop")] {
+    for repo in [&a, &b] {
         fs::write(
             repo.path().join(".rumpelpod.json"),
-            serde_json::to_vec(&serde_json::json!({"repoName": namespace, "clientName": client}))
-                .unwrap(),
+            serde_json::to_vec(&serde_json::json!({"repoName": namespace})).unwrap(),
         )
         .unwrap();
     }

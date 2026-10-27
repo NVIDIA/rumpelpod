@@ -1,25 +1,21 @@
-Let checkouts use pods without a creator database
+Use pods across checkouts with one Git source
 
 Identify pods by repository name on the selected container engine so
 checkouts at different paths can reach the same workspace. Persist
-creation metadata with each pod so reconnect uses its original settings.
+creation metadata so reconnect uses the original settings and agent
+state. Keep connected commands and cached listing free of discovery
+requests. Discover explicitly with list --sync or after a create
+conflict.
 
-Keep connected commands and cached listing free of discovery requests.
-Use list --sync for explicit discovery and import an existing pod after
-a creation name conflict so the next command can connect.
+Keep one checkout as the source of host branches and SSH credentials.
+Allow explicit Git takeover while every attached checkout automatically
+receives pod branches. Persistent checkout IDs avoid hostname
+collisions. Restrict delivery credentials to pod refs and LFS uploads.
+Isolate source snapshots so an older fetch cannot overwrite the selected
+owner's view. Deliver immutable branch snapshots so concurrent commits
+cannot skip LFS uploads. Reconcile submodules and recipients
+independently on reconnect.
 
-Give clients independent Git routes and hostname-qualified refs. Sync
-pod branches to connected checkouts while keeping host tied to an
-explicitly selected primary client, without overwriting agent state.
-
-Keep lifecycle recovery and agent initialization owned by the pod.
-Preserve default-host upstreams across forks and reconcile deleted
-branches when selecting a primary client. Cover concurrent clients,
-creator disconnects, Compose snapshots, and warm-path discovery counts.
-
-Keep registered client names when a machine hostname changes. Reject
-another checkout with the same name and explain how clientName resolves
-the collision without replacing an existing registration.
-
-Recover an interrupted restart after a client name is rejected, using
-the existing tunnel handshake to detect a missing pod server.
+Hold ref ownership through Git backend completion to prevent stale
+pushes from racing pod replacement. Preserve ownership across worktrees
+and refresh per-instance port state when a replacement is imported.

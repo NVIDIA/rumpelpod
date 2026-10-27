@@ -169,7 +169,13 @@ pub fn run_container_server(
         crate::port_file::read_required(tunnel_port_path).expect("reading tunnel port file");
     let primary_route = crate::pod_clients::primary_route().expect("reading primary client route");
     let (tunnel_base_url, git_token) = match primary_route {
-        Some(route) => (route.base_url, route.client.token),
+        Some(route) => (
+            route.base_url,
+            route
+                .client
+                .source_token
+                .expect("source credential missing"),
+        ),
         None => (format!("http://127.0.0.1:{tunnel_port}"), token.clone()),
     };
 
@@ -242,7 +248,7 @@ pub fn run_container_server(
         .route("/git/push", post(git_push_handler))
         .route("/gateway/refresh", post(gateway_refresh_handler))
         .route("/clients", post(register_client_handler))
-        .route("/clients/primary", post(make_primary_handler))
+        .route("/clients/git-source", post(take_over_git_handler))
         .route("/creation/complete", post(complete_creation_handler))
         .route("/state", get(state_handler))
         .route(
@@ -675,9 +681,9 @@ async fn complete_creation_handler(
     ok_json(serde_json::json!({}))
 }
 
-async fn make_primary_handler(
+async fn take_over_git_handler(
     State(state): State<PodServerState>,
-    Json(request): Json<PrimaryClientRequest>,
+    Json(request): Json<TakeOverGitRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     let repo = state
         .repo_path
@@ -686,15 +692,20 @@ async fn make_primary_handler(
         .clone()
         .ok_or_else(|| err_json(anyhow::anyhow!("workspace unavailable")))?;
     let pod = state.pod_name.clone();
+    let mut relay = state.ssh_relay.lock().await;
     let route = tokio::task::spawn_blocking(move || {
-        crate::pod_clients::make_primary(&repo, &pod, &request.id)
+        crate::pod_clients::take_over_git(&repo, &pod, &request.id, &request.source_token)
     })
     .await
     .expect("primary selection task panicked")
     .map_err(err_json)?;
-    *state.ssh_relay.lock().await = Some(SshRelayConfig {
+    *relay = Some(SshRelayConfig {
         url: route.base_url,
-        token: route.client.token,
+        token: route
+            .client
+            .source_token
+            .context("source credential missing")
+            .map_err(err_json)?,
     });
     ok_json(serde_json::json!({}))
 }
@@ -718,6 +729,7 @@ async fn register_client_handler(
         .ok_or_else(|| err_json(anyhow::anyhow!("pod workspace not ready")))?;
     let pod = state.pod_name.clone();
     let registration = request.clone();
+    let mut relay = state.ssh_relay.lock().await;
     let primary = tokio::task::spawn_blocking(move || {
         crate::pod_clients::register(&repo, &pod, &registration)
     })
@@ -725,12 +737,20 @@ async fn register_client_handler(
     .expect("client registration task panicked")
     .map_err(err_json)?;
     if primary {
-        let mut relay = state.ssh_relay.lock().await;
+        let route = crate::pod_clients::primary_route()
+            .map_err(err_json)?
+            .context("Git source route missing")
+            .map_err(err_json)?;
         *relay = Some(SshRelayConfig {
-            url: request.base_url,
-            token: request.client.token,
+            url: route.base_url,
+            token: route
+                .client
+                .source_token
+                .context("source credential missing")
+                .map_err(err_json)?,
         });
     }
+    drop(relay);
     queue_recover_push(state);
     ok_json(serde_json::json!({}))
 }
@@ -856,7 +876,7 @@ fn sse_event(event_type: &str, data: &str) -> String {
 /// Synchronize each attached checkout independently so an unavailable client
 /// does not prevent other destinations from receiving pod branches.
 fn recover_push(repo_path: &Path, pod_name: &str) -> Result<()> {
-    crate::pod_clients::sync(repo_path, pod_name, None)
+    crate::pod_clients::sync_workspace(repo_path, pod_name, None)
 }
 
 fn queue_recover_push(state: PodServerState) {
@@ -1428,7 +1448,7 @@ async fn git_push_handler(
         .transpose()
         .map_err(|error| err_json(error.into()))?;
     tokio::task::spawn_blocking(move || {
-        crate::pod_clients::sync(&repo_path, &pod_name, client_id.as_deref())
+        crate::pod_clients::sync_workspace(&repo_path, &pod_name, client_id.as_deref())
     })
     .await
     .expect("git push task panicked")

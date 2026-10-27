@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use nix::fcntl::{fcntl, FcntlArg, FdFlag};
 use std::io::BufRead;
+use std::os::unix::process::CommandExt as UnixCommandExt;
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
@@ -95,7 +97,7 @@ pub fn reference_transaction(cmd: &ReferenceTransactionCommand) -> Result<()> {
         .success()?;
     let pod = String::from_utf8(pod)?;
     if let Err(error) = crate::pod_clients::sync(Path::new("."), pod.trim(), None) {
-        log::debug!("pod commit sync failed: {error:#}");
+        eprintln!("Pod commit delivery failed:\n{error:#}");
     }
     Ok(())
 }
@@ -196,7 +198,8 @@ pub fn host_post_receive(repo_path: &Path) -> Result<()> {
     let pod_name = std::env::var("POD_NAME").context("POD_NAME is not set")?;
     let socket_path = daemon::socket_path()?;
     let client = DaemonClient::new_unix_with_timeout(&socket_path, Some(Duration::from_secs(2)));
-    client.notify_pod_review_changed(repo_path, &pod_name)
+    let served = std::env::var_os("RUMPELPOD_REF_REPO").map(std::path::PathBuf::from);
+    client.notify_pod_review_changed(served.as_deref().unwrap_or(repo_path), &pod_name)
 }
 
 fn check_push_access(refname: &str, pod_name: Option<&str>) -> Result<()> {
@@ -225,4 +228,29 @@ fn check_push_access(refname: &str, pod_name: Option<&str>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Hold instance ownership in the backend process, including when an HTTP
+/// client disconnects before receive-pack has finished updating refs.
+pub fn host_backend() -> Result<u8> {
+    let instance = std::env::var("RUMPELPOD_REF_INSTANCE")?;
+    let repo = std::env::var("RUMPELPOD_REF_REPO")?;
+    let pod = std::env::var("POD_NAME")?;
+    let _guard = if instance.is_empty() {
+        None
+    } else {
+        Some(crate::pod_metadata::lock_owned_refs(
+            Path::new(&repo),
+            &pod,
+            &instance,
+        )?)
+    };
+    if let Some(guard) = &_guard {
+        // The lease belongs to the backend and its descendants, including
+        // receive-pack if its HTTP parent exits before the ref update.
+        fcntl(&**guard, FcntlArg::F_SETFD(FdFlag::empty()))?;
+    }
+    Err(Command::new(std::env::var("RUMPELPOD_GIT_BACKEND")?)
+        .exec()
+        .into())
 }

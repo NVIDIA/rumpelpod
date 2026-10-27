@@ -20,6 +20,8 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use crate::image::OutputLine;
+use crate::CommandExt;
+
 use anyhow::{Context, Result};
 use git2::Repository;
 use listenfd::ListenFd;
@@ -1014,11 +1016,11 @@ fn validate_bind_mount_ownership(devcontainer: &DevContainer) -> Result<()> {
 ///
 /// Removes all refs matching `refs/rumpelpod/*@<pod_name>` and the primary
 /// shortcut `refs/rumpelpod/<pod_name>`.
-fn cleanup_pod_refs_in_git_dir(git_dir: &Path, pod_name: &PodName) {
+fn cleanup_pod_refs_in_git_dir(git_dir: &Path, pod_name: &PodName) -> Result<()> {
     let pod = &pod_name.0;
     let git_dir_arg = git_dir.to_string_lossy();
     let pattern = format!("refs/rumpelpod/*@{pod}");
-    if let Ok(output) = Command::new("git")
+    let output = Command::new("git")
         .args([
             "--git-dir",
             &git_dir_arg,
@@ -1026,41 +1028,33 @@ fn cleanup_pod_refs_in_git_dir(git_dir: &Path, pod_name: &PodName) {
             "--format=%(refname)",
             &pattern,
         ])
-        .output()
-    {
-        if output.status.success() {
-            let refs = String::from_utf8_lossy(&output.stdout);
-            for ref_name in refs.lines().filter(|s| !s.is_empty()) {
-                let _ = Command::new("git")
-                    .args(["--git-dir", &git_dir_arg, "update-ref", "-d", ref_name])
-                    .output();
-            }
-        }
+        .success()?;
+    for reference in String::from_utf8(output)?.lines() {
+        Command::new("git")
+            .args(["--git-dir", &git_dir_arg, "update-ref", "-d", reference])
+            .success()?;
     }
-
-    // Remove the primary shortcut ref.
-    let alias_ref = format!("refs/rumpelpod/{pod}");
-    let _ = Command::new("git")
-        .args(["--git-dir", &git_dir_arg, "update-ref", "-d", &alias_ref])
-        .output();
+    Command::new("git")
+        .args([
+            "--git-dir",
+            &git_dir_arg,
+            "update-ref",
+            "-d",
+            &format!("refs/rumpelpod/{pod}"),
+        ])
+        .success()?;
+    Ok(())
 }
 
-/// Clean up refs for a deleted pod.
-///
-/// Cleans up the repo .git dir and all submodule git dirs.
-fn cleanup_pod_refs(repo_path: &Path, pod_name: &PodName) {
-    let git_dir = repo_path.join(".git");
-    cleanup_pod_refs_in_git_dir(&git_dir, pod_name);
-
-    // Also clean up refs in each submodule git dir.
+fn cleanup_pod_refs(repo_path: &Path, pod_name: &PodName) -> Result<()> {
+    cleanup_pod_refs_in_git_dir(&gateway::resolve_git_dir(repo_path)?, pod_name)?;
     for sub in gateway::detect_submodules(repo_path) {
-        let sub_workdir = repo_path.join(&sub.displaypath);
-        if let Ok(sub_git_dir) = gateway::resolve_git_dir(&sub_workdir) {
-            if sub_git_dir.exists() {
-                cleanup_pod_refs_in_git_dir(&sub_git_dir, pod_name);
-            }
+        let path = repo_path.join(&sub.displaypath);
+        if path.join(".git").exists() {
+            cleanup_pod_refs_in_git_dir(&gateway::resolve_git_dir(&path)?, pod_name)?;
         }
     }
+    Ok(())
 }
 
 /// Parsed docker run arguments extracted from devcontainer.json `runArgs`.
@@ -3026,7 +3020,7 @@ impl DaemonServer {
     ) -> ReconnectPodResult {
         if record.container_id.is_empty() && !matches!(docker_host, Host::Kubernetes { .. }) {
             return ReconnectPodResult::Unavailable(anyhow::anyhow!(
-                "pod creation did not record a container identity; delete or recreate the pod"
+                "pod creation did not record a container identity. Delete or recreate the pod"
             ));
         }
         if let Err(error) = self
@@ -3199,7 +3193,7 @@ impl DaemonServer {
     fn validate_connect_status(pod_name: &str, status: db::PodStatus) -> Result<()> {
         match status {
             db::PodStatus::Ready | db::PodStatus::Error => Ok(()),
-            db::PodStatus::Initializing => Err(anyhow::anyhow!("pod '{pod_name}' is still initializing; refresh with list --sync after creation finishes")),
+            db::PodStatus::Initializing => Err(anyhow::anyhow!("pod '{pod_name}' is still initializing. Refresh with list --sync after creation finishes")),
             db::PodStatus::Stopping => Err(anyhow::anyhow!("pod '{pod_name}' is stopping")),
             db::PodStatus::Deleting => Err(anyhow::anyhow!("pod '{pod_name}' is being deleted")),
             db::PodStatus::DeleteFailed => {
@@ -4622,7 +4616,7 @@ impl DaemonServer {
             schema: 1,
             initialized: false,
             git_initialized: false,
-            primary_client: self.client_id(&repo_path)?,
+            creator_client: self.client_id(&repo_path)?,
             repo_name: crate::pod_metadata::repo_name(&repo_path)?,
             pod_name: pod_name.0.clone(),
             instance: creation::id(&token),
@@ -4758,7 +4752,12 @@ impl DaemonServer {
                     .await?
             };
             intent.confirmed()?;
-            self.save_pod_metadata(pod_id, &agent_container, &manifest, &token)?;
+            self.save_pod_metadata(
+                pod_id,
+                &agent_container,
+                &manifest,
+                &crate::pod_metadata::source_token(&repo_path, &manifest.instance)?,
+            )?;
             self.container_ids.lock().unwrap().ids.insert(
                 (repo_path.clone(), pod_name.0.clone()),
                 agent_container.clone(),
@@ -4829,7 +4828,12 @@ impl DaemonServer {
             if let Some(anchor) = anchor_id {
                 executor.write_manifest(&anchor, &ready_manifest).await?;
             }
-            self.save_pod_metadata(pod_id, backend_container, &ready_manifest, &token)?;
+            self.save_pod_metadata(
+                pod_id,
+                backend_container,
+                &ready_manifest,
+                &crate::pod_metadata::source_token(&repo_path, &ready_manifest.instance)?,
+            )?;
             Ok((container_id, container_url_inner))
         };
 
@@ -4865,20 +4869,21 @@ impl DaemonServer {
                 })?
             }
             Err(e) if e.downcast_ref::<crate::executor::NameConflict>().is_some() => {
+                creation::forget(&repo_path, &pod_name.0)?;
                 let imported = self
                     .import_pod(&repo_path, &docker_host, exec_pod_id.as_str(), &pod_name.0)
                     .await;
                 match imported {
                     Ok(()) => {
                         return Err(anyhow::anyhow!(
-                        "pod '{}' already exists and was imported; retry the command to connect",
+                        "pod '{}' already exists and was imported. Retry the command to connect",
                         pod_name.0
                     ))
                     }
                     Err(error) => {
                         db::delete_pod(&self.db.lock().unwrap(), &repo_path, &pod_name.0)?;
                         creation::forget(&repo_path, &pod_name.0)?;
-                        return Err(error.context("pod name already exists, but importing it failed; run rumpel list --sync"));
+                        return Err(error.context("pod name already exists, but importing it failed. Run rumpel list --sync"));
                     }
                 }
             }
@@ -6047,7 +6052,7 @@ impl Daemon for DaemonServer {
             )
         {
             return Err(anyhow::anyhow!(
-                "pod creation has not recorded a container identity; use delete to cancel creation"
+                "pod creation has not recorded a container identity. Use delete to cancel creation"
             ));
         }
         // Reject k8s pods up-front so the error names this command's
@@ -6569,7 +6574,13 @@ impl Daemon for DaemonServer {
         let compose_project = self.compose_project_from_record(&pod_record, &host)?;
         let agent_container = match compose_project.as_ref() {
             Some(project) => project.one_service_container(&pod_record.agent_service)?,
-            None => exec_pod_id.as_str().to_string(),
+            None => {
+                if pod_record.container_id.is_empty() {
+                    exec_pod_id.as_str().to_string()
+                } else {
+                    pod_record.container_id.clone()
+                }
+            }
         };
         if let Some(project) = compose_project.as_ref() {
             project.inject_rumpel_into_sidecars(&pod_record.agent_service)?;
@@ -6674,7 +6685,7 @@ impl Daemon for DaemonServer {
         block_on(handle).map_err(startup_join_error)?
     }
 
-    fn make_primary(&self, request: ConnectPodRequest) -> Result<()> {
+    fn take_over_git(&self, request: ConnectPodRequest) -> Result<()> {
         self.connect_pod(request.clone())?;
         let connection = self
             .connections
@@ -6683,7 +6694,18 @@ impl Daemon for DaemonServer {
         let endpoint = connection.endpoint().context("pod endpoint unavailable")?;
         let client =
             PodClient::new_with_timeout(&endpoint.url, &endpoint.token, Duration::from_secs(30))?;
-        block_on(client.make_primary(&self.client_id(&request.repo_path)?))
+        let record = db::get_pod(
+            &self.db.lock().unwrap(),
+            &request.repo_path,
+            &request.pod_name,
+        )?
+        .context("pod is not known locally")?;
+        let source_token = if record.git_token.is_empty() {
+            record.token
+        } else {
+            record.git_token
+        };
+        block_on(client.take_over_git(&self.client_id(&request.repo_path)?, source_token))
     }
 
     fn inspect_pod(&self, request: ConnectPodRequest) -> Result<serde_json::Value> {
@@ -6692,7 +6714,7 @@ impl Daemon for DaemonServer {
             &request.repo_path,
             &request.pod_name,
         )?
-        .context("pod is not known locally; use list --sync to discover it")?;
+        .context("pod is not known locally. Use list --sync to discover it")?;
         self.validate_pod_scope(&record, &request.repo_path, request.client_context.host)?;
         if record.manifest.is_empty() {
             return Err(anyhow::anyhow!("this pod has no creation manifest"));

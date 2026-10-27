@@ -389,11 +389,16 @@ impl PodClient {
         response.json().await.context("parsing /state response")
     }
 
-    /// POST /git/push -- push every local branch to the rumpelpod
-    /// remote, so a fresh fork can fetch them via `host`.
-    pub async fn make_primary(&self, id: &str) -> Result<()> {
+    /// Select a source without changing the set of delivery recipients.
+    pub async fn take_over_git(&self, id: &str, source_token: String) -> Result<()> {
         let _: serde_json::Value = self
-            .post("/clients/primary", &PrimaryClientRequest { id: id.into() })
+            .post(
+                "/clients/git-source",
+                &TakeOverGitRequest {
+                    id: id.into(),
+                    source_token,
+                },
+            )
             .await?;
         Ok(())
     }

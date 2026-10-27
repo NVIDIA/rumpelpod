@@ -44,7 +44,7 @@ mod merge;
 mod pi;
 mod pod;
 mod pod_clients;
-mod pod_metadata;
+pub mod pod_metadata;
 mod port_file;
 mod ports;
 mod prepared_image;
@@ -243,6 +243,9 @@ pub fn run() -> Result<u8> {
         Command::GitHook(ref sub) => match sub {
             GitHookSubcommand::ReferenceTransaction(ref cmd) => {
                 hook::reference_transaction(cmd)?;
+            }
+            GitHookSubcommand::HostBackend => {
+                return hook::host_backend();
             }
             GitHookSubcommand::HostPreReceive => {
                 hook::host_pre_receive()?;

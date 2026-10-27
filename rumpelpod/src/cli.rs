@@ -132,7 +132,7 @@ pub struct Cli {
 
 #[derive(Args, Debug)]
 pub struct ListCommand {
-    /// Select the container host; --sync connects to it when needed.
+    /// Select the container host. With --sync, connect when needed.
     #[arg(long)]
     pub host: Option<String>,
     /// Refresh live pod state before printing.
@@ -570,9 +570,9 @@ pub struct RecreateCommand {
 
 #[derive(Args)]
 pub struct ConnectCommand {
-    /// Use this checkout for the pod's default host remote and SSH agent.
+    /// Make this checkout the pod's Git source and SSH agent source.
     #[arg(long)]
-    pub make_primary: bool,
+    pub take_over_git: bool,
     /// Name of the pod to connect
     #[arg(value_parser = validate_pod_name, add = PodNameCompleter::candidates())]
     pub name: String,
@@ -924,6 +924,9 @@ pub enum GitHookSubcommand {
 
     /// Handle git pre-receive hook events (host repo)
     HostPreReceive,
+
+    #[command(hide = true)]
+    HostBackend,
 
     /// Notify the daemon after host repository refs were updated
     HostPostReceive(HostPostReceiveCommand),

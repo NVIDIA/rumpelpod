@@ -18,8 +18,8 @@ pub fn connect(cmd: &ConnectCommand) -> Result<()> {
         repo_path,
         client_context: ClientContext::current(),
     };
-    if cmd.make_primary {
-        client.make_primary(request)
+    if cmd.take_over_git {
+        client.take_over_git(request)
     } else {
         client.connect_pod(request)
     }

@@ -131,6 +131,7 @@ const SCHEMA_SQL: &str = indoc! {"
         agent_processing INTEGER NOT NULL DEFAULT 0,
         token TEXT NOT NULL,
         git_token TEXT NOT NULL DEFAULT '',
+        delivery_token TEXT NOT NULL DEFAULT '',
         container_id TEXT NOT NULL DEFAULT '',
         manifest TEXT NOT NULL DEFAULT '',
         repo_name TEXT NOT NULL DEFAULT '',
@@ -178,6 +179,7 @@ const PRE_ACTIVITY_MIGRATION_SQL: &str = indoc! {"
     ALTER TABLE pods
         ADD COLUMN agent_processing INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE pods ADD COLUMN git_token TEXT NOT NULL DEFAULT '';
+    ALTER TABLE pods ADD COLUMN delivery_token TEXT NOT NULL DEFAULT '';
     ALTER TABLE pods ADD COLUMN container_id TEXT NOT NULL DEFAULT '';
     ALTER TABLE pods ADD COLUMN manifest TEXT NOT NULL DEFAULT '';
     ALTER TABLE pods ADD COLUMN repo_name TEXT NOT NULL DEFAULT '';
@@ -193,6 +195,7 @@ const PRE_COMPOSE_MIGRATION_SQL: &str = indoc! {"
     ALTER TABLE pods
         ADD COLUMN agent_processing INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE pods ADD COLUMN git_token TEXT NOT NULL DEFAULT '';
+    ALTER TABLE pods ADD COLUMN delivery_token TEXT NOT NULL DEFAULT '';
     ALTER TABLE pods ADD COLUMN container_id TEXT NOT NULL DEFAULT '';
     ALTER TABLE pods ADD COLUMN manifest TEXT NOT NULL DEFAULT '';
     ALTER TABLE pods ADD COLUMN repo_name TEXT NOT NULL DEFAULT '';
@@ -373,8 +376,8 @@ pub fn create_pod_with_compose(
     conn.execute(
         "INSERT INTO pods
             (repo_path, name, host, status, token, image, devcontainer_json,
-             agent_service, compose_config, local_env, created_at, updated_at, repo_name)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             agent_service, compose_config, local_env, created_at, updated_at, repo_name, delivery_token)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         rusqlite::params![
             repo_path_str,
             name,
@@ -389,6 +392,7 @@ pub fn create_pod_with_compose(
             now,
             now,
             crate::pod_metadata::repo_name(repo_path)?,
+            crate::pod_metadata::delivery_token(token),
         ],
     )
     .context("failed to insert pod")?;
@@ -487,7 +491,7 @@ pub fn get_pod_by_token(conn: &Connection, token: &str) -> Result<Option<PodReco
     let mut stmt = conn
         .prepare(
             "SELECT id, repo_path, name, host, status, token, image, devcontainer_json, agent_service, compose_config, local_env, created_at, updated_at, agent_processing, git_token, container_id, manifest, repo_name
-             FROM pods WHERE git_token = ?1 OR (git_token = '' AND token = ?1)",
+             FROM pods WHERE git_token = ?1 OR delivery_token = ?1 OR (git_token = '' AND token = ?1)",
         )
         .context("failed to prepare query")?;
 

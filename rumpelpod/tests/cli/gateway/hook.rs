@@ -52,28 +52,28 @@ fn commit(repo: &TestRepo) -> Output {
 }
 
 #[test]
-fn gateway_hook_connection_refused_is_quiet() {
+fn gateway_hook_connection_refused_reports_delivery_failure() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     drop(listener);
     let repo = hook_repo(&format!("http://{address}/repo.git"));
     let output = commit(&repo);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.is_empty(), "{stderr}");
+    assert!(stderr.contains("Pod commit delivery failed:"), "{stderr}");
 }
 
 #[test]
-fn gateway_hook_repository_errors_are_quiet() {
+fn gateway_hook_repository_errors_report_delivery_failure() {
     let missing = tempfile::tempdir().unwrap();
     let remote = missing.path().join("missing.git");
     let repo = hook_repo(remote.to_str().unwrap());
     let output = commit(&repo);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.is_empty(), "{stderr}");
+    assert!(stderr.contains("Pod commit delivery failed:"), "{stderr}");
 }
 
 #[test]
-fn gateway_hook_lfs_new_branch_offline_is_quiet() {
+fn gateway_hook_lfs_new_branch_offline_reports_delivery_failure() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     drop(listener);
@@ -97,7 +97,7 @@ fn gateway_hook_lfs_new_branch_offline_is_quiet() {
         .unwrap();
     let output = commit(&repo);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.is_empty(), "{stderr}");
+    assert!(stderr.contains("Pod commit delivery failed:"), "{stderr}");
 
     let output = Command::new("git")
         .args(["-c", "lfs.transfer.maxretries=0", "branch", "offline-lfs"])
@@ -107,13 +107,13 @@ fn gateway_hook_lfs_new_branch_offline_is_quiet() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
     assert!(
-        stderr.is_empty(),
-        "offline LFS push should be quiet: {stderr}"
+        stderr.contains("Pod commit delivery failed:"),
+        "offline LFS push should be reported: {stderr}"
     );
 }
 
 #[test]
-fn gateway_hook_offline_deletion_is_quiet() {
+fn gateway_hook_offline_deletion_reports_delivery_failure() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     drop(listener);
@@ -130,11 +130,11 @@ fn gateway_hook_offline_deletion_is_quiet() {
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
-    assert!(stderr.is_empty(), "{stderr}");
+    assert!(stderr.contains("Pod commit delivery failed:"), "{stderr}");
 }
 
 #[test]
-fn gateway_hook_rejected_push_is_quiet_until_explicit_push() {
+fn gateway_hook_rejected_push_reports_delivery_failure() {
     let remote = tempfile::tempdir().unwrap();
     Command::new("git")
         .args(["init", "--bare"])
@@ -155,7 +155,7 @@ fn gateway_hook_rejected_push_is_quiet_until_explicit_push() {
     let repo = hook_repo(remote.path().to_str().unwrap());
     let output = commit(&repo);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.is_empty(), "{stderr}");
+    assert!(stderr.contains("Pod commit delivery failed:"), "{stderr}");
 
     let output = Command::new("git")
         .args(["push", "rumpelpod", "test"])

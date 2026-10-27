@@ -250,144 +250,70 @@ shared credentials is an explicit action, not a side effect of attaching.
 
 ## Git and SSH with several clients
 
-Each registered client has its own reverse tunnel and loopback listener.
-Git HTTP requests use a checkout-specific token, while pod API requests use
-the pod's token. This keeps routing unambiguous even when one daemon serves
-two bindings to the same pod.
+Each checkout has a persistent ID in its private Git directory and a separate
+reverse tunnel. Hostnames do not identify clients or name Git refs. There is
+no `clientName` setting. The pod API token identifies the shared pod while
+checkout credentials identify a specific Git route.
 
-Default each client's readable name to its short machine hostname. Add a
-`clientName` override to `.rumpelpod.json` for two checkouts on the same machine
-or machines with the same hostname:
+The creator initially owns the Git source. Inside the pod, `host` fetches that
+checkout's branches and `rumpelpod` fetches its view of other pods. The default
+SSH agent also comes from that checkout. Secondary clients can use the pod and
+receive its branches without exposing their own branches. An unavailable owner
+causes a source fetch to fail. There is no fallback to another checkout.
 
-```json
-{
-  "repoName": "widget",
-  "clientName": "thinkpad-work",
-  "host": "ssh://build-machine"
-}
-```
+`rumpel connect POD --take-over-git` explicitly selects the invoking checkout
+as the new source. Ordinary registration, reconnect, delivery, and merge do not
+transfer ownership. The former owner stays a delivery recipient. Ownership is
+stored in the pod's Git configuration and overrides the creator recorded in the
+creation manifest.
 
-`host` still selects the Docker host; `clientName` names the invoking checkout.
-Keep a generated persistent checkout ID in local state, outside tracked config,
-so a reconnect can be distinguished from a different checkout claiming the same
-name. A name collision fails with instructions to set `clientName`; it never
-replaces an existing registration. Validate names for use in Git remote names
-and ref suffixes, rejecting ambiguous separators such as `@` and `/`. Existing
-registrations retain their names automatically when the hostname changes.
-The persistent checkout ID distinguishes that reconnect from a different
-checkout with the same hostname. An explicit conflicting `clientName` is
-rejected. Registration renaming is not part of this change.
+Takeover fetches a fresh snapshot and prepares every repository configuration
+before publishing the new source. A config lock conflict leaves the old source
+intact. Errors during publication restore the previous configs and aliases.
+Rollback errors are reported explicitly.
+The snapshot has a unique internal namespace under `refs/rumpelpod-source/`.
+The `host` URL, fetch refspec, owner ID, and snapshot ID are published together
+using Git's configuration lock. Conventional `refs/remotes/host/*` aliases
+refer to the selected snapshot. The alias list is persisted so branch deletion
+and file to directory transitions can be reconciled. Branches containing `@`
+retain their ordinary names.
 
-Use the existing `<branch>@<source>` convention for fetched client branches:
+Each source selection uses a new snapshot ID, even when returning to the same
+checkout. An older fetch finishes in its original snapshot. Its hook checks the
+current selection before refreshing aliases, so it cannot overwrite the new
+owner's view. Host upstreams continue to mean the current owner through fork
+and restart. There are no named client source remotes.
 
-| Git remote | Fetched ref shorthand for its main branch |
-| --- | --- |
-| `host@thinkpad` | `host/main@thinkpad` |
-| `host@macbook` | `host/main@macbook` |
-| `host` | `host/main`, from the selected primary client |
+Client registration and takeover are serialized in the pod. Route generations
+reject stale reconnects. The default SSH route follows the same source change.
+Git operations retain the route they started with or fail if that route is
+lost. Takeover does not redirect an operation already in progress.
 
-For example, `host@thinkpad` uses the fetch refspec
-`+refs/heads/*:refs/host/*@thinkpad`. Register each client's HEAD similarly
-as `host/HEAD@thinkpad`. Each remote reaches one checkout; no Git server needs
-to combine object stores or advertise a union of clients' branches. Preserve
-the existing `rumpelpod/<branch>@<pod>` naming for pod branches.
+Every registered checkout has a private delivery remote. Its credentials allow
+receive-pack and LFS upload, but not upload-pack, LFS download, or SSH agent
+access. Receive-pack hides checkout heads and advertises the pod ref namespace.
+The host hook permits changes only to that pod's refs. Source credentials are
+provided on creation or explicit takeover and are not installed for secondary
+checkouts. This separates automatic delivery from source access.
 
-Pinned remotes such as `host@thinkpad` fetch into `refs/host/*@thinkpad`.
-The default `host` remote fetches into `refs/host-default/*@thinkpad` when
-ThinkPad is selected. Distinct destinations let Git infer whether an upstream
-tracks the default client or an explicitly pinned client. The conventional
-`refs/remotes/host/*` refs are symbolic aliases to the default tracking refs,
-so `host/main` keeps working. Each remote retains its own fetched snapshot;
-ordinary fetches do not copy saved hook values over another remote's refs.
-`git fetch --prune host` can prune only that client's default tracking refs;
-it cannot remove MacBook's refs.
-Rumpel's reference-transaction hook refreshes the aliases when the primary's
-qualified refs change. Persist the alias names so dangling refs can be removed
-when a branch is deleted or replaced by a nested branch such as `feature/topic`.
+Automatic delivery reconciles the complete pod branch set on commit, attachment,
+and reconnect, including deletions. Repositories and recipients sync independently.
+Each delivery captures immutable branch tips before preparing LFS objects, and
+pushes that same snapshot. A lock for each pod repository and destination Git store orders commit
+delivery with reconnect catch-up. Linked worktrees share this lock when their
+destination refs share a common Git directory. Independent clones stay parallel. Each recipient has its own tracking refs
+and LFS evidence. Acknowledgement from one checkout says nothing about another.
+Failures identify the destination and leave commits usable. Reconnection retries
+missed work. Local branches and working files in recipients remain untouched.
+Commands such as merge request synchronization to their invoking checkout when
+they need it. There is no separate fetch command to maintain secondary clients.
 
-Custom qualified refs need explicit enumeration in rumpel's ref views; ordinary
-`git branch -r` shows the default host aliases. Registration must not overwrite
-user-defined remotes. Branch names containing `@` use their qualified names,
-such as `host/topic@work@thinkpad`; do not create ambiguous default aliases for
-them.
-
-The creator starts as the primary client. `git fetch host main` fetches that
-client's main branch. Explicit `git fetch host@macbook` maintains MacBook's
-qualified refs regardless of which client is primary. Attachment never changes
-the primary. If its route is offline or the requested branch is missing, fail
-clearly rather than choosing another client's same-named branch.
-
-`rumpel connect <pod> --make-primary` fetches the invoking checkout's qualified
-remote before taking the client-state lock. Under that lock, revalidate the
-route, atomically replace the default remote URL and fetch mappings using Git's
-configuration lock, persist the primary identity in the same configuration,
-reconcile the selected client's complete fetched snapshot into the default
-namespace (including deletions), and rebuild the default aliases. Do not fetch while holding the client-state
-lock: the fetch hook acquires it to refresh aliases.
-
-An in-flight old fetch retains its old client's destination namespace. Its
-completion cannot overwrite the new primary's qualified refs, and the alias
-hook checks the currently selected primary before changing aliases. This needs
-no custom network transport or additional remote check. Preserve the distinction
-between an upstream configured through `host` and one explicitly pinned through
-`host@thinkpad` when taking fork snapshots.
-
-Give each checkout binding a persistent client ID and its own Git route token.
-Use a fresh session generation on reconnect, so an old disconnect cannot remove
-a newer route. Register the client ID, tunnel address, and route token with the
-pod during cold attachment. Each reverse tunnel owns its own port/discovery
-record. Separate the shared pod API token from tokens that authorize access to
-one client's Git checkout; change Git HTTP routing accordingly.
-
-Each client's loopback Git listener lives in its tunnel server. Attaching B
-adds its qualified remote without changing A's remote or taking A's listening
-port. Persist the bootstrap registration before repository setup needs Git.
-Serialize server bootstrap with a pod-local process lock so two cold clients
-cannot start competing servers or setup jobs.
-
-Synchronization policy:
-
-- The creator starts as the primary client. `host` fetches and the default SSH
-  agent use that client's route. Attaching another client does not change the
-  primary or merge the clients' host branches.
-- Automatic pod-branch synchronization sends changes to every registered,
-  connected checkout, using the existing restricted `refs/rumpelpod/*`
-  namespaces. A failure on A does not prevent synchronization to B. Track and
-  report failures per client, retry on route recovery, and catch up a newly
-  attached client. Never overwrite either checkout's working tree or normal
-  branches. The pod remains the source of its own branch history.
-- Keep synchronization acknowledgements and remote-tracking refs per client;
-  A receiving a commit cannot mark B synchronized. Catch-up reconciles the
-  complete pod-owned ref set, including branches deleted while a client was
-  offline, without touching another pod's refs.
-- Pin each complete Git operation, including advertisement and subsequent
-  upload-pack/receive-pack exchanges, to one route generation. A primary change
-  affects new operations; loss of the selected route fails the current one.
-  Never retry a partially completed receive-pack against another client.
-  Fanout requires separate Git pushes per destination, including LFS/submodule
-  handling; it cannot duplicate a negotiated Git HTTP byte stream to arbitrary
-  repositories.
-- When the primary is offline, the pod and B's agents remain usable and B still
-  receives commits. `host` fetch and default SSH forwarding report that the
-  primary is unavailable. `rumpel connect <pod> --make-primary`
-  explicitly selects the invoking checkout; do not silently switch branch or
-  credential sources on disconnect. The pod owns the selected primary and
-  updates Git configuration and the default SSH tunnel together.
-- Operations such as merge, review, and fork that need refs on the invoking
-  checkout explicitly synchronize to that binding and wait for that result.
-  Offline clients do not block an operation on B. Shared `rumpelpod` fetches
-  use the primary's view; there is no implicit union of divergent checkouts.
-
-Persist registrations and the primary ID, but treat tunnel addresses and sockets
-as live session state. On pod restart, registrations are offline until clients
-reattach. Reestablishing a route queues catch-up without changing the primary.
-Keep synchronization status separate from execution connectivity, so A being
-offline does not mark B's otherwise usable connection broken. Stale registrations
-retain their names; explicit registration removal is a possible follow-up.
-
-This supports simultaneous attachment, including after A disconnects. It does
-not isolate concurrent edits in a shared workspace or create separate identities
-for agents sharing one home directory. Use distinct pods for that isolation.
+A local Git ref ownership record binds a pod name to an engine, repository
+namespace, and immutable instance. The Git HTTP backend holds the corresponding
+lock through receive-pack and its hooks. Deletion and replacement acquire that
+same lock, so a request admitted for an old instance cannot update a replacement's
+refs. The lock lives in the backend process, so a disconnected HTTP consumer
+does not release it before the Git operation finishes.
 
 ## Creation races and lifecycle operations
 
@@ -453,7 +379,7 @@ Implement in this order, with integration tests at each step:
    `exec_connection`, and existing agent fast paths. Add list host selection and
    ensure explicit sync connects even without any local pod records.
 4. Cover stop, delete, fork, recreate, and Compose reservations, and expose
-   inspection and primary-client selection. Update user documentation to explain
+   inspection and Git source takeover. Update user documentation to explain
    namespace collisions and Git routing.
 
 The main integration fixture uses two separate checkouts named alike, two homes
@@ -485,13 +411,12 @@ Required cases include:
 - A and B attach simultaneously, keep distinct tunnels, and synchronize refs to
   the intended checkout. Primary loss and explicit transfer have the specified
   Git/SSH behavior. Reconnecting an old session cannot unregister its replacement.
-- Hostname defaults and `clientName` overrides produce distinct qualified refs.
-  A different checkout cannot claim an existing client's name. `git fetch host
-  main` keeps selecting the creator until an explicit primary change; switching
-  removes stale unqualified refs without affecting qualified refs. Cover a
-  switch during an active fetch, fetch/prune from the default and qualified
-  remotes, and branches containing `@` before and after registration. Verify
-  that an old fetch cannot overwrite aliases after a primary switch.
+- Duplicate hostnames and hostname changes do not affect identity. Secondary
+  credentials cannot fetch heads or download LFS objects. `git fetch host main`
+  keeps selecting the creator until explicit takeover. Takeover removes stale
+  host aliases, including branch to directory transitions. Old fetch completion
+  cannot overwrite the current aliases. An old owner reconnect cannot reclaim
+  ownership. Test delivery, deletion catch-up, LFS, submodules, and worktrees.
 - Two creators collide safely; incomplete metadata is never adopted as ready;
   a stale delete cannot remove a newly recreated instance. Exercise both plain
   containers and Compose anchors, including failed cleanup.

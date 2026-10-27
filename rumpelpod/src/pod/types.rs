@@ -20,8 +20,9 @@ pub struct RegisterClientRequest {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-pub struct PrimaryClientRequest {
+pub struct TakeOverGitRequest {
     pub id: String,
+    pub source_token: String,
 }
 
 use crate::git::{GitIdentity, GitRemote};

@@ -25,11 +25,10 @@ fn multi_client_claude_preserves_credentials_and_session() {
     setup_controlled_home(&b_home);
     let b_daemon = TestDaemon::start(&b_home);
     let namespace = a.path().file_name().unwrap().to_str().unwrap();
-    for (repo, client) in [(&a, "laptop"), (&b, "desktop")] {
+    for repo in [&a, &b] {
         fs::write(
             repo.path().join(".rumpelpod.json"),
-            serde_json::to_vec(&serde_json::json!({"repoName": namespace, "clientName": client}))
-                .unwrap(),
+            serde_json::to_vec(&serde_json::json!({"repoName": namespace})).unwrap(),
         )
         .unwrap();
     }

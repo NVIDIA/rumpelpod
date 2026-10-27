@@ -11,7 +11,6 @@ use nix::fcntl::{Flock, FlockArg};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::config::load_json_config;
 use crate::daemon::protocol::PodName;
 use crate::devcontainer::DevContainer;
 use crate::executor::PodId;
@@ -24,8 +23,9 @@ pub const MANIFEST_PATH: &str = "/opt/rumpelpod/manifest.json";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientRoute {
     pub id: String,
-    pub name: String,
-    pub name_from_hostname: bool,
+    pub store_id: String,
+    pub submodule_stores: HashMap<String, String>,
+    pub source_token: Option<String>,
     pub token: String,
     pub primary: bool,
     pub generation: u64,
@@ -34,11 +34,21 @@ pub struct ClientRoute {
 #[derive(Serialize, Deserialize)]
 pub struct ClientIdentity {
     pub id: String,
+    pub secret: String,
     pub generation: u64,
 }
 
 pub fn client_identity(repo: &Path, advance: bool) -> Result<ClientIdentity> {
     let directory = crate::gateway::resolve_git_dir(repo)?;
+    identity_in(&directory, advance)
+}
+
+pub fn ref_store_id(repo: &Path) -> Result<String> {
+    let repository = git2::Repository::open(repo)?;
+    Ok(identity_in(repository.commondir(), false)?.id)
+}
+
+fn identity_in(directory: &Path, advance: bool) -> Result<ClientIdentity> {
     let path = directory.join("rumpelpod-client.json");
     let file = OpenOptions::new()
         .create(true)
@@ -51,6 +61,7 @@ pub fn client_identity(repo: &Path, advance: bool) -> Result<ClientIdentity> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => (
             ClientIdentity {
                 id: crate::git_http_server::SharedGitServerState::generate_token(),
+                secret: crate::git_http_server::SharedGitServerState::generate_token(),
                 generation: 0,
             },
             true,
@@ -67,7 +78,7 @@ pub fn client_identity(repo: &Path, advance: bool) -> Result<ClientIdentity> {
             .context("client generation exhausted")?;
     }
     if advance || created {
-        let mut file = tempfile::NamedTempFile::new_in(&directory)?;
+        let mut file = tempfile::NamedTempFile::new_in(directory)?;
         file.write_all(&serde_json::to_vec(&identity)?)?;
         file.as_file().sync_all()?;
         file.persist(&path)?;
@@ -80,26 +91,17 @@ pub fn host_head_ref(token: &str) -> String {
     format!("refs/rumpelpod-host-head/{hash}")
 }
 
-pub fn client_name(path: &Path) -> Result<(String, bool)> {
-    let configured = load_json_config(path)?.client_name;
-    let name_from_hostname = configured.is_none();
-    let name = match configured {
-        Some(name) => name,
-        None => nix::unistd::gethostname()?
-            .into_string()
-            .map_err(|_| anyhow::anyhow!("hostname is not UTF-8; set clientName"))?
-            .split('.')
-            .next()
-            .context("empty hostname")?
-            .to_string(),
-    };
-    if name.is_empty()
-        || name.contains(['@', '/'])
-        || !git2::Reference::is_valid_name(&format!("refs/host/{name}"))
-    {
-        return Err(anyhow::anyhow!("invalid clientName {name:?}"));
-    }
-    Ok((name, name_from_hostname))
+// Keep route credentials outside the disposable daemon database. A reconnect
+// after inventory reconstruction must still reach the same source checkout.
+pub fn source_token(repo: &Path, instance: &str) -> Result<String> {
+    let secret = client_identity(repo, false)?.secret;
+    Ok(hex::encode(Sha256::digest(format!(
+        "source:{secret}:{instance}"
+    ))))
+}
+
+pub fn delivery_token(source_token: &str) -> String {
+    hex::encode(Sha256::digest(format!("delivery:{source_token}")))
 }
 
 pub fn repo_name(path: &Path) -> Result<String> {
@@ -161,7 +163,7 @@ pub struct Manifest {
     pub compose_config: String,
     pub compose_project: String,
     pub compose_override: String,
-    pub primary_client: String,
+    pub creator_client: String,
 }
 
 pub fn mark_initialized() -> Result<()> {
@@ -219,7 +221,7 @@ pub fn claim_refs(repo: &Path, host: &crate::config::Host, manifest: &Manifest) 
             if owner.instance != manifest.instance
                 && (owner.repo_name != manifest.repo_name || owner.host != *host)
             {
-                return Err(anyhow::anyhow!("pod '{}' refs already belong to another repository namespace or host; choose another pod name or independent clone", manifest.pod_name));
+                return Err(anyhow::anyhow!("pod '{}' refs already belong to another repository namespace or host. Choose another pod name or independent clone", manifest.pod_name));
             }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -245,11 +247,30 @@ pub fn owns_refs(repo: &Path, pod: &str, instance: &str) -> Result<bool> {
     }
 }
 
+// The backend process retains this lease until receive-pack and all its hooks
+// exit. Deletion and replacement use the same lock, so neither can interleave
+// between authorization and the final ref transaction.
+pub fn lock_owned_refs(repo: &Path, pod: &str, instance: &str) -> Result<Flock<std::fs::File>> {
+    let path = ref_owner_path(repo, pod)?;
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path.with_extension("lock"))?;
+    let guard = Flock::lock(file, FlockArg::LockExclusive).map_err(|(_, error)| error)?;
+    if !owns_refs(repo, pod, instance)? {
+        return Err(anyhow::anyhow!(
+            "This pod instance no longer owns the checkout refs."
+        ));
+    }
+    Ok(guard)
+}
+
 pub fn clean_owned_refs(
     repo: &Path,
     pod: &str,
     instance: &str,
-    clean: impl FnOnce(),
+    clean: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     let path = ref_owner_path(repo, pod)?;
     let file = OpenOptions::new()
@@ -259,7 +280,7 @@ pub fn clean_owned_refs(
         .open(path.with_extension("lock"))?;
     let _lock = Flock::lock(file, FlockArg::LockExclusive).map_err(|(_, error)| error)?;
     if owns_refs(repo, pod, instance)? {
-        clean();
+        clean()?;
         fs::remove_file(path)?;
     }
     Ok(())

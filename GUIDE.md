@@ -351,20 +351,23 @@ normally. Entering an already connected pod adds no discovery request. Creation
 also skips an existence preflight: if Docker reports that the name is taken,
 rumpel imports the existing pod and asks you to retry the command.
 
-Each checkout initially uses its client machine's short hostname. An existing
-pod remembers that checkout's registered name if its hostname later changes.
-Set `clientName` when two checkouts would otherwise have the same name. Pod branches
-synchronize independently to every connected checkout, under the existing
-`rumpelpod/<branch>@<pod>` names, without changing checkout working trees.
+Every attached checkout automatically receives pod branches under the existing
+`rumpelpod/<branch>@<pod>` names. Attachment and reconnection catch up missed
+commits and branch deletions. Local branches and working files are untouched.
+Checkout identities are stored locally, so duplicate hostnames and hostname
+changes need no configuration.
 
-Inside a pod, fetch a specific client's branches with `git fetch host@thinkpad`
-and refer to them as `host/main@thinkpad`. Qualified refs live under `refs/host/`
-and can be listed with `git for-each-ref refs/host/`.
-The ordinary `host` remote initially points to the creating client.
-Connecting another client does not change it. Run
-`rumpel connect my-pod --make-primary` from a client to select it for `host`
-and the default SSH agent. If the primary client is offline, fetching from
-`host` fails rather than selecting another client's same-named branch.
+The creating checkout supplies the pod's `host` remote and SSH agent. Secondary
+checkouts receive pod commits without exposing their branches. `git fetch host
+main` always reads the current owner's `main`. If that owner is offline, the
+fetch fails. Other clients can still use the pod and receive its commits.
+
+Run `rumpel connect my-pod --take-over-git` to make the invoking checkout the
+source for `host`, the peer `rumpelpod` remote, and the default SSH agent.
+Takeover replaces the visible host branch snapshot, including deleted branches.
+The previous owner continues to receive pod commits. Reconnecting it does not
+reclaim ownership. Delivery failures are reported per checkout and retried on
+reconnection. A successful commit does not mean every checkout received it.
 
 The pod keeps its creation-time devcontainer configuration. Changes in either
 checkout do not change its workspace path, user, or lifecycle configuration;
@@ -507,22 +510,16 @@ Accepts `"localhost"` (the default) or `"ssh://[user@]host"`.
 The SSH target is passed to OpenSSH. Configure ports and other SSH-specific settings in `~/.ssh/config`.
 Mutually exclusive with `kubernetes`.
 
-### `repoName` and `clientName`
+### `repoName`
 
 ```json
-{
-  "repoName": "widget",
-  "clientName": "thinkpad-work"
-}
+{ "repoName": "widget" }
 ```
 
 `repoName` selects the pod namespace on the configured engine and defaults to
-the checkout directory name. Names compare exactly, including case.
-`clientName` identifies this checkout's Git source inside pods and defaults to
-the short machine hostname for the first registration. Existing pods retain
-that name after hostname changes or removal of the override. A different
-explicit name is rejected for an existing registration. Keep overrides local
-to the checkout. A different checkout cannot claim a registered client name.
+the checkout directory name. Names compare exactly, including case. Unrelated
+repos with the same name share this namespace. Use distinct names when those
+repos should have separate pods.
 
 ### `containerEngine`
 

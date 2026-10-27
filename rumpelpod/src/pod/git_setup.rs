@@ -335,7 +335,7 @@ fn configure_remotes(repo_path: &Path, remotes: &[GitRemote]) -> Result<()> {
 
     // Remove stale remotes that are not in the host list and not managed.
     for name in &existing {
-        if managed.contains(name) || name.starts_with("host@") || name.starts_with("rumpelpod@") {
+        if managed.contains(name) || name.starts_with("rumpelpod-client-") {
             continue;
         }
         if !remotes.iter().any(|remote| remote.name == *name) {
@@ -351,7 +351,7 @@ fn configure_remotes(repo_path: &Path, remotes: &[GitRemote]) -> Result<()> {
     for remote in remotes {
         let name = remote.name.as_str();
         let url = remote.url.as_str();
-        if managed.contains(&name) || name.starts_with("host@") || name.starts_with("rumpelpod@") {
+        if managed.contains(&name) || name.starts_with("rumpelpod-client-") {
             continue;
         }
         if existing.contains(&name) {
@@ -925,6 +925,10 @@ fn configure_submodule(
     let head_ref = crate::pod_metadata::host_head_ref(token);
     let sub_path = container_repo_path.join(&sub.displaypath);
     let displaypath = &sub.displaypath;
+    Command::new("git")
+        .args(["config", "rumpelpod.pod-name", pod_name])
+        .current_dir(&sub_path)
+        .success()?;
     let sub_url = format!("{base_url}/submodules/{displaypath}/rumpelpod.git");
     let push_refspec = format!("+refs/heads/*:refs/rumpelpod/*@{pod_name}");
 

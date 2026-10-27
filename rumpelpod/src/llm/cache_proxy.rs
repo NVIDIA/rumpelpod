@@ -210,11 +210,11 @@ fn extract_cache_fields(provider: &str, body: &[u8], fields: &[&str]) -> Vec<u8>
     serde_json::to_vec(&key_value).unwrap_or_else(|_| body.to_vec())
 }
 
-// Client hostnames are incidental to the injected Git status, just like the
+// Source snapshot IDs are incidental to the injected Git status, just like the
 // workspace path and date. Preserve the logical upstream branch in cache keys.
 fn normalize_grok_host_tracking(value: &mut serde_json::Value) {
     static UPSTREAM: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"(?m)^(## [^\r\n]*\.\.\.)host-default/([^\s]+)@[^@\s]+").unwrap()
+        regex::Regex::new(r"(?m)^(## [^\r\n]*\.\.\.)rumpelpod-source/[^/\s]+/([^\s]+)").unwrap()
     });
     let Some(messages) = value.get_mut("messages").and_then(|v| v.as_array_mut()) else {
         return;
@@ -739,9 +739,9 @@ mod tests {
 
     #[test]
     fn grok_host_tracking_normalization_preserves_user_text_and_branch_names() {
-        let mut value = serde_json::json!({"messages": [{"role": "user", "content": "<git_status>\n## test...host-default/feature@work@laptop\n</git_status>\nExplain host-default/main@laptop"}]});
+        let mut value = serde_json::json!({"messages": [{"role": "user", "content": "<git_status>\n## test...rumpelpod-source/snapshot/feature@work\n</git_status>\nExplain rumpelpod-source/snapshot/main"}]});
         normalize_grok_host_tracking(&mut value);
-        assert_eq!(value["messages"][0]["content"], "<git_status>\n## test...host/feature@work\n</git_status>\nExplain host-default/main@laptop");
+        assert_eq!(value["messages"][0]["content"], "<git_status>\n## test...host/feature@work\n</git_status>\nExplain rumpelpod-source/snapshot/main");
     }
 
     #[test]

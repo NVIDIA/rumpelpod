@@ -368,7 +368,7 @@ struct DeleteAllPodsResponse {
 pub enum PodListMode {
     /// Use local state without contacting the backend.
     Cached,
-    /// Refresh container status from every host.
+    /// Discover pods and refresh status on the selected host.
     Sync,
     /// Use only local state, even when a host has never been queried.
     Offline,
@@ -648,7 +648,7 @@ pub trait Daemon: Send + Sync + 'static {
     // POST /pod/connect
     // Probe the host and pod, restoring only failed or missing connections.
     fn connect_pod(&self, request: ConnectPodRequest) -> Result<()>;
-    fn make_primary(&self, request: ConnectPodRequest) -> Result<()>;
+    fn take_over_git(&self, request: ConnectPodRequest) -> Result<()>;
     fn inspect_pod(&self, request: ConnectPodRequest) -> Result<serde_json::Value>;
 
     // POST /pod/prepared-connection
@@ -1089,8 +1089,8 @@ impl Daemon for DaemonClient {
         let _: serde_json::Value = read_sse_result(response, "connecting to pod")?;
         Ok(())
     }
-    fn make_primary(&self, request: ConnectPodRequest) -> Result<()> {
-        let url = self.url.join("/pod/primary")?;
+    fn take_over_git(&self, request: ConnectPodRequest) -> Result<()> {
+        let url = self.url.join("/pod/git-source")?;
 
         let response = self
             .client
@@ -1856,7 +1856,7 @@ async fn connect_pod_handler<D: Daemon>(
     })
 }
 
-async fn make_primary_handler<D: Daemon>(
+async fn take_over_git_handler<D: Daemon>(
     State(daemon): State<Arc<D>>,
     Json(request): Json<ConnectPodRequest>,
 ) -> Response {
@@ -1864,7 +1864,7 @@ async fn make_primary_handler<D: Daemon>(
     streaming_result_response(
         format!("selecting primary for pod '{name}'..."),
         move || {
-            daemon.make_primary(request)?;
+            daemon.take_over_git(request)?;
             Ok(serde_json::Value::Null)
         },
     )
@@ -2155,7 +2155,7 @@ where
             get(list_ports_handler::<D>).post(add_forwarded_port_handler::<D>),
         )
         .route("/pod/connect", post(connect_pod_handler::<D>))
-        .route("/pod/primary", post(make_primary_handler::<D>))
+        .route("/pod/git-source", post(take_over_git_handler::<D>))
         .route("/pod/metadata", get(inspect_pod_handler::<D>))
         .route(
             "/pod/prepared-connection",

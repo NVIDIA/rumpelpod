@@ -11,7 +11,6 @@ use super::{db, DaemonServer};
 use crate::config::{ContainerEngine, Host};
 use crate::daemon::protocol::PodName;
 use crate::executor::PodBackendInfo;
-use crate::git_http_server::SharedGitServerState;
 use crate::pod_metadata::Manifest;
 
 pub(super) fn matches_host(selected: &Host, stored: &Host) -> bool {
@@ -30,7 +29,7 @@ impl DaemonServer {
         let record = db::get_pod(&self.db.lock().unwrap(), repo, &name.0)?;
         if let Some(record) = record {
             if record.manifest.is_empty() {
-                super::cleanup_pod_refs(repo, name);
+                super::cleanup_pod_refs(repo, name)?;
             } else {
                 crate::pod_metadata::clean_owned_refs(
                     repo,
@@ -64,12 +63,12 @@ impl DaemonServer {
         if let Some(selected) = host {
             let stored: Host = serde_json::from_str(&record.host)?;
             if !matches_host(&selected, &stored) {
-                return Err(anyhow::anyhow!("pod '{}' is bound to {stored}; the explicit host is {selected}. Choose another pod name for a different host", record.name));
+                return Err(anyhow::anyhow!("pod '{}' is bound to {stored}. The explicit host is {selected}. Choose another pod name for a different host", record.name));
             }
         }
         if !record.repo_name.is_empty() && record.repo_name != crate::pod_metadata::repo_name(repo)?
         {
-            return Err(anyhow::anyhow!("pod '{}' belongs to repository namespace '{}'; select that namespace or choose another pod name", record.name, record.repo_name));
+            return Err(anyhow::anyhow!("pod '{}' belongs to repository namespace '{}'. Select that namespace or choose another pod name", record.name, record.repo_name));
         }
         if !record.manifest.is_empty() {
             let manifest: Manifest = serde_json::from_str(&record.manifest)?;
@@ -95,18 +94,27 @@ impl DaemonServer {
             true
         } else {
             let manifest: Manifest = serde_json::from_str(&record.manifest)?;
-            manifest.primary_client == id
+            manifest.creator_client == id
         };
-        let (name, name_from_hostname) = crate::pod_metadata::client_name(repo)?;
+        let source_token = if record.git_token.is_empty() {
+            record.token
+        } else {
+            record.git_token
+        };
+        let store_id = crate::pod_metadata::ref_store_id(repo)?;
+        let submodule_stores = crate::gateway::detect_submodules(repo)
+            .into_iter()
+            .map(|sub| {
+                let store = crate::pod_metadata::ref_store_id(&repo.join(&sub.displaypath))?;
+                Ok((sub.displaypath, store))
+            })
+            .collect::<Result<HashMap<_, _>>>()?;
         Ok(crate::pod_metadata::ClientRoute {
             id,
-            name,
-            name_from_hostname,
-            token: if record.git_token.is_empty() {
-                record.token
-            } else {
-                record.git_token
-            },
+            store_id,
+            submodule_stores,
+            token: crate::pod_metadata::delivery_token(&source_token),
+            source_token: primary.then_some(source_token),
             primary,
             generation: identity.generation,
         })
@@ -124,11 +132,12 @@ impl DaemonServer {
         let host = serde_json::from_str(&record.host)?;
         crate::pod_metadata::claim_refs(Path::new(&record.repo_path), &host, manifest)?;
         self.db.lock().unwrap().execute(
-            "UPDATE pods SET manifest = ?, container_id = ?, git_token = ? WHERE id = ?",
+            "UPDATE pods SET manifest = ?, container_id = ?, git_token = ?, delivery_token = ? WHERE id = ?",
             rusqlite::params![
                 serde_json::to_string(manifest)?,
                 container,
                 git_token,
+                crate::pod_metadata::delivery_token(git_token),
                 i64::from(id)
             ],
         )?;
@@ -160,6 +169,13 @@ impl DaemonServer {
         manifest.validate(&repo_name, expected_name)?;
         let previous = db::get_pod(&self.db.lock().unwrap(), repo, &name.0)?;
         if let Some(previous) = previous.as_ref() {
+            let previous_host: Host = serde_json::from_str(&previous.host)?;
+            if previous_host != *host {
+                return Err(anyhow::anyhow!(
+                    "pod '{}' is already bound to a different host in this checkout",
+                    name.0
+                ));
+            }
             if !previous.repo_name.is_empty() && previous.repo_name != manifest.repo_name {
                 return Err(anyhow::anyhow!("pod name '{}' is already bound to another repository namespace in this checkout", name.0));
             }
@@ -212,14 +228,21 @@ impl DaemonServer {
                     &local_env,
                 )?,
             };
-            let git_token = SharedGitServerState::generate_token();
+            if replaced {
+                tx.execute(
+                    "DELETE FROM forwarded_ports WHERE pod_id = ?",
+                    [i64::from(id)],
+                )?;
+            }
+            let git_token = crate::pod_metadata::source_token(repo, &manifest.instance)?;
             tx.execute(
-                "UPDATE pods SET token = ?, git_token = ?, image = ?, devcontainer_json = ?,
+                "UPDATE pods SET token = ?, git_token = ?, delivery_token = ?, image = ?, devcontainer_json = ?,
              agent_service = ?, compose_config = ?, local_env = ?, manifest = ?,
              container_id = ?, created_at = ?, claude_config_copied = 0 WHERE id = ?",
                 rusqlite::params![
                     manifest.token,
                     git_token,
+                    crate::pod_metadata::delivery_token(&git_token),
                     manifest.image,
                     config,
                     manifest.agent_service,
