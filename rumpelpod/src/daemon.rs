@@ -26,7 +26,6 @@ use listenfd::ListenFd;
 use log::error;
 use rusqlite::Connection;
 use tokio::net::UnixListener;
-use tokio::signal::unix::{signal, SignalKind};
 
 use sha2::{Digest, Sha256};
 
@@ -6608,24 +6607,7 @@ pub fn run_daemon() -> Result<()> {
     // Acquire ownership before opening the database or removing the control
     // socket, so a duplicate daemon cannot disturb the running instance.
     let socket_dir = socket_dir::DaemonSocketDir::acquire(&socket)?;
-    let result = run_owned_daemon(&socket_dir, socket, inherited);
-    if let Err(error) = socket_dir.cleanup() {
-        if result.is_ok() {
-            return Err(error);
-        }
-        eprintln!("daemon socket cleanup: {error:#}");
-    }
-    result
-}
-
-fn run_owned_daemon(
-    socket_dir: &Arc<socket_dir::DaemonSocketDir>,
-    socket: PathBuf,
-    inherited: Option<std::os::unix::net::UnixListener>,
-) -> Result<()> {
     let _guard = crate::async_runtime::RUNTIME.enter();
-    let mut terminate = signal(SignalKind::terminate()).context("handling daemon SIGTERM")?;
-    let mut interrupt = signal(SignalKind::interrupt()).context("handling daemon SIGINT")?;
 
     // Initialize database
     let db_path = db::db_path()?;
@@ -6716,15 +6698,7 @@ fn run_owned_daemon(
 
     let extra_routes = crate::codex::daemon_routes(daemon.clone())
         .merge(crate::exec::daemon_routes(daemon.clone()));
-    // Long-lived WebSockets and event streams must not keep shutdown waiting
-    // indefinitely. The process exits after the owned socket paths are removed.
-    block_on(async {
-        tokio::select! {
-            result = protocol::serve_daemon(daemon, listener, extra_routes) => result,
-            _ = terminate.recv() => Ok(()),
-            _ = interrupt.recv() => Ok(()),
-        }
-    })
+    protocol::serve_daemon(daemon, listener, extra_routes);
 }
 
 #[cfg(test)]

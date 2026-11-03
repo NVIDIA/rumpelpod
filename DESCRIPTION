@@ -10,10 +10,10 @@ cleanup.
 Scope proxy sockets to a hash of the daemon control socket path. Hold a
 private ownership lock outside the socket tree so concurrent daemons and
 integration tests cannot clean each other's live sockets. Reclaim crash
-leftovers only after acquiring the lock, and remove sockets on SIGTERM
-and SIGINT without waiting for long-lived client connections to drain.
+leftovers only after acquiring the lock. Use normal process termination
+and reclaim any remaining sockets on the next daemon startup.
 Keep the lock file stable across restarts. Bound canonical socket paths
 for macOS and reject untrusted ownership paths before cleanup.
 
 Use the inherited listener identity under socket activation, preserving
-the service manager-owned control socket during shutdown.
+the service manager-owned control socket across daemon restarts.

@@ -528,7 +528,9 @@ pub(crate) async fn run_codex_proxy(
         });
     }
     drop(listener);
-    drop(directory);
+    if let Err(error) = directory.close() {
+        eprintln!("Codex proxy socket cleanup: {error}");
+    }
 }
 
 async fn proxy_connection(

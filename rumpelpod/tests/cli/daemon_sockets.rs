@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -88,9 +88,10 @@ fn wait_for_listener(process: &mut TestProcess, socket: &Path) {
 
 fn stop(process: &mut TestProcess, signal: Signal) {
     kill(Pid::from_raw(process.child.id() as i32), signal).expect("signal daemon");
-    process.success(
-        Duration::from_secs(5),
-        "daemon shutdown must finish despite open connections",
+    process.failure(Duration::from_secs(5), "daemon must terminate on signal");
+    assert_eq!(
+        process.child.try_wait().unwrap().unwrap().signal(),
+        Some(signal as i32)
     );
 }
 
@@ -145,11 +146,15 @@ fn daemon_sockets_isolate_coexisting_daemons_and_lock_endpoint() {
 
     let _open_client = UnixStream::connect(&first_socket).unwrap();
     stop(&mut first, Signal::SIGTERM);
-    assert!(!first_namespace.join("sockets").try_exists().unwrap());
+    assert!(first_proxy.try_exists().unwrap());
+    let mut restarted = spawn(&first_home, &first_socket);
+    wait_for_listener(&mut restarted, &first_socket);
+    assert!(!first_proxy.try_exists().unwrap());
     assert!(second_proxy.try_exists().unwrap());
     assert!(UnixStream::connect(&second_socket).is_ok());
+    stop(&mut restarted, Signal::SIGTERM);
     stop(&mut second, Signal::SIGINT);
-    assert!(!second_namespace.join("sockets").try_exists().unwrap());
+    assert!(second_proxy.try_exists().unwrap());
     assert!(first_namespace.join("owner.lock").try_exists().unwrap());
     fs::remove_dir_all(first_namespace).unwrap();
     fs::remove_dir_all(second_namespace).unwrap();
@@ -189,7 +194,7 @@ fn daemon_sockets_restart_reclaims_crash_leftovers() {
     );
     let _new_listener = UnixListener::bind(sockets.join("new.sock")).unwrap();
     stop(&mut restarted, Signal::SIGTERM);
-    assert!(!sockets.try_exists().unwrap());
+    assert!(sockets.join("new.sock").try_exists().unwrap());
     fs::remove_dir_all(directory).unwrap();
 }
 
@@ -269,7 +274,11 @@ fn daemon_sockets_socket_activation_uses_inherited_identity() {
         "{output}"
     );
     stop(&mut daemon, Signal::SIGTERM);
-    assert!(!directory.join("sockets").try_exists().unwrap());
+    assert!(directory.join("sockets/proxy.sock").try_exists().unwrap());
+    let mut restarted = TestProcess::spawn(&mut command);
+    wait_for_listener(&mut restarted, &socket);
+    assert!(!directory.join("sockets/proxy.sock").try_exists().unwrap());
     assert_eq!(fs::metadata(&socket).unwrap().ino(), control_inode);
+    stop(&mut restarted, Signal::SIGTERM);
     fs::remove_dir_all(directory).unwrap();
 }

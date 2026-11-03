@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 use std::fmt::Debug;
+use std::future::Future;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -28,6 +29,7 @@ use tokio::task::block_in_place;
 use tokio_stream::StreamExt;
 use url::Url;
 
+use crate::async_runtime::block_on;
 use crate::config::Host;
 use crate::daemon::reconnect::ReconnectEvent;
 pub use crate::devcontainer::{OnAutoForward, PortProtocol};
@@ -2036,12 +2038,25 @@ async fn pod_reconnect_events_handler<D: Daemon>(
 /// instance with the extra router's state.
 ///
 /// The listener can be a `tokio::net::TcpListener` or `tokio::net::UnixListener`.
-pub async fn serve_daemon<D, L>(daemon: Arc<D>, listener: L, extra: Router<()>) -> Result<()>
+pub fn serve_daemon<D, L>(daemon: Arc<D>, listener: L, extra: Router<()>) -> !
 where
     D: Daemon,
     L: Listener,
     L::Addr: Debug + Send,
     L::Io: Send,
+{
+    serve_daemon_until(daemon, listener, extra, std::future::pending());
+    unreachable!("Server shut down unexpectedly")
+}
+
+/// Serve the daemon until the shutdown signal completes.
+fn serve_daemon_until<D, L, F>(daemon: Arc<D>, listener: L, extra: Router<()>, shutdown: F)
+where
+    D: Daemon,
+    L: Listener,
+    L::Addr: Debug + Send,
+    L::Io: Send,
+    F: Future<Output = ()> + Send + 'static,
 {
     let app = Router::new()
         .route("/pod", put(launch_pod_handler::<D>))
@@ -2081,8 +2096,12 @@ where
 
     let app = app.merge(extra);
 
-    axum::serve(listener, app).await?;
-    Ok(())
+    block_on(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown)
+            .await
+            .unwrap();
+    });
 }
 
 #[cfg(test)]

@@ -5,17 +5,16 @@ use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::ErrorKind;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 use tokio::net::UnixListener;
 
-/// The persistent lock is outside `sockets`, so neither startup nor shutdown
-/// can unlink a lock another process is waiting to acquire.
+/// The persistent lock is outside `sockets`, so startup cleanup cannot
+/// unlink a lock another process is waiting to acquire.
 pub(crate) struct DaemonSocketDir {
     path: PathBuf,
-    open: Mutex<bool>,
     _lock: File,
 }
 
@@ -56,21 +55,16 @@ impl DaemonSocketDir {
             .context("daemon socket namespace is already owned by another daemon")?;
 
         let path = namespace.join("sockets");
-        remove_sockets(&path).context("removing stale daemon sockets")?;
+        match fs::remove_dir_all(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("removing stale daemon sockets"),
+        }
         private_directory(&path, uid)?;
-        Ok(Arc::new(Self {
-            path,
-            open: Mutex::new(true),
-            _lock: lock,
-        }))
+        Ok(Arc::new(Self { path, _lock: lock }))
     }
 
     pub(crate) fn bind_codex(self: &Arc<Self>) -> Result<(UnixListener, ProxySocketDir)> {
-        // Shutdown must not race a frontend creating a socket after cleanup.
-        let open = self.open.lock().unwrap();
-        if !*open {
-            return Err(anyhow::anyhow!("daemon socket namespace is shutting down"));
-        }
         let directory = tempfile::Builder::new()
             .prefix("codex-")
             .rand_bytes(6)
@@ -93,50 +87,27 @@ impl DaemonSocketDir {
         Ok((
             listener,
             ProxySocketDir {
-                directory: Some(directory),
+                directory,
                 _owner: self.clone(),
             },
         ))
-    }
-
-    pub(super) fn cleanup(&self) -> Result<()> {
-        let mut open = self.open.lock().unwrap();
-        *open = false;
-        remove_sockets(&self.path).context("removing daemon socket directory")
-    }
-}
-
-impl Drop for DaemonSocketDir {
-    fn drop(&mut self) {
-        if let Err(error) = self.cleanup() {
-            eprintln!("daemon socket cleanup: {error:#}");
-        }
     }
 }
 
 /// Keep ownership locked until proxy tasks have stopped too. Their cleanup
 /// cannot race a new daemon acquiring the same namespace.
 pub(crate) struct ProxySocketDir {
-    directory: Option<tempfile::TempDir>,
+    directory: tempfile::TempDir,
     _owner: Arc<DaemonSocketDir>,
 }
 
 impl ProxySocketDir {
     pub(crate) fn socket_path(&self) -> PathBuf {
-        self.directory.as_ref().unwrap().path().join("proxy.sock")
+        self.directory.path().join("proxy.sock")
     }
-}
 
-impl Drop for ProxySocketDir {
-    fn drop(&mut self) {
-        if let Some(directory) = self.directory.take() {
-            if let Err(error) = directory.close() {
-                // Daemon shutdown may already have removed the whole namespace.
-                if error.kind() != ErrorKind::NotFound {
-                    eprintln!("Codex proxy socket cleanup: {error}");
-                }
-            }
-        }
+    pub(crate) fn close(self) -> std::io::Result<()> {
+        self.directory.close()
     }
 }
 
@@ -155,12 +126,4 @@ fn private_directory(path: &Path, uid: u32) -> Result<()> {
         ));
     }
     Ok(())
-}
-
-fn remove_sockets(path: &Path) -> std::io::Result<()> {
-    match fs::remove_dir_all(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    }
 }
