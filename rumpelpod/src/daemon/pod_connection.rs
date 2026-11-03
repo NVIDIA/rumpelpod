@@ -11,7 +11,6 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -871,6 +870,7 @@ impl PodConnection {
         container_url: String,
         container_token: String,
         bypass: bool,
+        socket_dir: &Arc<super::socket_dir::DaemonSocketDir>,
     ) -> Result<CodexProxyEndpoint> {
         {
             let resources = self.resources.lock().unwrap();
@@ -888,25 +888,8 @@ impl PodConnection {
             }
         }
 
-        // macOS has a 104-byte socket path limit, and its default TMPDIR can
-        // be long. A private directory under /tmp also protects access on
-        // systems that do not enforce permissions on the socket itself.
-        let directory = tempfile::Builder::new()
-            .prefix("rumpel-codex-")
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir_in("/tmp")
-            .context("creating private codex proxy directory")?;
-        let socket_path = directory.path().join("proxy.sock");
-        let listener = std::os::unix::net::UnixListener::bind(&socket_path)
-            .context("binding codex proxy listener")?;
-        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))
-            .context("restricting codex proxy socket permissions")?;
-        listener
-            .set_nonblocking(true)
-            .context("setting nonblocking")?;
-
-        let tokio_listener =
-            tokio::net::UnixListener::from_std(listener).context("converting to tokio listener")?;
+        let (tokio_listener, directory) = socket_dir.bind_codex()?;
+        let socket_path = directory.socket_path();
 
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(0);
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);

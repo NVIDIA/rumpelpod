@@ -1,4 +1,4 @@
-Keep the Codex frontend proxy off the TCP loopback interface
+Keep Codex sockets private and daemon-owned
 
 Use a private Unix socket for the local Codex frontend proxy so the TUI
 connection does not expose a loopback TCP port. Codex 0.131.0 (May 18,
@@ -6,3 +6,11 @@ connection does not expose a loopback TCP port. Codex 0.131.0 (May 18,
 enough for macOS, restrict access through a mode-0700 directory, and
 remove the socket when the proxy stops. Exercise the real frontend and
 cleanup.
+
+Scope proxy sockets to a hash of the daemon control socket path. Hold a
+private ownership lock outside the socket tree so concurrent daemons and
+integration tests cannot clean each other's live sockets. Reclaim crash
+leftovers only after acquiring the lock, and remove sockets on SIGTERM
+and SIGINT without waiting for long-lived client connections to drain.
+Keep the lock file stable across restarts. Bound canonical socket paths
+for macOS and reject untrusted ownership paths before cleanup.

@@ -495,9 +495,9 @@ pub(crate) fn codex_websocket_config() -> tungstenite::protocol::WebSocketConfig
 ///
 /// `ready_tx` fires once the accept loop is running so callers know
 /// the proxy is actually processing connections (not just bound).
-pub async fn run_codex_proxy(
+pub(crate) async fn run_codex_proxy(
     listener: tokio::net::UnixListener,
-    directory: tempfile::TempDir,
+    directory: crate::daemon::socket_dir::ProxySocketDir,
     container_url: String,
     container_token: String,
     bypass: Arc<AtomicBool>,
@@ -528,9 +528,7 @@ pub async fn run_codex_proxy(
         });
     }
     drop(listener);
-    if let Err(error) = directory.close() {
-        eprintln!("codex proxy: removing socket directory: {error}");
-    }
+    drop(directory);
 }
 
 async fn proxy_connection(

@@ -1,0 +1,198 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+use std::fs;
+use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use nix::sys::signal::{kill, Signal};
+use nix::unistd::Pid;
+use sha2::{Digest, Sha256};
+
+use crate::common::{TestHome, TestProcess};
+
+fn namespace(socket: &Path) -> PathBuf {
+    let identity = fs::canonicalize(socket.parent().unwrap())
+        .unwrap()
+        .join(socket.file_name().unwrap());
+    let hash = hex::encode(Sha256::digest(identity.as_os_str().as_encoded_bytes()));
+    let uid = nix::unistd::geteuid().as_raw();
+    PathBuf::from(format!("/tmp/rumpel-{uid}")).join(&hash[..32])
+}
+
+fn spawn(home: &TestHome, socket: &Path) -> TestProcess {
+    TestProcess::spawn(
+        Command::new("rumpel")
+            .arg("daemon")
+            .env("HOME", home.path())
+            .env("PATH", home.bin_dir())
+            .env("XDG_STATE_HOME", home.path().join("state"))
+            .env("RUMPELPOD_DAEMON_SOCKET", socket),
+    )
+}
+
+fn wait_for_listener(process: &mut TestProcess, socket: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match UnixStream::connect(socket) {
+            Ok(_) => return,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) => {}
+            Err(error) => panic!("connecting to daemon: {error}"),
+        }
+        assert!(
+            process.child.try_wait().unwrap().is_none(),
+            "daemon exited: {}",
+            process.output()
+        );
+        assert!(
+            Instant::now() < deadline,
+            "daemon did not listen: {}",
+            process.output()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn stop(process: &mut TestProcess, signal: Signal) {
+    kill(Pid::from_raw(process.child.id() as i32), signal).expect("signal daemon");
+    process.success(
+        Duration::from_secs(5),
+        "daemon shutdown must finish despite open connections",
+    );
+}
+
+#[test]
+fn daemon_sockets_isolate_coexisting_daemons_and_lock_endpoint() {
+    let runtime = tempfile::Builder::new()
+        .prefix("rp-sockets-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let first_socket = runtime.path().join("first.sock");
+    let second_socket = runtime.path().join("second.sock");
+    let first_home = TestHome::new();
+    let second_home = TestHome::new();
+    let mut first = spawn(&first_home, &first_socket);
+    let mut second = spawn(&second_home, &second_socket);
+    wait_for_listener(&mut first, &first_socket);
+    wait_for_listener(&mut second, &second_socket);
+    let first_namespace = namespace(&first_socket);
+    let second_namespace = namespace(&second_socket);
+    assert_ne!(first_namespace, second_namespace);
+    let first_proxy = first_namespace.join("sockets/first.sock");
+    let second_proxy = second_namespace.join("sockets/second.sock");
+    let _first_listener = UnixListener::bind(&first_proxy).unwrap();
+    let _second_listener = UnixListener::bind(&second_proxy).unwrap();
+    let original_control = fs::metadata(&first_socket).unwrap().ino();
+    let original_lock = fs::metadata(first_namespace.join("owner.lock"))
+        .unwrap()
+        .ino();
+
+    // A duplicate must fail before touching either live namespace or the
+    // control listener. Parent-directory aliases must map to the same lock.
+    let alias = runtime.path().join("alias");
+    symlink(runtime.path(), &alias).unwrap();
+    let mut duplicate = spawn(&first_home, &alias.join("first.sock"));
+    let output = duplicate.failure(
+        Duration::from_secs(5),
+        "duplicate daemon must reject the live owner",
+    );
+    assert!(
+        output.contains("already owned by another daemon"),
+        "{output}"
+    );
+    assert_eq!(fs::metadata(&first_socket).unwrap().ino(), original_control);
+    assert_eq!(
+        fs::metadata(first_namespace.join("owner.lock"))
+            .unwrap()
+            .ino(),
+        original_lock
+    );
+    assert!(first_proxy.try_exists().unwrap());
+    assert!(second_proxy.try_exists().unwrap());
+
+    let _open_client = UnixStream::connect(&first_socket).unwrap();
+    stop(&mut first, Signal::SIGTERM);
+    assert!(!first_namespace.join("sockets").try_exists().unwrap());
+    assert!(second_proxy.try_exists().unwrap());
+    assert!(UnixStream::connect(&second_socket).is_ok());
+    stop(&mut second, Signal::SIGINT);
+    assert!(!second_namespace.join("sockets").try_exists().unwrap());
+    assert!(first_namespace.join("owner.lock").try_exists().unwrap());
+    fs::remove_dir_all(first_namespace).unwrap();
+    fs::remove_dir_all(second_namespace).unwrap();
+}
+
+#[test]
+fn daemon_sockets_restart_reclaims_crash_leftovers() {
+    let runtime = tempfile::Builder::new()
+        .prefix("rp-sockets-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let socket = runtime.path().join("daemon.sock");
+    let home = TestHome::new();
+    let mut daemon = spawn(&home, &socket);
+    wait_for_listener(&mut daemon, &socket);
+    let directory = namespace(&socket);
+    let stale = directory.join("sockets/stale.sock");
+    let stale_listener = UnixListener::bind(&stale).unwrap();
+    drop(stale_listener);
+    let lock_inode = fs::metadata(directory.join("owner.lock")).unwrap().ino();
+    daemon.abandon();
+    assert!(stale.try_exists().unwrap(), "SIGKILL cannot run cleanup");
+
+    let mut restarted = spawn(&home, &socket);
+    // The old control socket exists after SIGKILL; wait for a successful
+    // connection, rather than mistaking its existence for readiness.
+    wait_for_listener(&mut restarted, &socket);
+    assert!(!stale.try_exists().unwrap());
+    assert_eq!(
+        fs::metadata(directory.join("owner.lock")).unwrap().ino(),
+        lock_inode
+    );
+    let sockets = directory.join("sockets");
+    assert_eq!(
+        fs::metadata(&sockets).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    let _new_listener = UnixListener::bind(sockets.join("new.sock")).unwrap();
+    stop(&mut restarted, Signal::SIGTERM);
+    assert!(!sockets.try_exists().unwrap());
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn daemon_sockets_reject_symlinked_ownership_lock() {
+    let runtime = tempfile::Builder::new()
+        .prefix("rp-sockets-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let socket = runtime.path().join("daemon.sock");
+    let home = TestHome::new();
+    let mut daemon = spawn(&home, &socket);
+    wait_for_listener(&mut daemon, &socket);
+    let directory = namespace(&socket);
+    stop(&mut daemon, Signal::SIGTERM);
+    let lock = directory.join("owner.lock");
+    fs::remove_file(&lock).unwrap();
+    let unrelated = runtime.path().join("unrelated");
+    fs::write(&unrelated, "keep this file").unwrap();
+    symlink(&unrelated, lock).unwrap();
+    let mut rejected = spawn(&home, &socket);
+    let output = rejected.failure(
+        Duration::from_secs(5),
+        "symlinked ownership lock must be rejected",
+    );
+    assert!(
+        output.contains("opening daemon socket ownership lock"),
+        "{output}"
+    );
+    assert_eq!(fs::read_to_string(unrelated).unwrap(), "keep this file");
+    fs::remove_dir_all(directory).unwrap();
+}
