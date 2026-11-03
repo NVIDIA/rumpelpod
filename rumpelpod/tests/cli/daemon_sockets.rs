@@ -2,8 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -38,7 +41,30 @@ fn wait_for_listener(process: &mut TestProcess, socket: &Path) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         match UnixStream::connect(socket) {
-            Ok(_) => return,
+            Ok(mut stream) => {
+                stream
+                    .set_read_timeout(Some(Duration::from_millis(200)))
+                    .unwrap();
+                stream
+                    .set_write_timeout(Some(Duration::from_millis(200)))
+                    .unwrap();
+                stream
+                    .write_all(
+                        b"GET /ready-test HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                    )
+                    .unwrap();
+                let mut response = String::new();
+                match BufReader::new(stream).read_line(&mut response) {
+                    Ok(_) if response.starts_with("HTTP/1.1 404") => return,
+                    Ok(_) => panic!("unexpected daemon response: {response:?}"),
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(error) => panic!("reading daemon readiness response: {error}"),
+                }
+            }
             Err(error)
                 if matches!(
                     error.kind(),
@@ -194,5 +220,56 @@ fn daemon_sockets_reject_symlinked_ownership_lock() {
         "{output}"
     );
     assert_eq!(fs::read_to_string(unrelated).unwrap(), "keep this file");
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn daemon_sockets_socket_activation_uses_inherited_identity() {
+    let runtime = tempfile::Builder::new()
+        .prefix("rp-sockets-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let socket = runtime.path().join("activated.sock");
+    let configured_socket = runtime.path().join("unused.sock");
+    let home = TestHome::new();
+    let listener = UnixListener::bind(&socket).unwrap();
+    let control_inode = fs::metadata(&socket).unwrap().ino();
+    let fd = listener.as_raw_fd();
+    let mut command = Command::new("sh");
+    command
+        .args(["-c", "LISTEN_PID=$$; export LISTEN_PID; exec rumpel daemon"])
+        .env("HOME", home.path())
+        .env("PATH", home.bin_dir())
+        .env("XDG_STATE_HOME", home.path().join("state"))
+        .env("RUMPELPOD_DAEMON_SOCKET", &configured_socket)
+        .env("LISTEN_FDS", "1");
+    // Socket activation passes the listening descriptor at fd 3 across exec.
+    // Only async-signal-safe descriptor operations run between fork and exec.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::dup2(fd, 3) == -1 || libc::fcntl(3, libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut daemon = TestProcess::spawn(&mut command);
+    wait_for_listener(&mut daemon, &socket);
+    let directory = namespace(&socket);
+    assert!(directory.join("sockets").is_dir());
+    assert!(!namespace(&configured_socket).try_exists().unwrap());
+    let _proxy = UnixListener::bind(directory.join("sockets/proxy.sock")).unwrap();
+    let mut duplicate = spawn(&home, &socket);
+    let output = duplicate.failure(
+        Duration::from_secs(5),
+        "activated listener must own its namespace",
+    );
+    assert!(
+        output.contains("already owned by another daemon"),
+        "{output}"
+    );
+    stop(&mut daemon, Signal::SIGTERM);
+    assert!(!directory.join("sockets").try_exists().unwrap());
+    assert_eq!(fs::metadata(&socket).unwrap().ino(), control_inode);
     fs::remove_dir_all(directory).unwrap();
 }

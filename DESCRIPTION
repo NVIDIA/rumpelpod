@@ -14,3 +14,6 @@ leftovers only after acquiring the lock, and remove sockets on SIGTERM
 and SIGINT without waiting for long-lived client connections to drain.
 Keep the lock file stable across restarts. Bound canonical socket paths
 for macOS and reject untrusted ownership paths before cleanup.
+
+Use the inherited listener identity under socket activation, preserving
+the service manager-owned control socket during shutdown.
