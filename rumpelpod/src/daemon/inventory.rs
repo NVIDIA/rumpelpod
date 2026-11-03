@@ -171,18 +171,7 @@ impl DaemonServer {
         expected_name: &str,
     ) -> Result<()> {
         let executor = self.host_executor_async(host).await?;
-        let (manifest, mut container_id) = executor.read_manifest(container).await?;
-        if !manifest.compose_config.is_empty() && manifest.initialized {
-            let connection = self.connections.get_or_create_host(host)?;
-            let project = crate::compose::Project::from_manifest(
-                &manifest,
-                host,
-                self.engine_cli_socket(&connection)?.as_deref(),
-            )?;
-            container_id = project
-                .one_service_container_async(&manifest.agent_service)
-                .await?;
-        }
+        let (manifest, container_id) = executor.read_manifest(container).await?;
         let repo_name = crate::pod_metadata::repo_name(repo)?;
         let name = PodName::new(manifest.pod_name.clone()).map_err(anyhow::Error::msg)?;
         manifest.validate(&repo_name, expected_name)?;
@@ -352,16 +341,6 @@ impl DaemonServer {
                 failures.push(format!("Pod '{name}': {error:#}"));
                 info.status = crate::daemon::protocol::PodStatus::Broken;
                 continue;
-            }
-            let record = db::get_pod(&self.db.lock().unwrap(), repo, name)?
-                .context("imported pod missing")?;
-            if !record.compose_config.is_empty() {
-                info.container_id = record.container_id;
-                info.status = if record.status == db::PodStatus::Initializing {
-                    crate::daemon::protocol::PodStatus::Starting
-                } else {
-                    executor.status(&info.container_id)?
-                };
             }
         }
         let backend_names = legacy

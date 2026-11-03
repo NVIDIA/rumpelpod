@@ -95,6 +95,240 @@ fn compose_multi_client_uses_creation_snapshot_after_import() {
     assert!(String::from_utf8(listed).unwrap().contains("gone"));
 }
 
+#[test]
+fn compose_workspace_claims_name_and_conflicting_creation_keeps_original() {
+    if !require_local_compose() {
+        return;
+    }
+    let a = TestRepo::new();
+    let b = TestRepo::new();
+    let a_home = TestHome::new();
+    let b_home = TestHome::new();
+    let _executor = ExecutorResources::setup(&a_home);
+    b_home.link_local_bin("docker");
+    let a_daemon = TestDaemon::start(&a_home);
+    let b_daemon = TestDaemon::start(&b_home);
+    let namespace = a.path().file_name().unwrap().to_str().unwrap();
+    for repo in [&a, &b] {
+        write_compose_devcontainer(
+            repo,
+            r#"["sleep", "infinity"]"#,
+            "    depends_on: [db]",
+            r#"  db:
+    build:
+      context: ..
+      dockerfile: .devcontainer/Dockerfile
+    command: ["sleep", "infinity"]"#,
+            "",
+        );
+        fs::write(
+            repo.path().join(".rumpelpod.json"),
+            serde_json::to_vec(&serde_json::json!({"repoName": namespace})).unwrap(),
+        )
+        .unwrap();
+    }
+    pod_command(&a, &a_daemon)
+        .args(["enter", "--create", "test", "--", "touch", "/tmp/original"])
+        .success()
+        .unwrap();
+    let original = compose_agent_container(&a, "test");
+    let project = container_label(&original, "com.docker.compose.project");
+    let sidecar = compose_service_container(&project, "db");
+    let pod_name = rumpelpod::daemon::protocol::PodName::new("test").unwrap();
+    let expected_name = rumpelpod::pod_metadata::pod_id(&pod_name, a.path()).unwrap();
+    let actual_name = Command::new("docker")
+        .args(["inspect", "--format", "{{.Name}}", &original])
+        .success()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(actual_name).unwrap().trim(),
+        format!("/{expected_name}")
+    );
+    assert_eq!(
+        container_label(&original, rumpelpod::pod_metadata::LABEL_REPO),
+        namespace
+    );
+    assert_eq!(
+        container_label(&original, rumpelpod::pod_metadata::LABEL_SCHEMA),
+        "1"
+    );
+    let creation = container_label(&original, "dev.rumpelpod.creation");
+    let manifest = Command::new("docker")
+        .args([
+            "exec",
+            &original,
+            "cat",
+            rumpelpod::pod_metadata::MANIFEST_PATH,
+        ])
+        .success()
+        .unwrap();
+    let manifest: serde_json::Value = serde_json::from_slice(&manifest).unwrap();
+    assert_eq!(manifest["repo_name"], namespace);
+    assert_eq!(manifest["pod_name"], "test");
+    assert_eq!(manifest["instance"], creation);
+    assert_eq!(manifest["initialized"], true);
+    let resources = Command::new("docker")
+        .args([
+            "ps",
+            "-aq",
+            "--filter",
+            &format!("label=dev.rumpelpod.creation={creation}"),
+        ])
+        .success()
+        .unwrap();
+    let mut resources: Vec<_> = String::from_utf8(resources)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let mut declared = vec![original.clone(), sidecar.clone()];
+    resources.sort();
+    declared.sort();
+    assert_eq!(
+        resources, declared,
+        "only the declared services should exist"
+    );
+
+    // The dependency can be created before the workspace name collides. A
+    // failed attempt must remove its own project without touching the winner.
+    let conflict = pod_command(&b, &b_daemon)
+        .args(["enter", "--create", "test", "--", "false"])
+        .output()
+        .unwrap();
+    assert!(!conflict.status.success());
+    assert!(
+        String::from_utf8_lossy(&conflict.stderr).contains("was imported"),
+        "{}",
+        String::from_utf8_lossy(&conflict.stderr)
+    );
+    assert_eq!(compose_agent_container(&a, "test"), original);
+    assert_eq!(compose_service_container(&project, "db"), sidecar);
+    let leftovers = Command::new("docker")
+        .args([
+            "ps",
+            "-aq",
+            "--filter",
+            &format!("label=dev.rumpelpod.repo_path={}", b.path().display()),
+        ])
+        .success()
+        .unwrap();
+    assert!(
+        leftovers.is_empty(),
+        "failed creation left containers behind"
+    );
+    let networks = Command::new("docker")
+        .args([
+            "network",
+            "ls",
+            "--filter",
+            &format!("name={expected_name}"),
+            "--format",
+            "{{.Label \"com.docker.compose.project\"}}",
+        ])
+        .success()
+        .unwrap();
+    let networks = String::from_utf8(networks).unwrap();
+    assert_eq!(networks.lines().collect::<Vec<_>>(), vec![project.as_str()]);
+    pod_command(&b, &b_daemon)
+        .args(["enter", "test", "--", "test", "-f", "/tmp/original"])
+        .success()
+        .unwrap();
+    pod_command(&a, &a_daemon)
+        .args(["enter", "test", "--", "test", "-f", "/tmp/original"])
+        .success()
+        .unwrap();
+    pod_command(&a, &a_daemon)
+        .args(["delete", "--force", "--wait", "test"])
+        .success()
+        .unwrap();
+}
+
+#[test]
+fn compose_completed_workspace_repairs_stale_local_initialization() {
+    if !require_local_compose() {
+        return;
+    }
+    let a = TestRepo::new();
+    let b = TestRepo::new();
+    let a_home = TestHome::new();
+    let b_home = TestHome::new();
+    let _executor = ExecutorResources::setup(&a_home);
+    b_home.link_local_bin("docker");
+    let mut a_daemon = TestDaemon::start(&a_home);
+    let b_daemon = TestDaemon::start(&b_home);
+    write_compose_devcontainer(&a, r#"["sleep", "infinity"]"#, "", "", "");
+    let namespace = a.path().file_name().unwrap().to_str().unwrap();
+    for repo in [&a, &b] {
+        fs::write(
+            repo.path().join(".rumpelpod.json"),
+            serde_json::to_vec(&serde_json::json!({"repoName": namespace})).unwrap(),
+        )
+        .unwrap();
+    }
+    pod_command(&a, &a_daemon)
+        .args(["enter", "--create", "test", "--", "touch", "/tmp/original"])
+        .success()
+        .unwrap();
+    let original = compose_agent_container(&a, "test");
+    let original_id = Command::new("docker")
+        .args(["inspect", "--format", "{{.Id}}", &original])
+        .success()
+        .unwrap();
+    let original_id = String::from_utf8(original_id).unwrap();
+    a_daemon.kill();
+    drop(a_daemon);
+
+    // A daemon can die after the workspace completes but before saving its
+    // local observation. Discovery must recover from the workspace's metadata.
+    let database = Connection::open(a_home.path().join("state/rumpelpod/db.sqlite")).unwrap();
+    let saved: String = database
+        .query_row(
+            "SELECT manifest FROM pods WHERE repo_path = ? AND name = 'test'",
+            [a.path().to_str().unwrap()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let mut saved: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    saved["initialized"] = false.into();
+    saved["git_initialized"] = false.into();
+    assert_eq!(database.execute(
+        "UPDATE pods SET status = 'initializing', manifest = ? WHERE repo_path = ? AND name = 'test'",
+        rusqlite::params![serde_json::to_string(&saved).unwrap(), a.path().to_str().unwrap()],
+    ).unwrap(), 1);
+    drop(database);
+    let a_daemon = TestDaemon::start(&a_home);
+
+    pod_command(&b, &b_daemon)
+        .args(["list", "--sync"])
+        .success()
+        .unwrap();
+    pod_command(&b, &b_daemon)
+        .args(["enter", "test", "--", "test", "-f", "/tmp/original"])
+        .success()
+        .unwrap();
+    pod_command(&a, &a_daemon)
+        .args(["list", "--sync"])
+        .success()
+        .unwrap();
+    pod_command(&a, &a_daemon)
+        .args(["enter", "test", "--", "test", "-f", "/tmp/original"])
+        .success()
+        .unwrap();
+    assert_eq!(compose_agent_container(&a, "test"), original);
+    let recovered = pod_command(&a, &a_daemon)
+        .args(["inspect", "test"])
+        .success()
+        .unwrap();
+    let recovered: serde_json::Value = serde_json::from_slice(&recovered).unwrap();
+    assert_eq!(recovered["container_id"], original_id.trim());
+    assert_eq!(recovered["initialized"], true);
+    assert_eq!(recovered["git_initialized"], true);
+    pod_command(&b, &b_daemon)
+        .args(["delete", "--force", "--wait", "test"])
+        .success()
+        .unwrap();
+}
+
 fn write_compose_devcontainer(
     repo: &TestRepo,
     agent_command: &str,
@@ -619,21 +853,23 @@ fn compose_sidecar_forward_survives_project_restart() {
     let agent = compose_agent_container(&repo, "compose-forward");
     let project = container_label(&agent, "com.docker.compose.project");
     let old_sidecar = compose_service_container(&project, "db");
-    let image = Command::new("docker")
-        .args(["inspect", "--format", "{{.Config.Image}}", &old_sidecar])
+    // Replacing one service must retain the shared project's names and labels.
+    let metadata = pod_command(&repo, &daemon)
+        .args(["inspect", "--config", "compose-forward"])
         .success()
         .unwrap();
-    let image = String::from_utf8(image).unwrap();
+    let metadata: serde_json::Value = serde_json::from_slice(&metadata).unwrap();
+    let model = tempfile::NamedTempFile::new().unwrap();
     let overrides = tempfile::NamedTempFile::new().unwrap();
+    fs::write(model.path(), metadata["compose_config"].as_str().unwrap()).unwrap();
     fs::write(
         overrides.path(),
-        serde_json::to_vec(&serde_json::json!({"services": {"db": {"image": image.trim()}}}))
-            .unwrap(),
+        metadata["compose_override"].as_str().unwrap(),
     )
     .unwrap();
     Command::new("docker")
         .args(["compose", "--project-name", &project, "--file"])
-        .arg(repo.path().join(".devcontainer/compose.yaml"))
+        .arg(model.path())
         .arg("--file")
         .arg(overrides.path())
         .args(["up", "--detach", "--no-build", "--force-recreate", "db"])

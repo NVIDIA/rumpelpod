@@ -95,9 +95,11 @@ Lifecycle operations target immutable container IDs. Stop, delete, and recreate
 affect all clients attached to that instance. Separate clients can race, but
 an old binding must not stop or delete a replacement through a reused name.
 
-Compose reserves the logical pod name with a stopped anchor container before
-creating services. The anchor carries the manifest. Instance-specific project
-and service names keep stale cleanup separate from replacement services.
+For Compose, the workspace container uses the same naming rule as other pods
+and holds the discovery labels and manifest. Docker rejects another workspace
+with that name. Each creation has its own Compose project, so cleanup can target
+the failed attempt without touching the existing pod. Discovery reads completion
+from the workspace itself and can repair an unfinished local database record.
 Named volumes, bind mounts, and explicitly external resources retain their
 configured sharing behavior. They are not isolated merely by sharing a pod.
 

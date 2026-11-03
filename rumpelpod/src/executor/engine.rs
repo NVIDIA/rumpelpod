@@ -76,26 +76,10 @@ impl Executor {
     ) -> Result<String> {
         match &self.inner {
             Inner::Docker(backend) => {
-                docker_launch_with_manifest(backend, id, spec, Some(manifest), true).await
+                docker_launch_with_manifest(backend, id, spec, Some(manifest)).await
             }
             Inner::Kubernetes(_) => Err(anyhow::anyhow!(
                 "pod metadata is not supported on Kubernetes"
-            )),
-        }
-    }
-
-    pub async fn reserve_with_manifest(
-        &self,
-        id: &PodId,
-        spec: PodSpec,
-        manifest: &crate::pod_metadata::Manifest,
-    ) -> Result<String> {
-        match &self.inner {
-            Inner::Docker(backend) => {
-                docker_launch_with_manifest(backend, id, spec, Some(manifest), false).await
-            }
-            Inner::Kubernetes(_) => Err(anyhow::anyhow!(
-                "Compose reservations require a Docker engine"
             )),
         }
     }
@@ -137,7 +121,8 @@ impl Executor {
             .context("container has no pod labels")?;
         let repo = labels
             .get(crate::pod_metadata::LABEL_REPO)
-            .and_then(|v| v.as_str());
+            .and_then(|v| v.as_str())
+            .context("missing repository namespace label")?;
         let name = labels
             .get(LABEL_DOCKER_POD_NAME)
             .and_then(|v| v.as_str())
@@ -168,21 +153,26 @@ impl Executor {
         let entry = entries.next().context("pod metadata archive was empty")??;
         let manifest: crate::pod_metadata::Manifest =
             serde_json::from_reader(entry).context("parsing pod creation metadata")?;
-        if let Some(repo) = repo {
-            manifest.validate(repo, name)?;
-        } else if !manifest.agent_service.is_empty()
-            && labels
-                .get("com.docker.compose.service")
-                .and_then(|v| v.as_str())
-                == Some(manifest.agent_service.as_str())
-            && labels
-                .get("com.docker.compose.project")
-                .and_then(|v| v.as_str())
-                == Some(manifest.compose_project.as_str())
-        {
-            manifest.validate(&manifest.repo_name, name)?;
-        } else {
-            return Err(anyhow::anyhow!("container is not a managed pod"));
+        manifest.validate(repo, name)?;
+        if !manifest.compose_config.is_empty() {
+            for (label, expected) in [
+                (
+                    "com.docker.compose.service",
+                    manifest.agent_service.as_str(),
+                ),
+                (
+                    "com.docker.compose.project",
+                    manifest.compose_project.as_str(),
+                ),
+            ] {
+                if expected.is_empty()
+                    || labels.get(label).and_then(|value| value.as_str()) != Some(expected)
+                {
+                    return Err(anyhow::anyhow!(
+                        "Compose metadata does not match the workspace container's labels."
+                    ));
+                }
+            }
         }
         if manifest.instance != instance {
             return Err(anyhow::anyhow!(
@@ -1000,7 +990,7 @@ async fn k8s_exec_streaming(
 }
 
 async fn docker_launch(backend: &DockerBackend, id: &PodId, spec: PodSpec) -> Result<String> {
-    docker_launch_with_manifest(backend, id, spec, None, true).await
+    docker_launch_with_manifest(backend, id, spec, None).await
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1012,7 +1002,6 @@ async fn docker_launch_with_manifest(
     id: &PodId,
     spec: PodSpec,
     manifest: Option<&crate::pod_metadata::Manifest>,
-    start: bool,
 ) -> Result<String> {
     let PodSpec {
         image,
@@ -1119,11 +1108,9 @@ async fn docker_launch_with_manifest(
     if let Some(manifest) = manifest {
         docker_write_manifest(backend, &container_id, manifest).await?;
     }
-    if start {
-        docker_start(backend, &container_id)
-            .await
-            .context("starting container")?;
-    }
+    docker_start(backend, &container_id)
+        .await
+        .context("starting container")?;
     Ok(container_id)
 }
 

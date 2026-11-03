@@ -2695,6 +2695,17 @@ impl DaemonServer {
         let project_id = compatibility::pod_id(record)?;
         let host_conn = self.connections.get_or_create_host(host)?;
         let docker_socket = self.engine_cli_socket(&host_conn)?;
+        let workspace_repo_name = match record.protocol {
+            db::PodProtocol::Legacy => None,
+            db::PodProtocol::MultiClient => Some(crate::pod_metadata::repo_name(repo_path)?),
+        };
+        let workspace_identity =
+            workspace_repo_name
+                .as_deref()
+                .map(|repo_name| crate::compose::WorkspaceIdentity {
+                    name: &project_id,
+                    repo_name,
+                });
         Ok(Some(crate::compose::Project::new(
             &compatibility::compose_project_name(record.protocol, &project_id, &record.token),
             crate::compose::Model::parse(record.compose_config.clone())?,
@@ -2709,6 +2720,7 @@ impl DaemonServer {
             docker_socket.as_deref(),
             &HashMap::new(),
             &creation::id(&record.token),
+            workspace_identity,
         )?))
     }
 
@@ -4703,6 +4715,17 @@ impl DaemonServer {
         let exec_pod_id = compatibility::creation_id(protocol, &pod_name, &repo_path)?;
         let token = SharedGitServerState::generate_token();
         let compose_name = compatibility::compose_project_name(protocol, &exec_pod_id, &token);
+        let repo_name = match protocol {
+            db::PodProtocol::Legacy => String::new(),
+            db::PodProtocol::MultiClient => crate::pod_metadata::repo_name(&repo_path)?,
+        };
+        let workspace_identity = match protocol {
+            db::PodProtocol::Legacy => None,
+            db::PodProtocol::MultiClient => Some(crate::compose::WorkspaceIdentity {
+                name: &exec_pod_id,
+                repo_name: &repo_name,
+            }),
+        };
         let compose_project = match (&compose_model, &agent_service) {
             (Some(model), Some(service)) => Some(crate::compose::Project::new(
                 &compose_name,
@@ -4718,6 +4741,7 @@ impl DaemonServer {
                 docker_socket.as_deref(),
                 &client_env,
                 &creation::id(&token),
+                workspace_identity,
             )?),
             (None, None) => None,
             (Some(_), None) | (None, Some(_)) => {
@@ -4744,7 +4768,7 @@ impl DaemonServer {
                 initialized: false,
                 git_initialized: false,
                 creator_client: checkout_id.clone(),
-                repo_name: crate::pod_metadata::repo_name(&repo_path)?,
+                repo_name: repo_name.clone(),
                 pod_name: pod_name.0.clone(),
                 instance: creation::id(&token),
                 created_at: chrono::Utc::now().to_rfc3339(),
@@ -4829,34 +4853,14 @@ impl DaemonServer {
             progress_tx
                 .send(OutputLine::Stderr("creating container...".into()))
                 .ok();
-            let mut anchor_id = None;
             let agent_container = if let Some(project) = compose_project.as_ref() {
-                if let Some(manifest) = manifest.as_ref() {
-                    let mut spec = build_docker_pod_spec(
-                        &pod_name,
-                        &image,
-                        &repo_path,
-                        &container_repo_path,
-                        docker_host.container_engine().expect("Docker engine"),
-                        &devcontainer,
-                        &[],
-                        &publish_ports,
+                project
+                    .up_async(
+                        &compose_services,
                         &progress_tx,
-                    )?;
-                    spec.mounts.clear();
-                    spec.env.clear();
-                    spec.labels.remove(crate::executor::LABEL_DOCKER_REPO_PATH);
-                    spec.labels
-                        .insert(crate::executor::LABEL_CREATION.into(), creation::id(&token));
-                    spec.labels
-                        .insert("dev.rumpelpod.role".into(), "anchor".into());
-                    anchor_id = Some(
-                        executor
-                            .reserve_with_manifest(&exec_pod_id, spec, manifest)
-                            .await?,
-                    );
-                }
-                project.up_async(&compose_services, &progress_tx).await?;
+                        manifest.as_ref().map(|_| &exec_pod_id),
+                    )
+                    .await?;
                 let service = agent_service
                     .as_deref()
                     .expect("compose project always has an agent service");
@@ -5007,9 +5011,6 @@ impl DaemonServer {
                 let mut ready_manifest = manifest.clone();
                 ready_manifest.initialized = true;
                 ready_manifest.git_initialized = true;
-                if let Some(anchor) = anchor_id {
-                    executor.write_manifest(&anchor, &ready_manifest).await?;
-                }
                 self.save_pod_metadata(
                     pod_id,
                     backend_container,
@@ -5052,7 +5053,11 @@ impl DaemonServer {
                 })?
             }
             Err(e) if e.downcast_ref::<crate::executor::NameConflict>().is_some() => {
-                creation::forget(&repo_path, &pod_name.0)?;
+                let failed_compose_creation =
+                    compose_project.is_some() && protocol == db::PodProtocol::MultiClient;
+                if !failed_compose_creation {
+                    creation::forget(&repo_path, &pod_name.0)?;
+                }
                 if protocol == db::PodProtocol::Legacy {
                     db::delete_pod(&self.db.lock().unwrap(), &repo_path, &pod_name.0)?;
                     return Err(anyhow::anyhow!("A legacy container already uses pod name '{}'. Its original database is needed to reconnect.", pod_name.0));
@@ -5060,19 +5065,32 @@ impl DaemonServer {
                 let imported = self
                     .import_pod(&repo_path, &docker_host, exec_pod_id.as_str(), &pod_name.0)
                     .await;
-                match imported {
-                    Ok(()) => {
-                        return Err(anyhow::anyhow!(
+                let error = match imported {
+                    Ok(()) => anyhow::anyhow!(
                         "pod '{}' already exists and was imported. Retry the command to connect",
                         pod_name.0
-                    ))
-                    }
+                    ),
                     Err(error) => {
                         db::delete_pod(&self.db.lock().unwrap(), &repo_path, &pod_name.0)?;
-                        creation::forget(&repo_path, &pod_name.0)?;
-                        return Err(error.context("pod name already exists, but importing it failed. Run rumpel list --sync"));
+                        if !failed_compose_creation {
+                            creation::forget(&repo_path, &pod_name.0)?;
+                        }
+                        error.context("pod name already exists, but importing it failed. Run rumpel list --sync")
+                    }
+                };
+                if failed_compose_creation {
+                    // Compose can create dependencies before encountering the
+                    // workspace name conflict. Keep the intent for late arrivals.
+                    // The winning project's resources have a different identity.
+                    if let Err(cleanup) =
+                        executor.delete_creation_async(&creation::id(&token)).await
+                    {
+                        return Err(error.context(format!(
+                            "Cleaning up the failed Compose creation failed: {cleanup:#}"
+                        )));
                     }
                 }
+                return Err(error);
             }
             Err(e) => return Err(mark_error(e)),
         };
