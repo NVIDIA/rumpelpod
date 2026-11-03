@@ -372,12 +372,6 @@ pub fn run_container_server(
                     &setup_progress_tx,
                     &slow_tx,
                 );
-                for registration in
-                    crate::pod_clients::registrations().expect("reading pod clients")
-                {
-                    crate::pod_clients::register(&repo_path, &pod_name, &registration)
-                        .expect("restoring pod client remotes");
-                }
                 // Shell access must remain available to repair a broken Codex config.
                 if let Err(error) = block_on(super::codex::restore_daemon(&state, &repo_path)) {
                     eprintln!("codex: failed to restore native daemon: {error:#}");
@@ -549,6 +543,11 @@ fn run_setup(
 
         crate::pod_metadata::mark_git_initialized().expect("recording initialized Git workspace");
 
+        for registration in crate::pod_clients::registrations().expect("reading pod clients") {
+            crate::pod_clients::register(repo_path, pod_name, &registration)
+                .expect("configuring pod client remotes");
+        }
+
         // Existing branches do not trigger the newly installed reference
         // hook, so the first setup must publish them before the pod is ready.
         progress("pushing initial pod branches...");
@@ -664,7 +663,6 @@ async fn register_client_handler(
         .ok_or_else(|| err_json(anyhow::anyhow!("pod workspace not ready")))?;
     let pod = state.pod_name.clone();
     let registration = request.clone();
-    let mut relay = state.primary_gateway.lock().await;
     let primary = tokio::task::spawn_blocking(move || {
         crate::pod_clients::register(&repo, &pod, &registration)
     })
@@ -676,7 +674,7 @@ async fn register_client_handler(
             .map_err(err_json)?
             .context("Git source route missing")
             .map_err(err_json)?;
-        *relay = Some(GatewayRoute {
+        *state.primary_gateway.lock().await = Some(GatewayRoute {
             url: route.base_url,
             token: route
                 .client
@@ -685,7 +683,6 @@ async fn register_client_handler(
                 .map_err(err_json)?,
         });
     }
-    drop(relay);
     queue_recover_push(state);
     ok_json(serde_json::json!({}))
 }
@@ -2016,7 +2013,9 @@ fn agent_files_put_impl(
         .truncate(false)
         .write(true)
         .open(home.join(format!(".rumpelpod-{agent}-config.lock")))?;
-    let _lock = Flock::lock(lock_file, FlockArg::LockExclusive).map_err(|(_, error)| error)?;
+    let _lock = Flock::lock(lock_file, FlockArg::LockExclusiveNonblock).map_err(|(_, error)| {
+        anyhow::anyhow!("Agent {agent} configuration is busy. Retry the command. ({error})")
+    })?;
     let initialized = home.join(".rumpelpod-claude-config-ready");
     if agent == "claude" && permission_hook.is_some() && initialized.try_exists()? {
         std::io::copy(&mut reader, &mut std::io::sink())?;

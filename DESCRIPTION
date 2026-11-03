@@ -1,62 +1,29 @@
-Use pods across checkouts with a fixed Git host
+Share pods without blocking client registration
 
-Identify pods by repository name on the selected engine so checkouts at
-different paths can reach the same workspace. Persist creation metadata
-and agent state. Keep connected commands free of discovery requests.
+Identify Docker and Compose workspaces by repository namespace and pod
+name. Keep creation metadata in the workspace and use immutable
+container identities for lifecycle operations. Incomplete creation stays
+unavailable; failed attempts cannot delete another client's pod.
 
-The creating checkout remains the primary Git host for the pod's
-lifetime. Every attached checkout receives pod branches automatically,
-including missed commits and deletions. Keep local branches and working
-files intact. Deliver immutable branch snapshots and serialize writes to
-shared Git stores so overlapping clients cannot overwrite newer work or
-miss LFS.
+Keep the creator as the Git source. Publish client registrations
+atomically and pin each delivery to its captured route and destination
+Git store. Store-specific acknowledgments preserve LFS correctness
+across replacement. Registration never waits for Git transfers;
+contending deliveries fail explicitly instead of holding up other
+clients.
 
-Forward each client's configured SSH agent independently of Git
-ownership. Prefer the primary's agent when it has keys, otherwise try
-connected secondary agents. Pin each agent connection until it closes.
+Compare ref ownership against the snapshot taken before discovery or
+creation so a delayed operation cannot reclaim a replacement's refs.
+Remaining ownership and publication guards are nonblocking. Keep
+checkout bindings immutable and require explicit recovery for moved or
+replaced checkouts instead of migrating active credentials.
 
-Preserve credentials and creation settings across secondary restarts.
-Allow secondary enter, exec, cp, agents, and forks while the primary is
-offline. Each fork uses its creating checkout as its own primary host.
-Protect ref ownership through backend completion and apply the same
-access checks to root repositories and initialized submodules.
+Preserve independent SSH forwarding, agent credentials, and creation
+settings when another checkout attaches. Use ordinary Compose workspace
+names for collision enforcement and private volumes for remote bind
+copies.
 
-Keep version 0.16.0 pods on their original runtime until recreation.
-Migrate their saved bindings without changing running containers, and
-use the recorded protocol for reconnect, Git transfers, and forks.
-Exercise compatibility with binaries built from the pinned baseline.
-
-Run the mandatory receive guard before configured user hooks so hooks
-that consume input or exit early cannot bypass the pod ref namespace.
-Use shared Git and LFS endpoint parsing to preserve submodule paths.
-Refresh submodule delivery capabilities through explicit sync without
-adding requests to connected commands.
-
-Build images from independent Git snapshots so linked worktrees and
-object alternates work without copying private checkout metadata.
-
-Keep bindings tied to checkout and Git store identities so moved paths
-can be reconciled without allowing old credentials to serve a
-replacement repository. Preserve prior local metadata when a new
-checkout attaches.
-
-Preserve committed, staged, and working content in a durable recreation
-checkpoint before removing the original pod. Keep recovery data after
-failures. Restore fork and recreation state before publishing the pod as
-ready so another client cannot edit an unfinished workspace.
-
-Record checkout identity before engine creation so cancellation can
-verify the binding even when the backend reply has not arrived. Never
-remove cached refs that an unfinished creation does not own.
-
-Give Compose workspaces ordinary pod container names so Docker enforces
-name collisions. Keep creation metadata on that workspace, and clean
-failed attempts by creation identity without affecting an existing pod.
-
-Fence recovery cleanup by creation identity so a delayed setup failure
-cannot remove another client's replacement. Give uploaded remote bind
-copies private container volumes instead of sharing by pod name.
-
-Bind branch delivery and its LFS acknowledgments to the destination Git
-store so replacing a submodule cannot silently inherit old delivery
-evidence. Serialize capability changes with deliveries.
+Keep this patch focused on current runtimes. Reject incompatible
+databases without changing them. Leave durable recreation recovery to
+separate work. Cover creation, delivery, reconnect, and portable image
+snapshots through integration tests.

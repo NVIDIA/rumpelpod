@@ -364,22 +364,3 @@ fn write_hook_atomically(path: &Path, contents: &[u8], permissions: fs::Permissi
     staged.persist(path).map_err(|error| error.error)?;
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::strip_host_hooks;
-
-    #[test]
-    fn legacy_receive_fragments_are_removed_without_changing_user_hooks() {
-        let hook = indoc::indoc! {r#"
-            #!/bin/sh
-            # Installed by rumpelpod (host post-receive)
-            /old/rumpel git-hook host-post-receive --repo-path /old/repo || printf warning
-            cat > updates
-            exit 0
-            # Installed by rumpelpod (host pre-receive)
-            exec /old/rumpel git-hook host-pre-receive "$@"
-        "#};
-        assert_eq!(strip_host_hooks(hook), "#!/bin/sh\ncat > updates\nexit 0\n");
-    }
-}

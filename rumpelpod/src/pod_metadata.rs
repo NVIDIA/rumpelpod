@@ -14,7 +14,6 @@ use sha2::{Digest, Sha256};
 use crate::daemon::protocol::PodName;
 use crate::devcontainer::DevContainer;
 use crate::executor::PodId;
-use crate::CommandExt;
 
 pub const LABEL_REPO: &str = "dev.rumpelpod.repo_name";
 pub const LABEL_SCHEMA: &str = "dev.rumpelpod.schema";
@@ -83,7 +82,9 @@ fn identity_in(directory: &Path, advance: bool) -> Result<ClientIdentity> {
         .truncate(false)
         .write(true)
         .open(directory.join("rumpelpod-client.lock"))?;
-    let _lock = Flock::lock(file, FlockArg::LockExclusive).map_err(|(_, error)| error)?;
+    let _lock = Flock::lock(file, FlockArg::LockExclusiveNonblock).map_err(|(_, error)| {
+        anyhow::anyhow!("Checkout identity is busy. Retry the command. ({error})")
+    })?;
     let (mut identity, created): (ClientIdentity, bool) = match fs::read(&path) {
         Ok(bytes) => (serde_json::from_slice(&bytes)?, false),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => (
@@ -275,93 +276,84 @@ struct RefOwner {
 
 fn ref_owner_path(repo: &Path, pod: &str) -> Result<PathBuf> {
     PodName::new(pod).map_err(anyhow::Error::msg)?;
-    let output = std::process::Command::new("git")
-        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .current_dir(repo)
-        .success()?;
-    let common = PathBuf::from(String::from_utf8(output)?.trim());
-    let directory = common.join("rumpelpod-ref-owners");
+    let repository = git2::Repository::open(repo)?;
+    let directory = repository.commondir().join("rumpelpod-ref-owners");
     fs::create_dir_all(&directory)?;
     Ok(directory.join(pod))
 }
 
-pub fn claim_refs(repo: &Path, host: &crate::config::Host, manifest: &Manifest) -> Result<()> {
-    claim_ref_owner(
-        repo,
-        &manifest.pod_name,
-        RefOwner {
-            repo_name: manifest.repo_name.clone(),
-            host: host.clone(),
-            instance: manifest.instance.clone(),
-        },
-    )
+pub fn ref_owner_snapshot(repo: &Path, pod: &str) -> Result<Option<Vec<u8>>> {
+    match fs::read(ref_owner_path(repo, pod)?) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
-/// Legacy pods still belong to their original checkout path. Keep that scope
-/// distinct from a new repository namespace sharing the same local Git store.
-pub fn claim_legacy_refs(
-    repo: &Path,
-    host: &crate::config::Host,
-    pod: &str,
-    instance: &str,
-) -> Result<()> {
-    claim_ref_owner(
-        repo,
-        pod,
-        RefOwner {
-            repo_name: format!("legacy:{}", repo.display()),
-            host: host.clone(),
-            instance: instance.to_string(),
-        },
-    )
-}
-
-fn claim_ref_owner(repo: &Path, pod: &str, owner: RefOwner) -> Result<()> {
-    let path = ref_owner_path(repo, pod)?;
-    let lock = OpenOptions::new()
+fn ref_guard(repo: &Path, pod: &str, mode: FlockArg) -> Result<Flock<std::fs::File>> {
+    let file = OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(path.with_extension("lock"))?;
-    let _lock = Flock::lock(lock, FlockArg::LockExclusive).map_err(|(_, error)| error)?;
-    match fs::read(&path) {
-        Ok(bytes) => {
-            let previous: RefOwner = serde_json::from_slice(&bytes)?;
-            if previous.instance != owner.instance
-                && (previous.repo_name != owner.repo_name || previous.host != owner.host)
-            {
-                return Err(anyhow::anyhow!("pod '{pod}' refs already belong to another repository namespace or host. Choose another pod name or independent clone"));
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
+        .open(ref_owner_path(repo, pod)?.with_extension("lock"))?;
+    Flock::lock(file, mode).map_err(|(_, error)| {
+        anyhow::anyhow!("Pod '{pod}' refs are busy. Retry the command. ({error})")
+    })
+}
+
+pub fn claim_refs(
+    repo: &Path,
+    host: &crate::config::Host,
+    manifest: &Manifest,
+    expected: &Option<Vec<u8>>,
+) -> Result<()> {
+    let pod = &manifest.pod_name;
+    let owner = RefOwner {
+        repo_name: manifest.repo_name.clone(),
+        host: host.clone(),
+        instance: manifest.instance.clone(),
+    };
+    let bytes = serde_json::to_vec(&owner)?;
+    // Refreshing an existing binding must not interrupt its active transfers.
+    if ref_owner_snapshot(repo, pod)?.as_ref() == Some(&bytes) {
+        return Ok(());
     }
+    let _guard = ref_guard(repo, pod, FlockArg::LockExclusiveNonblock)?;
+    let previous = ref_owner_snapshot(repo, pod)?;
+    // The caller captures this before engine inspection or creation. A delayed
+    // reply cannot take ownership back from a newer container instance.
+    if &previous != expected {
+        return Err(anyhow::anyhow!(
+            "Pod '{pod}' ref ownership changed during discovery or creation. Retry the command."
+        ));
+    }
+    if let Some(previous) = previous {
+        let previous: RefOwner = serde_json::from_slice(&previous)?;
+        if previous.repo_name != owner.repo_name || previous.host != owner.host {
+            return Err(anyhow::anyhow!("pod '{pod}' refs already belong to another repository namespace or host. Choose another pod name or independent clone"));
+        }
+    }
+    let path = ref_owner_path(repo, pod)?;
     let mut file =
         tempfile::NamedTempFile::new_in(path.parent().context("missing ref owner directory")?)?;
-    file.write_all(&serde_json::to_vec(&owner)?)?;
+    file.write_all(&bytes)?;
     file.persist(path)?;
     Ok(())
 }
 
 pub fn owns_refs(repo: &Path, pod: &str, instance: &str) -> Result<bool> {
-    match fs::read(ref_owner_path(repo, pod)?) {
-        Ok(bytes) => Ok(serde_json::from_slice::<RefOwner>(&bytes)?.instance == instance),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.into()),
-    }
+    Ok(ref_owner_snapshot(repo, pod)?
+        .map(|bytes| {
+            serde_json::from_slice::<RefOwner>(&bytes).map(|owner| owner.instance == instance)
+        })
+        .transpose()?
+        .unwrap_or(false))
 }
 
-// The backend process retains this lease until receive-pack and all its hooks
-// exit. Deletion and replacement use the same lock, so neither can interleave
-// between authorization and the final ref transaction.
+// Ownership stays fixed through backend completion. Shared readers permit
+// concurrent submodule transfers; replacement fails rather than waiting on I/O.
 pub fn lock_owned_refs(repo: &Path, pod: &str, instance: &str) -> Result<Flock<std::fs::File>> {
-    let path = ref_owner_path(repo, pod)?;
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path.with_extension("lock"))?;
-    let guard = Flock::lock(file, FlockArg::LockExclusive).map_err(|(_, error)| error)?;
+    let guard = ref_guard(repo, pod, FlockArg::LockSharedNonblock)?;
     if !owns_refs(repo, pod, instance)? {
         return Err(anyhow::anyhow!(
             "This pod instance no longer owns the checkout refs."
@@ -376,16 +368,10 @@ pub fn clean_owned_refs(
     instance: &str,
     clean: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    let path = ref_owner_path(repo, pod)?;
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path.with_extension("lock"))?;
-    let _lock = Flock::lock(file, FlockArg::LockExclusive).map_err(|(_, error)| error)?;
+    let _guard = ref_guard(repo, pod, FlockArg::LockExclusiveNonblock)?;
     if owns_refs(repo, pod, instance)? {
         clean()?;
-        fs::remove_file(path)?;
+        fs::remove_file(ref_owner_path(repo, pod)?)?;
     }
     Ok(())
 }

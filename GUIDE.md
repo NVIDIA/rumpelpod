@@ -377,7 +377,8 @@ Codex, and `fork` while the primary is offline. Files, saved agent credentials,
 and creation-time environment values remain in the pod. Startup commands that
 need an unavailable external service can still fail.
 
-Delivery failures are reported per checkout and retried on reconnection. A
+Delivery failures, including concurrent delivery to the same Git store, are
+reported per checkout. Reconnect or run `rumpel list --sync` to retry. A
 successful commit does not mean every checkout received it. If a submodule was
 not initialized when a checkout connected, initialize it and run
 `rumpel list --sync` to enable its branch delivery.
@@ -390,32 +391,17 @@ original and resolved configuration plus captured environment values. Clients
 share the pod's workspace and agent state, so use distinct pods for independent
 editing.
 
-### Existing pods
+### Existing pods and recreation
 
-Pods created by version 0.16.0 keep their installed rumpel executable when the
-host is upgraded. Running pods stay running. Stopped pods can be started with
-their saved settings and credentials. Their Git connections remain tied to the
-original checkout, and other checkouts cannot discover them.
+This feature supports the current runtime and database schema. An incompatible
+database is rejected without altering its contents or stopping its containers;
+use the matching executable or a separate state directory. Automatic migration
+of older pods is outside this feature's scope.
 
-Forking one of these pods also keeps its original runtime. Recreation installs
-the current runtime and enables access from other checkouts. Legacy pods have no creation manifest, so
-`inspect` reports that their creation metadata is unavailable.
-
-### Recreating pods
-
-Recreation saves a recovery copy before removing the old container. It includes
-Git history, dirty files, cached LFS contents, and saved agent state. The
-replacement becomes available after restoration finishes.
-
-If replacement fails, the error gives the recovery directory. Its README
-explains how to recover the saved data. Another recreation is refused while that
-recovery copy remains unresolved, so it cannot overwrite later work.
-
-Recreation currently refuses pods with submodule repositories or custom LFS
-storage, including repositories retained by `git submodule deinit`. Those stores need separate backup support. The original pod is left
-intact. Legacy pods must be running before recreation.
-Ignored files and files outside the repository are not preserved, apart from
-saved agent state.
+Recreation remains best-effort. There is no durable recovery checkpoint, and
+failure after deletion or edits concurrent with recreation can lose work.
+Save important work before recreating a pod. Durable recovery needs a separate
+redesign.
 
 ### Forking pods
 

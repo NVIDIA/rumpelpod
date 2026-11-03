@@ -22,7 +22,6 @@ pub struct GitIdentity {
     pub email: Option<String>,
 }
 
-const ZERO_OID: &str = "0000000000000000000000000000000000000000";
 const LFS_POINTER_MAX_BYTES: u64 = 4096;
 
 /// Discover the git repository root from the current working directory.
@@ -115,43 +114,35 @@ pub fn get_remotes(repo_path: &Path) -> Result<Vec<GitRemote>> {
     Ok(remotes)
 }
 
-/// Prepare a new destination ref for a push that skips Git LFS' pre-push hook.
-///
-/// Git LFS treats a missing destination ref as "upload everything reachable".
-/// Pod refs are often new names for commits already fetched from the host or
-/// another pod, so that full-history scan can fail on old payloads the branch
-/// did not introduce.  When fetched remote-tracking refs are ancestors of the
-/// new head, upload only LFS payloads outside those refs; the caller can then
-/// set GIT_LFS_SKIP_PUSH for the Git ref update.
-pub(crate) fn prepare_lfs_for_new_ref(
-    repo_path: &Path,
-    remote: &str,
-    newvalue: &str,
-) -> Result<bool> {
-    if newvalue == ZERO_OID || !git_lfs_available(repo_path)? {
-        return Ok(false);
+pub(crate) fn configured_git(repo: &Path, config: &[(String, String)]) -> Command {
+    let mut command = Command::new("git");
+    command.current_dir(repo);
+    for (key, value) in config {
+        command.arg("-c").arg(format!("{key}={value}"));
     }
-
-    let bases = remote_tracking_ancestors(repo_path, newvalue, remote)?;
-    if bases.is_empty() {
-        return Ok(false);
-    }
-    let oids = lfs_oids_for_ref_update(repo_path, &bases, newvalue)?;
-    upload_lfs_oids(repo_path, remote, &oids)?;
-    Ok(true)
+    command
 }
 
-/// Prepare every tip in the immutable delivery snapshot before skipping the
-/// standard LFS hook. A batch can update existing branches and create new ones.
+/// LFS and Git use the same captured route and store-specific acknowledgments.
+/// Fetched source refs are evidence only while that original store survives.
 pub(crate) fn prepare_lfs_for_rumpelpod_push(
     repo_path: &Path,
     remote: &str,
     heads: &BTreeMap<String, String>,
+    config: &[(String, String)],
+    acknowledgments: &str,
+    source: bool,
 ) -> Result<bool> {
-    for newvalue in heads.values() {
-        if !prepare_lfs_for_new_ref(repo_path, remote, newvalue)? {
+    if !git_lfs_available(repo_path)? {
+        return Ok(false);
+    }
+    for head in heads.values() {
+        let bases = remote_tracking_ancestors(repo_path, head, acknowledgments, source)?;
+        if bases.is_empty() {
             return Ok(false);
         }
+        let oids = lfs_oids_for_ref_update(repo_path, &bases, head)?;
+        upload_lfs_oids(repo_path, remote, &oids, config)?;
     }
     Ok(!heads.is_empty())
 }
@@ -358,12 +349,17 @@ fn lfs_oid_from_pointer(content: &[u8]) -> Option<String> {
     None
 }
 
-fn upload_lfs_oids(repo_path: &Path, remote: &str, oids: &[String]) -> Result<()> {
+fn upload_lfs_oids(
+    repo_path: &Path,
+    remote: &str,
+    oids: &[String],
+    config: &[(String, String)],
+) -> Result<()> {
     if oids.is_empty() {
         return Ok(());
     }
 
-    let mut child = Command::new("git")
+    let mut child = configured_git(repo_path, config)
         .args(["lfs", "push", "--object-id", remote, "--stdin"])
         .current_dir(repo_path)
         .stdin(Stdio::piped())
@@ -399,38 +395,12 @@ fn upload_lfs_oids(repo_path: &Path, remote: &str, oids: &[String]) -> Result<()
 fn remote_tracking_ancestors(
     repo_path: &Path,
     newvalue: &str,
-    remote: &str,
+    acknowledgments: &str,
+    source: bool,
 ) -> Result<Vec<String>> {
     let mut command = Command::new("git");
-    command
-        .args(["for-each-ref", "--format=%(objectname)"])
-        .arg(format!("refs/remotes/{remote}/"));
-    if let Some(id) = remote.strip_prefix("rumpelpod-client-") {
-        // The primary never changes, so only its route can use fetched host
-        // branches as evidence that this destination already has LFS objects.
-        let output = Command::new("git")
-            .args(["config", "--local", "--get", "rumpelpod.primary-client"])
-            .current_dir(repo_path)
-            .output()?;
-        match output.status.code() {
-            Some(0) => {
-                let source_store =
-                    crate::pod_clients::git_config_value(repo_path, "rumpelpod.source-store")?;
-                let delivery_store = crate::pod_clients::git_config_value(
-                    repo_path,
-                    &format!("remote.{remote}.rumpelpod-store"),
-                )?;
-                if String::from_utf8(output.stdout)?.trim() == id
-                    && source_store.is_some()
-                    && source_store == delivery_store
-                {
-                    command.arg("refs/remotes/host/");
-                }
-            }
-            Some(1) => {}
-            _ => return Err(anyhow::anyhow!("Reading the Git source failed.")),
-        }
-    } else if remote == "rumpelpod" {
+    command.args(["for-each-ref", "--format=%(objectname)", acknowledgments]);
+    if source {
         command.arg("refs/remotes/host/");
     }
     let output = command

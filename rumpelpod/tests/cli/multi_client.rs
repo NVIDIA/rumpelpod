@@ -1111,7 +1111,7 @@ fn multi_client_backend_fences_replacement_until_git_exits() {
     let host = rumpelpod::config::Host::Localhost {
         engine: rumpelpod::config::ContainerEngine::Docker,
     };
-    rumpelpod::pod_metadata::claim_refs(repo.path(), &host, &manifest).unwrap();
+    rumpelpod::pod_metadata::claim_refs(repo.path(), &host, &manifest, &None).unwrap();
     let mut command = Command::new("rumpel");
     command
         .args(["git-hook", "host-backend"])
@@ -1123,33 +1123,20 @@ fn multi_client_backend_fences_replacement_until_git_exits() {
         .env("GATE", gate.path());
     let mut transfer = TestProcess::spawn(&mut command);
     transfer.wait_for_output("backend-ready");
-    std::thread::scope(|scope| {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        let repo = &repo;
-        let host = &host;
-        let manifest = &manifest;
-        let replacement = scope.spawn(move || {
-            let mut replacement = (*manifest).clone();
-            replacement.instance = "new".into();
-            tx.send(()).unwrap();
-            rumpelpod::pod_metadata::claim_refs(repo.path(), host, &replacement).unwrap();
-            done_tx.send(()).unwrap();
-            Command::new("git")
-                .args(["update-ref", "-d", "refs/rumpelpod/test"])
-                .current_dir(repo.path())
-                .success()
-                .unwrap();
-        });
-        rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(
-            done_rx.recv_timeout(Duration::from_millis(150)).is_err(),
-            "replacement passed an active Git backend"
-        );
-        fs::write(gate.path().join("release"), "").unwrap();
-        transfer.success(Duration::from_secs(10), "Git backend did not finish");
-        replacement.join().unwrap();
-    });
+    let mut replacement = manifest.clone();
+    replacement.instance = "new".into();
+    let expected = rumpelpod::pod_metadata::ref_owner_snapshot(repo.path(), "test").unwrap();
+    let error = rumpelpod::pod_metadata::claim_refs(repo.path(), &host, &replacement, &expected)
+        .unwrap_err();
+    assert!(error.to_string().contains("busy"), "{error}");
+    fs::write(gate.path().join("release"), "").unwrap();
+    transfer.success(Duration::from_secs(10), "Git backend did not finish");
+    rumpelpod::pod_metadata::claim_refs(repo.path(), &host, &replacement, &expected).unwrap();
+    Command::new("git")
+        .args(["update-ref", "-d", "refs/rumpelpod/test"])
+        .current_dir(repo.path())
+        .success()
+        .unwrap();
     assert!(rumpelpod::pod_metadata::owns_refs(repo.path(), "test", "new").unwrap());
     assert!(!Command::new("git")
         .args(["show-ref", "--verify", "--quiet", "refs/rumpelpod/test"])
@@ -1297,14 +1284,12 @@ fn multi_client_worktrees_keep_distinct_heads_and_share_owned_refs() {
         String::from_utf8(delivered).unwrap().trim(),
         "shared delivery"
     );
-    let b_id = rumpelpod::pod_metadata::client_identity(&b, false)
-        .unwrap()
-        .id;
+    let b_id = rumpelpod::pod_metadata::ref_store_id(&b).unwrap();
     let gate = formatdoc! {r#"
         set -eu
         cat > .git/hooks/pre-push <<'SCRIPT'
         #!/bin/sh
-        if test "$1" = 'rumpelpod-client-{b_id}' && test -e /tmp/hold-worktree; then
+        if test "$1" = 'rumpelpod-delivery-{b_id}' && test -e /tmp/hold-worktree; then
             touch /tmp/worktree-waiting
             count=0
             while test -e /tmp/hold-worktree; do
@@ -1365,12 +1350,11 @@ fn multi_client_worktrees_keep_distinct_heads_and_share_owned_refs() {
         .success()
         .unwrap();
     let mut newer = TestProcess::spawn(pod_command(&a, &daemon).args(["list", "--sync"]));
-    std::thread::sleep(Duration::from_millis(250));
-    assert!(
-        newer.child.try_wait().unwrap().is_none(),
-        "a newer worktree delivery bypassed the shared store lock: {}",
-        newer.output()
+    newer.failure(
+        Duration::from_secs(5),
+        "overlapping delivery must fail explicitly",
     );
+    assert!(newer.output().contains("busy"), "{}", newer.output());
     pod_command(&a, &daemon)
         .args(["enter", "test", "--", "rm", "/tmp/hold-worktree"])
         .success()
@@ -1379,10 +1363,10 @@ fn multi_client_worktrees_keep_distinct_heads_and_share_owned_refs() {
         Duration::from_secs(10),
         "older worktree delivery did not finish",
     );
-    newer.success(
-        Duration::from_secs(10),
-        "newer worktree delivery did not finish",
-    );
+    pod_command(&a, &daemon)
+        .args(["list", "--sync"])
+        .success()
+        .unwrap();
     for reference in ["refs/rumpelpod/test", "refs/rumpelpod/test@test"] {
         let received = Command::new("git")
             .args(["rev-parse", reference])
@@ -1467,14 +1451,12 @@ fn multi_client_lfs_delivery_keeps_its_captured_commit() {
         .args(["list", "--sync"])
         .success()
         .unwrap();
-    let id = rumpelpod::pod_metadata::client_identity(b.path(), false)
-        .unwrap()
-        .id;
+    let id = rumpelpod::pod_metadata::ref_store_id(b.path()).unwrap();
     let gate = formatdoc! {r#"
         set -eu
         cat > .git/hooks/pre-push <<'SCRIPT'
         #!/bin/sh
-        if test "$1" = 'rumpelpod-client-{id}' && test -e /tmp/hold-delivery; then
+        if test "$1" = 'rumpelpod-delivery-{id}' && test -e /tmp/hold-delivery; then
             touch /tmp/delivery-waiting
             count=0
             while test -e /tmp/hold-delivery; do

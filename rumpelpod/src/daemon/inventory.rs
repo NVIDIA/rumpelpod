@@ -29,10 +29,7 @@ impl DaemonServer {
         let record = db::get_pod(&self.db.lock().unwrap(), repo, &name.0)?;
         if let Some(record) = record {
             let host: Host = serde_json::from_str(&record.host)?;
-            if record.protocol == db::PodProtocol::MultiClient
-                && record.manifest.is_empty()
-                && matches!(host, Host::Kubernetes { .. })
-            {
+            if record.manifest.is_empty() && matches!(host, Host::Kubernetes { .. }) {
                 // Kubernetes creation does not yet claim the ref namespace.
                 super::cleanup_pod_refs(repo, name)?;
             } else {
@@ -94,9 +91,6 @@ impl DaemonServer {
     ) -> Result<crate::tunnel::TunnelConfiguration> {
         let record = db::get_pod(&self.db.lock().unwrap(), repo, name)?
             .context("pod is not known locally")?;
-        if record.protocol == db::PodProtocol::Legacy {
-            return Ok(crate::tunnel::TunnelConfiguration::Legacy);
-        }
         if record.checkout_id.is_empty() && record.status == db::PodStatus::Initializing {
             self.reconcile_checkout(repo, name)?;
         } else {
@@ -115,18 +109,16 @@ impl DaemonServer {
         } else {
             record.git_token
         };
-        Ok(crate::tunnel::TunnelConfiguration::MultiClient(
-            crate::pod_metadata::ClientRoute {
-                id,
-                store_id: capabilities.store_id,
-                submodule_stores: capabilities.submodule_stores,
-                token: crate::pod_metadata::delivery_token(&source_token),
-                source_token: primary.then_some(source_token),
-                primary,
-                generation: capabilities.generation,
-                capabilities_generation: capabilities.generation,
-            },
-        ))
+        Ok(crate::pod_metadata::ClientRoute {
+            id,
+            store_id: capabilities.store_id,
+            submodule_stores: capabilities.submodule_stores,
+            token: crate::pod_metadata::delivery_token(&source_token),
+            source_token: primary.then_some(source_token),
+            primary,
+            generation: capabilities.generation,
+            capabilities_generation: capabilities.generation,
+        })
     }
 
     pub(super) fn save_pod_metadata(
@@ -146,8 +138,11 @@ impl DaemonServer {
         }
         let (checkout_id, store_id) =
             self.reconcile_checkout(Path::new(&record.repo_path), &record.name)?;
-        let host = serde_json::from_str(&record.host)?;
-        crate::pod_metadata::claim_refs(Path::new(&record.repo_path), &host, manifest)?;
+        let _guard = crate::pod_metadata::lock_owned_refs(
+            Path::new(&record.repo_path),
+            &record.name,
+            &manifest.instance,
+        )?;
         self.db.lock().unwrap().execute(
             "UPDATE pods SET manifest = ?, container_id = ?, git_token = ?, delivery_token = ?, checkout_id = ?, store_id = ? WHERE id = ?",
             rusqlite::params![
@@ -170,6 +165,7 @@ impl DaemonServer {
         container: &str,
         expected_name: &str,
     ) -> Result<()> {
+        let owner = crate::pod_metadata::ref_owner_snapshot(repo, expected_name)?;
         let executor = self.host_executor_async(host).await?;
         let (manifest, container_id) = executor.read_manifest(container).await?;
         let repo_name = crate::pod_metadata::repo_name(repo)?;
@@ -184,9 +180,6 @@ impl DaemonServer {
                 .context("reconciling checkout identity")??;
         let previous = db::get_pod(&self.db.lock().unwrap(), repo, &name.0)?;
         if let Some(previous) = previous.as_ref() {
-            if previous.protocol == db::PodProtocol::Legacy {
-                return Err(anyhow::anyhow!("Pod '{}' is already bound to an older pod in this checkout. Use another checkout to connect to the pod found on this host.", name.0));
-            }
             let previous_host: Host = serde_json::from_str(&previous.host)?;
             if previous_host != *host {
                 return Err(anyhow::anyhow!(
@@ -198,7 +191,7 @@ impl DaemonServer {
                 return Err(anyhow::anyhow!("pod name '{}' is already bound to another repository namespace in this checkout", name.0));
             }
         }
-        crate::pod_metadata::claim_refs(repo, host, &manifest)?;
+        crate::pod_metadata::claim_refs(repo, host, &manifest, &owner)?;
         let replaced = {
             let mut conn = self.db.lock().unwrap();
             let tx = conn.transaction()?;
@@ -305,24 +298,7 @@ impl DaemonServer {
         host: &Host,
     ) -> Result<HashMap<String, PodBackendInfo>> {
         let executor = self.host_executor(host)?;
-        let legacy = db::list_pods(&self.db.lock().unwrap(), repo)?
-            .into_iter()
-            .filter(|record| record.protocol == db::PodProtocol::Legacy)
-            .map(|record| {
-                let stored: Host = serde_json::from_str(&record.host)?;
-                Ok(matches_host(host, &stored).then_some(record))
-            })
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>();
         let mut inventory = executor.list_by_repo(repo)?;
-        for record in &legacy {
-            if !matches!(host, Host::Kubernetes { .. }) && inventory.remove(&record.name).is_some()
-            {
-                eprintln!("Another pod named '{}' exists on this host. This checkout remains connected to its original pod.", record.name);
-            }
-        }
         let mut failures = Vec::new();
         for (name, info) in &mut inventory {
             if matches!(host, Host::Kubernetes { .. }) {
@@ -341,68 +317,6 @@ impl DaemonServer {
                 failures.push(format!("Pod '{name}': {error:#}"));
                 info.status = crate::daemon::protocol::PodStatus::Broken;
                 continue;
-            }
-        }
-        let backend_names = legacy
-            .iter()
-            .filter(|record| record.compose_config.is_empty())
-            .map(|record| super::compatibility::pod_id(record).map(|id| id.to_string()))
-            .collect::<Result<Vec<_>>>()?;
-        let mut legacy_inventory = if backend_names.is_empty() {
-            HashMap::new()
-        } else {
-            executor.list_legacy_by_repo(repo, &backend_names)?
-        };
-        for record in legacy {
-            let lifecycle = self.lifecycle_locks.for_pod(repo, &record.name);
-            let Ok(_lease) = lifecycle.lease.clone().try_lock_owned() else {
-                continue;
-            };
-            let info = if let Some(project) = self.compose_project_from_record(&record, host)? {
-                let containers = crate::async_runtime::block_on(
-                    project.service_containers_async(&record.agent_service),
-                )?;
-                match containers.as_slice() {
-                    [] => None,
-                    [container] => Some(PodBackendInfo {
-                        container_id: container.clone(),
-                        status: executor.status(container)?,
-                    }),
-                    _ => {
-                        return Err(anyhow::anyhow!(
-                            "Legacy pod '{}' has multiple agent containers.",
-                            record.name
-                        ))
-                    }
-                }
-            } else {
-                legacy_inventory.remove(&record.name)
-            };
-            if let Some(mut info) = info {
-                let Some(container) =
-                    crate::async_runtime::block_on(executor.resolve_instance_id_async(
-                        &info.container_id,
-                        &super::creation::id(&record.token),
-                    ))?
-                else {
-                    inventory.remove(&record.name);
-                    continue;
-                };
-                info.container_id = container;
-                self.bind_legacy_checkout(&record)?;
-                crate::pod_metadata::claim_legacy_refs(
-                    repo,
-                    host,
-                    &record.name,
-                    &super::creation::id(&record.token),
-                )?;
-                self.db.lock().unwrap().execute(
-                    "UPDATE pods SET container_id = ? WHERE id = ?",
-                    rusqlite::params![info.container_id, i64::from(record.id)],
-                )?;
-                inventory.insert(record.name, info);
-            } else {
-                inventory.remove(&record.name);
             }
         }
         if !failures.is_empty() {

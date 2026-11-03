@@ -385,15 +385,6 @@ impl PodClient {
         response.json().await.context("parsing /state response")
     }
 
-    pub fn git_push_legacy(&self) -> Result<()> {
-        crate::async_runtime::block_on(self.git_push_legacy_async())
-    }
-
-    pub async fn git_push_legacy_async(&self) -> Result<()> {
-        let _: serde_json::Value = self.post("/git/push", &serde_json::json!({})).await?;
-        Ok(())
-    }
-
     pub fn git_push(&self, capabilities: &crate::pod_metadata::ClientCapabilities) -> Result<()> {
         crate::async_runtime::block_on(self.git_push_async(capabilities))
     }

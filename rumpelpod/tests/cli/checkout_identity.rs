@@ -1,14 +1,18 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use indoc::formatdoc;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
+use std::time::Duration;
 
 use rumpelpod::daemon::db;
 use rumpelpod::CommandExt;
 
 use crate::common::{
-    pod_command, write_test_devcontainer, TestDaemon, TestHome, TestRepo, TEST_REPO_PATH,
+    pod_command, wait_for_pid, write_test_devcontainer, TestDaemon, TestHome, TestProcess,
+    TestRepo, TEST_REPO_PATH,
 };
 use crate::executor::{executor_mode, skip_test, ExecutorMode, ExecutorResources};
 
@@ -23,7 +27,7 @@ fn require_docker() -> bool {
 }
 
 #[test]
-fn checkout_identity_move_rebinds_all_pods_and_releases_old_transports() {
+fn checkout_identity_move_is_rejected_without_changing_running_pods() {
     if !require_docker() {
         return;
     }
@@ -48,66 +52,42 @@ fn checkout_identity_move_rebinds_all_pods_and_releases_old_transports() {
         .unwrap()
         .unwrap();
     fs::rename(repo.path(), &moved).unwrap();
-    pod_command(&repo, &daemon)
+    let discovery = pod_command(&repo, &daemon)
         .current_dir(&moved)
         .args(["list", "--sync"])
-        .success()
+        .output()
         .unwrap();
-    assert!(db::get_pod(&database, repo.path(), "first")
-        .unwrap()
-        .is_none());
-    assert!(db::get_pod(&database, repo.path(), "second")
-        .unwrap()
-        .is_none());
+    assert!(!discovery.status.success());
+    assert!(String::from_utf8_lossy(&discovery.stderr).contains("Restore that path"));
     for previous in [&original, &other] {
-        let rebound = db::get_pod(&database, &moved, &previous.name)
+        let unchanged = db::get_pod(&database, repo.path(), &previous.name)
             .unwrap()
             .unwrap();
-        assert_eq!(rebound.id, previous.id);
-        assert_eq!(rebound.checkout_id, previous.checkout_id);
-        assert_eq!(rebound.git_token, previous.git_token);
-        assert_eq!(rebound.container_id, previous.container_id);
-        let authorized = db::get_pod_by_token(&database, &previous.git_token)
+        assert_eq!(unchanged.id, previous.id);
+        assert_eq!(unchanged.git_token, previous.git_token);
+        assert_eq!(unchanged.container_id, previous.container_id);
+        assert!(db::get_pod(&database, &moved, &previous.name)
             .unwrap()
+            .is_none());
+        Command::new("docker")
+            .args(["exec", &previous.container_id, "true"])
+            .success()
             .unwrap();
-        assert_eq!(authorized.repo_path, moved.to_string_lossy());
+    }
+    // Restoring the path repairs availability without rewriting bindings or
+    // restarting either workspace under another client's identity.
+    fs::rename(&moved, repo.path()).unwrap();
+    for name in ["first", "second"] {
         pod_command(&repo, &daemon)
-            .current_dir(&moved)
-            .args(["enter", &previous.name, "--", "git", "fetch", "host"])
+            .args(["enter", name, "--", "git", "fetch", "host"])
             .success()
             .unwrap();
-        pod_command(&repo, &daemon)
-            .current_dir(&moved)
-            .args([
-                "exec",
-                &previous.name,
-                "--",
-                "git",
-                "commit",
-                "--no-verify",
-                "--allow-empty",
-                "-m",
-                "after move",
-            ])
-            .success()
-            .unwrap();
-        let subject = Command::new("git")
-            .args([
-                "log",
-                "-1",
-                "--format=%s",
-                &format!("refs/rumpelpod/{}", previous.name),
-            ])
-            .current_dir(&moved)
-            .success()
-            .unwrap();
-        assert_eq!(String::from_utf8(subject).unwrap().trim(), "after move");
     }
     assert_eq!(db::list_all_pods(&database).unwrap().len(), 2);
 }
 
 #[test]
-fn checkout_identity_replacement_revokes_old_source_without_changing_primary() {
+fn checkout_identity_replacement_requires_explicit_forget_before_attachment() {
     if !require_docker() {
         return;
     }
@@ -196,8 +176,23 @@ fn checkout_identity_replacement_revokes_old_source_without_changing_primary() {
         .output()
         .unwrap();
     assert!(!stale.status.success());
-    assert!(String::from_utf8_lossy(&stale.stderr).contains("list --sync"));
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("--forget"));
 
+    let discovery = pod_command(&repo, &daemon)
+        .args(["list", "--sync"])
+        .output()
+        .unwrap();
+    assert!(!discovery.status.success());
+    assert!(String::from_utf8_lossy(&discovery.stderr).contains("--forget"));
+    let unchanged = db::get_pod(&database, repo.path(), "test")
+        .unwrap()
+        .unwrap();
+    assert_eq!(unchanged.checkout_id, original.checkout_id);
+    assert_eq!(unchanged.git_token, original.git_token);
+    pod_command(&repo, &daemon)
+        .args(["delete", "--forget", "test"])
+        .success()
+        .unwrap();
     pod_command(&repo, &daemon)
         .args(["list", "--sync"])
         .success()
@@ -206,20 +201,11 @@ fn checkout_identity_replacement_revokes_old_source_without_changing_primary() {
         .unwrap()
         .unwrap();
     assert_eq!(rebound.container_id, original.container_id);
-    assert_eq!(rebound.id, original.id);
     assert_ne!(rebound.checkout_id, original.checkout_id);
     assert_ne!(rebound.git_token, original.git_token);
     assert!(db::get_pod_by_token(&database, &original.git_token)
         .unwrap()
         .is_none());
-    let archived: i64 = database
-        .query_row(
-            "SELECT count(*) FROM retired_pod_bindings WHERE git_token = ?",
-            [&original.git_token],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(archived, 1);
     let manifest: serde_json::Value = serde_json::from_str(&rebound.manifest).unwrap();
     assert_eq!(manifest["creator_client"], original.checkout_id);
     pod_command(&repo, &daemon)
@@ -263,4 +249,165 @@ fn checkout_identity_replacement_revokes_old_source_without_changing_primary() {
         .success()
         .unwrap();
     assert_eq!(unchanged, replacement_head);
+}
+
+#[test]
+fn checkout_identity_stale_ref_claim_cannot_erase_replacement_refs() {
+    let repo = TestRepo::new();
+    let host = rumpelpod::config::Host::Localhost {
+        engine: rumpelpod::config::ContainerEngine::Docker,
+    };
+    let mut manifest: rumpelpod::pod_metadata::Manifest = serde_json::from_value(serde_json::json!({
+        "initialized": true, "git_initialized": true, "schema": 1,
+        "repo_name": "repo", "pod_name": "test", "instance": "original",
+        "created_at": "", "creator_version": "", "source_repo_path": repo.path(),
+        "image": "", "raw_devcontainer": "{}", "devcontainer": {},
+        "workspace": repo.path(), "local_env": {}, "token": "", "agent_service": "",
+        "compose_config": "", "compose_project": "", "compose_override": "", "creator_client": ""
+    })).unwrap();
+    let absent = rumpelpod::pod_metadata::ref_owner_snapshot(repo.path(), "test").unwrap();
+    rumpelpod::pod_metadata::claim_refs(repo.path(), &host, &manifest, &absent).unwrap();
+    let before_discovery =
+        rumpelpod::pod_metadata::ref_owner_snapshot(repo.path(), "test").unwrap();
+    let original = manifest.clone();
+    manifest.instance = "replacement".into();
+    rumpelpod::pod_metadata::claim_refs(repo.path(), &host, &manifest, &before_discovery).unwrap();
+    Command::new("git")
+        .args(["update-ref", "refs/rumpelpod/test", "HEAD"])
+        .current_dir(repo.path())
+        .success()
+        .unwrap();
+    // A delayed engine response describes the old instance. Its stale claim
+    // must fail before the old binding could authorize cleanup of new refs.
+    let error =
+        rumpelpod::pod_metadata::claim_refs(repo.path(), &host, &original, &before_discovery)
+            .unwrap_err();
+    assert!(error.to_string().contains("ownership changed"));
+    rumpelpod::pod_metadata::clean_owned_refs(repo.path(), "test", "original", || {
+        panic!("stale binding was allowed to remove replacement refs")
+    })
+    .unwrap();
+    assert!(rumpelpod::pod_metadata::owns_refs(repo.path(), "test", "replacement").unwrap());
+    Command::new("git")
+        .args(["rev-parse", "--verify", "refs/rumpelpod/test"])
+        .current_dir(repo.path())
+        .success()
+        .unwrap();
+}
+
+#[test]
+fn checkout_identity_stale_discovery_cannot_clear_live_replacement() {
+    if !require_docker() {
+        return;
+    }
+    let a = TestRepo::new();
+    let parent = tempfile::tempdir().unwrap();
+    let b = parent.path().join(a.path().file_name().unwrap());
+    Command::new("git")
+        .args(["worktree", "add", "-b", "secondary"])
+        .arg(&b)
+        .current_dir(a.path())
+        .success()
+        .unwrap();
+    write_test_devcontainer(&a, "", "");
+    // Worktree gitfiles refer to host paths. Let image preparation clone its
+    // portable snapshot instead of baking that gitfile into the workspace.
+    let dockerfile = fs::read_to_string(a.path().join(".devcontainer/Dockerfile")).unwrap();
+    let dockerfile = dockerfile
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("COPY "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(a.path().join(".devcontainer/Dockerfile"), dockerfile).unwrap();
+    fs::create_dir_all(b.join(".devcontainer")).unwrap();
+    for file in ["Dockerfile", "devcontainer.json"] {
+        fs::copy(
+            a.path().join(".devcontainer").join(file),
+            b.join(".devcontainer").join(file),
+        )
+        .unwrap();
+    }
+    let a_home = TestHome::new();
+    let b_home = TestHome::new();
+    let _executor = ExecutorResources::setup(&a_home);
+    b_home.link_local_bin("docker");
+    let docker = a_home.bin_dir().join("docker");
+    let real_docker = fs::canonicalize(&docker).unwrap();
+    let gate = a_home.path().display();
+    fs::remove_file(&docker).unwrap();
+    fs::write(
+        &docker,
+        formatdoc! {r#"
+        #!/bin/sh
+        case " $* " in
+            *"/opt/rumpelpod/manifest.json - "*)
+                if test -e '{gate}/hold-inventory'; then
+                    rm '{gate}/hold-inventory'
+                    '{real_docker}' "$@" > '{gate}/manifest.tar' || exit $?
+                    echo $$ > '{gate}/inventory-blocked'
+                    count=0
+                    while ! test -e '{gate}/release-inventory'; do
+                        count=$((count + 1))
+                        test "$count" -lt 1200 || exit 1
+                        sleep 0.05
+                    done
+                    cat '{gate}/manifest.tar'
+                    exit 0
+                fi
+                ;;
+        esac
+        exec '{real_docker}' "$@"
+    "#, real_docker=real_docker.display()},
+    )
+    .unwrap();
+    fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
+    let a_daemon = TestDaemon::start(&a_home);
+    let b_daemon = TestDaemon::start(&b_home);
+    pod_command(&a, &a_daemon)
+        .args(["enter", "--create", "test", "--", "true"])
+        .success()
+        .unwrap();
+    pod_command(&a, &b_daemon)
+        .current_dir(&b)
+        .args(["list", "--sync"])
+        .success()
+        .unwrap();
+    fs::write(a_home.path().join("hold-inventory"), "").unwrap();
+    let mut stale = TestProcess::spawn(pod_command(&a, &a_daemon).args(["list", "--sync"]));
+    wait_for_pid(&a_home.path().join("inventory-blocked"));
+    pod_command(&a, &b_daemon)
+        .current_dir(&b)
+        .args(["delete", "--force", "--wait", "test"])
+        .success()
+        .unwrap();
+    pod_command(&a, &b_daemon).current_dir(&b).args([
+        "enter", "--create", "test", "--", "sh", "-c",
+        "echo replacement > work.txt && git add work.txt && git commit --no-verify -m replacement",
+    ]).success().unwrap();
+    let expected = Command::new("git")
+        .args(["rev-parse", "refs/rumpelpod/test"])
+        .current_dir(&b)
+        .success()
+        .unwrap();
+    // Discovery returns an internally valid old manifest after the shared
+    // store already contains the replacement's work. Its claim must fail.
+    fs::write(a_home.path().join("release-inventory"), "").unwrap();
+    let failure = stale.failure(Duration::from_secs(10), "stale discovery should fail");
+    assert!(failure.contains("ownership changed"), "{failure}");
+    pod_command(&a, &a_daemon)
+        .args(["delete", "--force", "--wait", "test"])
+        .success()
+        .unwrap();
+    let actual = Command::new("git")
+        .args(["rev-parse", "refs/rumpelpod/test"])
+        .current_dir(&b)
+        .success()
+        .unwrap();
+    assert_eq!(actual, expected);
+    let content = pod_command(&a, &b_daemon)
+        .current_dir(&b)
+        .args(["enter", "test", "--", "cat", "work.txt"])
+        .success()
+        .unwrap();
+    assert_eq!(content, b"replacement\n");
 }

@@ -288,12 +288,9 @@ pub fn host_backend() -> Result<u8> {
     let repo = std::env::var("RUMPELPOD_REF_REPO")?;
     let pod = std::env::var("POD_NAME")?;
     let binding = std::env::var("RUMPELPOD_BINDING_ID").unwrap_or_default();
-    let binding_guard = if binding.is_empty() {
-        None
-    } else {
+    if !binding.is_empty() {
         let id = crate::daemon::db::PodId::from(binding.parse::<i64>()?);
         let database = std::env::var("RUMPELPOD_BINDING_DB")?;
-        let guard = crate::daemon::checkouts::lock_binding(Path::new(&database), id, false)?;
         let connection = rusqlite::Connection::open_with_flags(
             &database,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -309,10 +306,6 @@ pub fn host_backend() -> Result<u8> {
             ));
         }
         crate::daemon::checkouts::validate_identity(&record, Path::new(&repo))?;
-        Some(guard)
-    };
-    if let Some(guard) = &binding_guard {
-        fcntl(&**guard, FcntlArg::F_SETFD(FdFlag::empty()))?;
     }
     let _guard = if instance.is_empty() {
         None

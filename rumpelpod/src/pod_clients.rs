@@ -6,13 +6,11 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anyhow::{Context, Result};
 use nix::fcntl::{Flock, FlockArg};
 
 use crate::pod::types::RegisterClientRequest;
-use crate::CommandExt;
 
 pub const WORKSPACE_FILE: &str = "/opt/rumpelpod/workspace.json";
 
@@ -27,49 +25,19 @@ fn primary_id() -> Result<Option<String>> {
         Err(error) => return Err(error.into()),
     };
     let repo: PathBuf = serde_json::from_slice(&bytes)?;
-    repo_primary_id(&repo)
-}
-
-// Read gitfiles directly so bootstrap can find configuration in submodules
-// and linked worktrees before repository setup has finished.
-fn config_path(repo: &Path) -> Result<Option<PathBuf>> {
-    let git = repo.join(".git");
-    let metadata = match fs::metadata(&git) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+    let repository = match git2::Repository::open(repo) {
+        Ok(repository) => repository,
+        Err(error) if error.code() == git2::ErrorCode::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
-    let git = if metadata.is_dir() {
-        git
-    } else {
-        let file = fs::read_to_string(&git)?;
-        let value = file
-            .strip_prefix("gitdir: ")
-            .context("invalid pod gitfile")?
-            .trim_end_matches(['\r', '\n']);
-        repo.join(value)
-    };
-    let common = match fs::read_to_string(git.join("commondir")) {
-        Ok(path) => git.join(path.trim_end_matches(['\r', '\n'])),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => git,
-        Err(error) => return Err(error.into()),
-    };
-    Ok(Some(common.join("config")))
+    optional_config(&repository.config()?, "rumpelpod.primary-client")
 }
 
-fn repo_primary_id(repo: &Path) -> Result<Option<String>> {
-    let Some(config) = config_path(repo)? else {
-        return Ok(None);
-    };
-    let output = Command::new("git")
-        .args(["config", "--file"])
-        .arg(config)
-        .args(["--get", "rumpelpod.primary-client"])
-        .output()?;
-    match output.status.code() {
-        Some(0) => Ok(Some(String::from_utf8(output.stdout)?.trim().to_string())),
-        Some(1) => Ok(None),
-        _ => Err(anyhow::anyhow!("reading pod primary client failed")),
+fn optional_config(config: &git2::Config, key: &str) -> Result<Option<String>> {
+    match config.get_string(key) {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.code() == git2::ErrorCode::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -96,23 +64,6 @@ pub fn primary_route() -> Result<Option<RegisterClientRequest>> {
     Ok(None)
 }
 
-fn lock(exclusive: bool) -> Result<Flock<File>> {
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open("/opt/rumpelpod/clients.lock")?;
-    Flock::lock(
-        file,
-        if exclusive {
-            FlockArg::LockExclusive
-        } else {
-            FlockArg::LockShared
-        },
-    )
-    .map_err(|(_, error)| error.into())
-}
-
 pub fn registrations() -> Result<Vec<RegisterClientRequest>> {
     let mut clients = Vec::new();
     for entry in fs::read_dir("/opt/rumpelpod")? {
@@ -126,50 +77,15 @@ pub fn registrations() -> Result<Vec<RegisterClientRequest>> {
     Ok(clients)
 }
 
-fn git_config(repo: &Path, key: &str, value: &str) -> Result<()> {
-    // Configuration may contain route credentials; do not include argv in errors.
-    let output = Command::new("git")
-        .args(["config", "--local", "--replace-all", key, value])
-        .current_dir(repo)
-        .output()?;
-    if !output.status.success() {
-        return Err(anyhow::anyhow!(
-            "cannot update pod Git configuration ({key})"
-        ));
-    }
-    Ok(())
-}
-
-pub(crate) fn git_config_value(repo: &Path, key: &str) -> Result<Option<String>> {
-    let output = Command::new("git")
-        .args(["config", "--local", "--get", key])
-        .current_dir(repo)
-        .output()?;
-    match output.status.code() {
-        Some(0) => Ok(Some(String::from_utf8(output.stdout)?.trim().to_string())),
-        Some(1) => Ok(None),
-        _ => Err(anyhow::anyhow!(
-            "Reading pod Git configuration failed ({key})."
-        )),
-    }
-}
-
 pub fn register(repo: &Path, pod: &str, request: &RegisterClientRequest) -> Result<bool> {
-    let _lock = lock(true)?;
-    register_request_locked(repo, pod, request)
-}
-
-fn register_request_locked(
-    repo: &Path,
-    pod: &str,
-    request: &RegisterClientRequest,
-) -> Result<bool> {
-    let request = resolve_registration_locked(request)?;
-    validate_generation(&request)?;
-    let primary = register_locked(repo, pod, &request, None)?;
-    register_submodules_locked(repo, pod, &request)?;
-    store_registration_locked(&request)?;
-    Ok(primary)
+    // Discovery may run Git. Finish it before taking the local publication guard.
+    let mut repositories = vec![(repo.to_path_buf(), None)];
+    repositories.extend(
+        crate::gateway::try_detect_submodules(repo)?
+            .into_iter()
+            .map(|sub| (repo.join(&sub.displaypath), Some(sub.displaypath))),
+    );
+    publish(request, &repositories, pod)
 }
 
 pub fn refresh_capabilities(
@@ -177,13 +93,10 @@ pub fn refresh_capabilities(
     pod: &str,
     capabilities: &crate::pod_metadata::ClientCapabilities,
 ) -> Result<()> {
-    let _lock = lock(true)?;
     let mut request = registrations()?
         .into_iter()
         .find(|request| request.client.id == capabilities.id)
         .context("This checkout is not connected to the pod.")?;
-    // Explicit sync can discover newly initialized submodules without replacing
-    // the transport or accepting a new source identity or credential.
     if capabilities.generation < request.client.capabilities_generation {
         return Err(anyhow::anyhow!(
             "This checkout's connection state is out of date. Retry the command."
@@ -195,7 +108,47 @@ pub fn refresh_capabilities(
         .client
         .submodule_stores
         .clone_from(&capabilities.submodule_stores);
-    register_request_locked(repo, pod, &request)?;
+    register(repo, pod, &request)?;
+    Ok(())
+}
+
+fn publish(
+    request: &RegisterClientRequest,
+    repositories: &[(PathBuf, Option<String>)],
+    pod: &str,
+) -> Result<bool> {
+    let primary = is_primary(&request.client)?;
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open("/opt/rumpelpod/clients.lock")?;
+    // Only local publication is serialized. A competing publisher retries;
+    // neither an unavailable tunnel nor Git hooks can hold up registration.
+    let _guard = Flock::lock(file, FlockArg::LockExclusiveNonblock).map_err(|(_, error)| {
+        anyhow::anyhow!("Client registration is busy. Retry the command. ({error})")
+    })?;
+    let request = resolve_registration(request)?;
+    validate_generation(&request)?;
+    for (repo, submodule) in repositories {
+        configure(repo, pod, &request, submodule.as_deref(), primary)?;
+    }
+    write_json(
+        &PathBuf::from(format!("/opt/rumpelpod/client-{}.json", request.client.id)),
+        &request,
+    )?;
+    if primary {
+        let url = url::Url::parse(&request.base_url)?;
+        crate::port_file::write_atomic(
+            Path::new(crate::port_file::TUNNEL_PORT_FILE),
+            url.port().context("client route has no port")?,
+        )?;
+    }
+    Ok(primary)
+}
+
+pub fn store_bootstrap_route(request: &RegisterClientRequest) -> Result<()> {
+    publish(request, &[], "")?;
     Ok(())
 }
 
@@ -242,29 +195,9 @@ fn validate_generation(request: &RegisterClientRequest) -> Result<()> {
     Ok(())
 }
 
-fn store_registration_locked(request: &RegisterClientRequest) -> Result<()> {
-    validate_generation(request)?;
-    let path = PathBuf::from(format!("/opt/rumpelpod/client-{}.json", request.client.id));
-    write_json(&path, request)?;
-    if is_primary(&request.client)? {
-        let url = url::Url::parse(&request.base_url)?;
-        crate::port_file::write_atomic(
-            Path::new(crate::port_file::TUNNEL_PORT_FILE),
-            url.port().context("client route has no port")?,
-        )?;
-    }
-    Ok(())
-}
-
-pub fn store_bootstrap_route(request: &RegisterClientRequest) -> Result<()> {
-    let _lock = lock(true)?;
-    let request = resolve_registration_locked(request)?;
-    store_registration_locked(&request)
-}
-
 // Reconnection restores the creator's route without granting another checkout
 // access to source branches.
-fn resolve_registration_locked(request: &RegisterClientRequest) -> Result<RegisterClientRequest> {
+fn resolve_registration(request: &RegisterClientRequest) -> Result<RegisterClientRequest> {
     let mut request = request.clone();
     if !is_primary(&request.client)? {
         request.client.source_token = None;
@@ -284,131 +217,82 @@ fn resolve_registration_locked(request: &RegisterClientRequest) -> Result<Regist
     Ok(request)
 }
 
-fn register_submodules_locked(
-    repo: &Path,
-    pod: &str,
-    request: &RegisterClientRequest,
-) -> Result<()> {
-    for submodule in crate::gateway::try_detect_submodules(repo)? {
-        let mut route = request.clone();
-        let Some(store) = request.client.submodule_stores.get(&submodule.displaypath) else {
-            let remote = format!("rumpelpod-client-{}", request.client.id);
-            let path = repo.join(&submodule.displaypath);
-            git_config(&path, &format!("remote.{remote}.url"), "PUSH_DISABLED")?;
-            git_config(
-                &path,
-                &format!("remote.{remote}.rumpelpod-unavailable"),
-                &format!(
-                    "Initialize submodule '{}' in this checkout, then run rumpel list --sync.",
-                    submodule.displaypath
-                ),
-            )?;
-            continue;
-        };
-        route.client.store_id.clone_from(store);
-        register_locked(
-            &repo.join(&submodule.displaypath),
-            pod,
-            &route,
-            Some(&submodule.displaypath),
-        )?;
-    }
-    if is_primary(&request.client)? {
-        crate::pod::git_setup::refresh_gateway_urls_impl(
-            &crate::pod::git_setup::GitGatewayRefreshRequest {
-                repo_path: repo.to_path_buf(),
-                base_url: request.base_url.clone(),
-                token: request
-                    .client
-                    .source_token
-                    .clone()
-                    .context("source credential missing")?,
-            },
-        )?;
-    }
-    Ok(())
-}
-
-fn register_locked(
+fn configure(
     repo: &Path,
     pod: &str,
     request: &RegisterClientRequest,
     submodule: Option<&str>,
-) -> Result<bool> {
-    git_config(repo, "rumpelpod.pod-name", pod)?;
+    primary: bool,
+) -> Result<()> {
+    let repository = git2::Repository::open(repo)?;
+    let mut config = git2::Config::open(&repository.commondir().join("config"))?;
     let id = &request.client.id;
-    let remote = format!("rumpelpod-client-{id}");
-    // A failed configuration write must not publish a new URL alongside the
-    // previous store's lock identity or LFS acknowledgments.
-    git_config(
-        repo,
-        &format!("remote.{remote}.rumpelpod-unavailable"),
-        "Client registration did not finish. Reconnect or run rumpel list --sync.",
-    )?;
-    let store_key = format!("remote.{remote}.rumpelpod-store");
-    if git_config_value(repo, &store_key)?.is_some_and(|store| store != request.client.store_id) {
-        // A replacement store has not acknowledged any of the old store's LFS
-        // payloads, even if its route and checkout identity are unchanged.
-        for name in refs(repo, &format!("refs/remotes/{remote}/"))?.keys() {
-            Command::new("git")
-                .args(["update-ref", "-d", name])
-                .current_dir(repo)
-                .success()?;
+    let remote = format!("remote.rumpelpod-client-{id}");
+    config.set_str("rumpelpod.pod-name", pod)?;
+    let store = match submodule {
+        Some(path) => request.client.submodule_stores.get(path),
+        None => Some(&request.client.store_id),
+    };
+    if let Some(store) = store {
+        let url = crate::git_http::repository_url(&request.base_url, submodule, Some(store))?;
+        config.set_str(
+            &format!("http.{url}.extraHeader"),
+            &format!("Authorization: Bearer {}", request.client.token),
+        )?;
+        config.set_bool(&format!("http.{url}.followRedirects"), false)?;
+        config.set_str(&format!("{remote}.url"), &url)?;
+        config.set_str(
+            &format!("{remote}.push"),
+            &format!("+refs/heads/*:refs/rumpelpod/*@{pod}"),
+        )?;
+        config.set_str(&format!("{remote}.rumpelpod-store"), store)?;
+        if primary && optional_config(&config, "rumpelpod.source-store")?.is_none() {
+            config.set_str("rumpelpod.source-store", store)?;
         }
+    } else {
+        config.set_str(&format!("{remote}.url"), "PUSH_DISABLED")?;
     }
-    let url = crate::git_http::repository_url(
-        &request.base_url,
-        submodule,
-        Some(&request.client.store_id),
-    )?;
-    git_config(
-        repo,
-        &format!("http.{url}.extraHeader"),
-        &format!("Authorization: Bearer {}", request.client.token),
-    )?;
-    git_config(repo, &format!("http.{url}.followRedirects"), "false")?;
-    git_config(repo, &format!("remote.{remote}.url"), &url)?;
-    git_config(repo, &format!("remote.{remote}.rumpelpod-client"), id)?;
-    git_config(
-        repo,
-        &format!("remote.{remote}.rumpelpod-store"),
-        &request.client.store_id,
-    )?;
-    // Git updates these tracking refs after a push. Only this destination's
-    // acknowledged objects may justify skipping an LFS upload.
-    git_config(
-        repo,
-        &format!("remote.{remote}.fetch"),
-        &format!("+refs/rumpelpod/*:refs/remotes/{remote}/*"),
-    )?;
-    git_config(
-        repo,
-        &format!("remote.{remote}.push"),
-        &format!("+refs/heads/*:refs/rumpelpod/*@{pod}"),
-    )?;
-    let primary = is_primary(&request.client)?;
     if primary {
-        git_config(repo, "rumpelpod.primary-client", id)?;
-        if git_config_value(repo, "rumpelpod.source-store")?.is_none() {
-            git_config(repo, "rumpelpod.source-store", &request.client.store_id)?;
-        }
+        config.set_str("rumpelpod.primary-client", id)?;
+        let url = crate::git_http::repository_url(&request.base_url, submodule, None)?;
+        let token = request
+            .client
+            .source_token
+            .as_ref()
+            .context("source credential missing")?;
+        config.set_str(
+            &format!("http.{url}.extraHeader"),
+            &format!("Authorization: Bearer {token}"),
+        )?;
+        config.set_bool(&format!("http.{url}.followRedirects"), false)?;
+        config.set_str("remote.host.url", &url)?;
+        config.set_str("remote.rumpelpod.url", &url)?;
     }
-    // A previously unavailable submodule becomes usable only after its route
-    // and destination identity have both been installed.
-    git_config(repo, &format!("remote.{remote}.rumpelpod-unavailable"), "")?;
-    Ok(primary)
+    Ok(())
 }
 
 fn refs(repo: &Path, prefix: &str) -> Result<BTreeMap<String, String>> {
-    let bytes = Command::new("git")
-        .args(["for-each-ref", "--format=%(refname) %(objectname)", prefix])
-        .current_dir(repo)
-        .success()?;
-    String::from_utf8(bytes)?
-        .lines()
-        .map(|line| {
-            let (name, oid) = line.split_once(' ').context("invalid Git ref listing")?;
-            Ok((name.to_string(), oid.to_string()))
+    let repository = git2::Repository::open(repo)?;
+    let references = repository.references()?;
+    references
+        .filter_map(|reference| {
+            let result = (|| {
+                let reference = reference?;
+                let name = reference.name().context("non-UTF-8 Git ref")?;
+                if !name.starts_with(prefix) {
+                    return Ok(None);
+                }
+                let oid = reference
+                    .resolve()?
+                    .target()
+                    .context("Git ref has no target")?;
+                Ok(Some((name.to_string(), oid.to_string())))
+            })();
+            match result {
+                Ok(None) => None,
+                Ok(Some(value)) => Some(Ok(value)),
+                Err(error) => Some(Err(error)),
+            }
         })
         .collect()
 }
@@ -450,38 +334,39 @@ pub fn sync_workspace(repo: &Path, pod: &str, client_id: Option<&str>) -> Result
 }
 
 pub fn sync(repo: &Path, pod: &str, client_id: Option<&str>) -> Result<()> {
-    let remotes = Command::new("git")
-        .arg("remote")
-        .current_dir(repo)
-        .success()?;
-    let remotes = String::from_utf8(remotes)?;
-    let mut targets: Vec<_> = remotes
-        .lines()
-        .filter(|r| r.starts_with("rumpelpod-client-"))
+    let repository = git2::Repository::open(repo)?;
+    let repo = repository
+        .workdir()
+        .context("pod repository has no worktree")?;
+    let workspace: PathBuf = serde_json::from_slice(&fs::read(WORKSPACE_FILE)?)?;
+    let relative = repo
+        .strip_prefix(&workspace)
+        .context("repository is outside the pod workspace")?;
+    let submodule = if relative.as_os_str().is_empty() {
+        None
+    } else {
+        Some(relative.to_str().context("non-UTF-8 submodule path")?)
+    };
+    let clients: Vec<_> = registrations()?
+        .into_iter()
+        .filter(|request| client_id.is_none_or(|id| request.client.id == id))
         .collect();
-    if targets.is_empty() {
-        targets.push("rumpelpod");
-    }
-    if let Some(id) = client_id {
-        targets.retain(|remote| remote.strip_prefix("rumpelpod-client-") == Some(id));
-    }
-    if targets.is_empty() {
+    if clients.is_empty() {
         return Err(anyhow::anyhow!(
             "This checkout has no registered Git delivery route."
         ));
     }
-    // A slow or offline recipient must not delay delivery to other checkouts.
     let failures = std::thread::scope(|scope| {
-        let workers: Vec<_> = targets
-            .into_iter()
-            .map(|remote| (remote, scope.spawn(move || sync_target(repo, pod, remote))))
+        let workers: Vec<_> = clients
+            .iter()
+            .map(|request| scope.spawn(move || sync_target(repo, pod, submodule, request)))
             .collect();
         workers
             .into_iter()
-            .filter_map(|(remote, worker)| match worker.join() {
+            .filter_map(|worker| match worker.join() {
                 Ok(Ok(())) => None,
-                Ok(Err(error)) => Some(format!("{remote}: {error:#}")),
-                Err(_) => Some(format!("{remote}: delivery task panicked")),
+                Ok(Err(error)) => Some(format!("{error:#}")),
+                Err(_) => Some("delivery task panicked".to_string()),
             })
             .collect::<Vec<_>>()
     });
@@ -491,58 +376,56 @@ pub fn sync(repo: &Path, pod: &str, client_id: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-fn sync_target(repo: &Path, pod: &str, remote: &str) -> Result<()> {
-    // Configuration and LFS acknowledgments must describe the same store for
-    // the entire delivery, including while a capability refresh is waiting.
-    let _registration = lock(false)?;
-    let unavailable = Command::new("git")
-        .args([
-            "config",
-            "--get",
-            &format!("remote.{remote}.rumpelpod-unavailable"),
-        ])
-        .current_dir(repo)
-        .output()?;
-    match unavailable.status.code() {
-        Some(0) => {
-            let reason = String::from_utf8(unavailable.stdout)?;
-            if !reason.trim().is_empty() {
-                return Err(anyhow::anyhow!("{}", reason.trim()));
-            }
-        }
-        Some(1) => {}
-        _ => return Err(anyhow::anyhow!("Reading delivery availability failed.")),
-    }
-    let git_dir =
-        fs::canonicalize(config_path(repo)?.context("pod repository is not initialized")?)?;
-    let output = Command::new("git")
-        .args([
-            "config",
-            "--get",
-            &format!("remote.{remote}.rumpelpod-store"),
-        ])
-        .current_dir(repo)
-        .output()?;
-    let store = match output.status.code() {
-        Some(0) => String::from_utf8(output.stdout)?.trim().to_string(),
-        Some(1) if remote == "rumpelpod" => "bootstrap".to_string(),
-        Some(1) => return Err(anyhow::anyhow!("Delivery destination identity is missing.")),
-        _ => {
-            return Err(anyhow::anyhow!(
-                "Reading delivery destination identity failed."
-            ))
-        }
+fn sync_target(
+    repo: &Path,
+    pod: &str,
+    submodule: Option<&str>,
+    request: &RegisterClientRequest,
+) -> Result<()> {
+    let store = match submodule {
+        Some(path) => request.client.submodule_stores.get(path).with_context(|| {
+            format!(
+                "Initialize submodule '{path}' in checkout {}, then run rumpel list --sync.",
+                request.client.id
+            )
+        })?,
+        None => &request.client.store_id,
     };
+    let repository = git2::Repository::open(repo)?;
+    let git_dir = fs::canonicalize(repository.commondir())?;
     let hash = hex::encode(Sha256::digest(format!("{}:{store}", git_dir.display())));
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(format!("/opt/rumpelpod/delivery-{hash}.lock"))?;
-    // Linked worktrees can share destination refs through different routes.
-    // Capture tips after the previous delivery to that store finishes, so
-    // an older snapshot cannot overwrite a newer commit through another route.
-    let _lock = Flock::lock(file, FlockArg::LockExclusive).map_err(|(_, error)| error)?;
+    // Busy recipients fail explicitly; they cannot block registration or let
+    // an older captured snapshot overwrite a newer delivery to the same store.
+    let _guard = Flock::lock(file, FlockArg::LockExclusiveNonblock).map_err(|(_, error)| {
+        anyhow::anyhow!(
+            "Delivery to checkout {} is busy. Retry sync. ({error})",
+            request.client.id
+        )
+    })?;
+    let remote = format!("rumpelpod-delivery-{store}");
+    let url = crate::git_http::repository_url(&request.base_url, submodule, Some(store))?;
+    let acknowledgments = format!("refs/rumpelpod-ack/{store}/");
+    let config = vec![
+        (format!("remote.{remote}.url"), url.clone()),
+        (
+            format!("remote.{remote}.fetch"),
+            format!("+refs/rumpelpod/*:{acknowledgments}*"),
+        ),
+        (format!("http.{url}.extraHeader"), String::new()),
+        (
+            format!("http.{url}.extraHeader"),
+            format!("Authorization: Bearer {}", request.client.token),
+        ),
+        (format!("http.{url}.followRedirects"), "false".into()),
+    ];
+    let source = is_primary(&request.client)?
+        && optional_config(&repository.config()?, "rumpelpod.source-store")?.as_ref()
+            == Some(store);
     let heads: BTreeMap<_, _> = refs(repo, "refs/heads/")?
         .into_iter()
         .map(|(name, oid)| (name.trim_start_matches("refs/heads/").to_string(), oid))
@@ -550,23 +433,29 @@ fn sync_target(repo: &Path, pod: &str, remote: &str) -> Result<()> {
     let prefix = format!("refs/rumpelpod-delivery/{hash}/");
     for (name, _) in refs(repo, &prefix)? {
         if !heads.contains_key(name.strip_prefix(&prefix).expect("snapshot prefix")) {
-            Command::new("git")
-                .args(["update-ref", "-d", &name])
-                .current_dir(repo)
-                .success()?;
+            repository.find_reference(&name)?.delete()?;
         }
     }
     for (branch, oid) in &heads {
-        Command::new("git")
-            .args(["update-ref", &format!("{prefix}{branch}"), oid])
-            .current_dir(repo)
-            .success()?;
+        repository.reference(
+            &format!("{prefix}{branch}"),
+            git2::Oid::from_str(oid)?,
+            true,
+            "delivery snapshot",
+        )?;
     }
-    let skip_lfs = crate::git::prepare_lfs_for_rumpelpod_push(repo, remote, &heads)?;
+    let skip_lfs = crate::git::prepare_lfs_for_rumpelpod_push(
+        repo,
+        &remote,
+        &heads,
+        &config,
+        &acknowledgments,
+        source,
+    )?;
     let refspec = format!("+{prefix}*:refs/rumpelpod/*@{pod}");
-    let output = Command::new("git")
+    let output = crate::git::configured_git(repo, &config)
         .env("GIT_LFS_SKIP_PUSH", if skip_lfs { "1" } else { "0" })
-        .args(["push", "--force", "--prune", "--quiet", remote, &refspec])
+        .args(["push", "--force", "--prune", "--quiet", &remote, &refspec])
         .env("GIT_HTTP_LOW_SPEED_LIMIT", "1")
         .env("GIT_HTTP_LOW_SPEED_TIME", "5")
         .current_dir(repo)
@@ -586,10 +475,10 @@ fn sync_target(repo: &Path, pod: &str, remote: &str) -> Result<()> {
     };
     // A recipient can share refs with another worktree, so absence of our
     // tracking ref does not prove that its shortcut is already gone.
-    let output = Command::new("git")
+    let output = crate::git::configured_git(repo, &config)
         .env("GIT_LFS_SKIP_PUSH", if skip_lfs { "1" } else { "0" })
         .env("LC_ALL", "C")
-        .args(["push", "--quiet", remote, &shortcut])
+        .args(["push", "--quiet", &remote, &shortcut])
         .env("GIT_HTTP_LOW_SPEED_LIMIT", "1")
         .env("GIT_HTTP_LOW_SPEED_TIME", "5")
         .current_dir(repo)

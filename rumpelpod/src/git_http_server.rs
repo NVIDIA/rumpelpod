@@ -7,7 +7,7 @@
 //! hooks validate updates before the repository's own hooks run.
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -74,8 +74,6 @@ struct PodInfo {
     pod_name: String,
     instance: Option<String>,
     source_access: bool,
-    protocol: crate::daemon::db::PodProtocol,
-    binding_lease: Option<Arc<nix::fcntl::Flock<std::fs::File>>>,
     binding_id: crate::daemon::db::PodId,
     checkout_id: String,
     store_id: String,
@@ -113,10 +111,6 @@ pub struct AmbientSshAgents {
 }
 
 impl AmbientSshAgents {
-    pub(crate) fn forget(&self, repo_path: &Path) {
-        self.state.lock().unwrap().remove(repo_path);
-    }
-
     pub fn remember(&self, repo_path: &Path, socket_path: PathBuf) {
         let mut states = self.state.lock().unwrap();
         let state = states.entry(repo_path.to_path_buf()).or_default();
@@ -222,26 +216,6 @@ impl SharedGitServerState {
             return Ok(None);
         };
         drop(conn);
-        let binding_lease = if !record.checkout_id.is_empty() {
-            Some(Arc::new(crate::daemon::checkouts::try_read_binding(
-                &crate::daemon::db::db_path()?,
-                record.id,
-            )?))
-        } else {
-            None
-        };
-        let conn = self.db.lock().unwrap();
-        let Some(current) = crate::daemon::db::get_pod_by_token(&conn, token)? else {
-            return Ok(None);
-        };
-        if current.id != record.id
-            || current.checkout_id != record.checkout_id
-            || current.store_id != record.store_id
-        {
-            return Ok(None);
-        }
-        let record = current;
-        drop(conn);
 
         let repo_path = PathBuf::from(&record.repo_path);
         if !crate::pod_metadata::checkout_matches(
@@ -251,16 +225,11 @@ impl SharedGitServerState {
         )? {
             return Ok(None);
         }
-        let instance = match record.protocol {
-            crate::daemon::db::PodProtocol::Legacy => {
-                Some(crate::pod_metadata::instance_id(&record.token))
-            }
-            crate::daemon::db::PodProtocol::MultiClient if record.manifest.is_empty() => None,
-            crate::daemon::db::PodProtocol::MultiClient => {
-                let manifest: crate::pod_metadata::Manifest =
-                    serde_json::from_str(&record.manifest)?;
-                Some(manifest.instance)
-            }
+        let instance = if record.manifest.is_empty() {
+            None
+        } else {
+            let manifest: crate::pod_metadata::Manifest = serde_json::from_str(&record.manifest)?;
+            Some(manifest.instance)
         };
         if let Some(instance) = &instance {
             if !crate::pod_metadata::owns_refs(&repo_path, &record.name, instance)? {
@@ -281,11 +250,9 @@ impl SharedGitServerState {
                 &record.git_token
             };
         Ok(Some(PodInfo {
-            binding_lease,
             binding_id: record.id,
             checkout_id: record.checkout_id,
             store_id: record.store_id,
-            protocol: record.protocol,
             instance,
             source_access,
             repo_path,
@@ -672,12 +639,7 @@ async fn lfs_download_handler(info: PodInfo, oid: &str) -> Response {
         return StatusCode::NOT_FOUND.into_response();
     }
 
-    let lease = info.binding_lease.clone();
-    let read = tokio::task::spawn_blocking(move || {
-        let _lease = lease;
-        std::fs::read(file_path)
-    })
-    .await;
+    let read = tokio::task::spawn_blocking(move || std::fs::read(file_path)).await;
     match read {
         Ok(Ok(data)) => (
             StatusCode::OK,
@@ -726,9 +688,7 @@ async fn lfs_upload_handler(info: PodInfo, oid: &str, req: Request<Body>) -> Res
         }
     }
 
-    let lease = info.binding_lease.clone();
     let write = tokio::task::spawn_blocking(move || -> Result<()> {
-        let _lease = lease;
         let parent = obj_path.parent().context("LFS object has no directory")?;
         let mut file = tempfile::NamedTempFile::new_in(parent)?;
         file.write_all(&body_bytes)?;
@@ -831,60 +791,12 @@ async fn handle_request(State(state): State<SharedGitServerState>, req: Request<
         }
     };
 
-    let legacy_fetch = info.protocol == crate::daemon::db::PodProtocol::Legacy
-        && (service == "/git-upload-pack"
-            || (service == "/info/refs" && req.uri().query() == Some("service=git-upload-pack")));
-    let legacy_advertisement = legacy_fetch && service == "/info/refs";
-
     // PATH_TRANSLATED carries the resolved filesystem path. Encoding that
     // directory as a URL would make CGI confuse literal spaces and percent
     // signs with URL escapes in submodule directory names.
     let translated_path = format!("{}{service}", served_git_dir.display());
     let new_path = format!("/rumpelpod.git{service}");
-    let (mut parts, mut body) = req.into_parts();
-    if legacy_fetch {
-        parts.headers.remove("git-protocol");
-        if service == "/git-upload-pack" {
-            let bytes = match axum::body::to_bytes(body, 64 * 1024 * 1024).await {
-                Ok(bytes) => bytes,
-                Err(_) => return StatusCode::BAD_REQUEST.into_response(),
-            };
-            let encoding = parts
-                .headers
-                .get(header::CONTENT_ENCODING)
-                .and_then(|value| value.to_str().ok());
-            let decoded = match encoding {
-                None | Some("identity") => bytes.to_vec(),
-                Some(value) if value.eq_ignore_ascii_case("gzip") => {
-                    let mut decoded = Vec::new();
-                    if flate2::read::GzDecoder::new(bytes.as_ref())
-                        .take(64 * 1024 * 1024 + 1)
-                        .read_to_end(&mut decoded)
-                        .is_err()
-                        || decoded.len() > 64 * 1024 * 1024
-                    {
-                        return StatusCode::BAD_REQUEST.into_response();
-                    }
-                    decoded
-                }
-                Some(_) => return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response(),
-            };
-            let translated = match crate::git_http::legacy_fetch_request(&decoded) {
-                Ok(translated) => translated,
-                Err(error) => {
-                    warn!("Invalid legacy Git request: {error:#}");
-                    return StatusCode::BAD_REQUEST.into_response();
-                }
-            };
-            parts.headers.remove(header::CONTENT_ENCODING);
-            parts.headers.remove(header::CONTENT_LENGTH);
-            parts.headers.remove(header::TRANSFER_ENCODING);
-            parts
-                .headers
-                .insert(header::CONTENT_LENGTH, translated.len().into());
-            body = Body::from(translated);
-        }
-    }
+    let (mut parts, body) = req.into_parts();
     // Preserve the query string when rewriting the URI.
     let new_uri_str = match parts.uri.query() {
         Some(q) => format!("{new_path}?{q}"),
@@ -969,37 +881,9 @@ async fn handle_request(State(state): State<SharedGitServerState>, req: Request<
         .env("RUMPELPOD_HOOK_BINARY", executable.to_string_lossy())
         .script_name("");
 
-    let cgi_config = if legacy_fetch {
-        cgi_config.env("GIT_PROTOCOL", "version=0")
-    } else {
-        cgi_config
-    };
-    // The backend acquires its own lease and revalidates the captured binding.
-    // Do not keep an HTTP reader while that child waits behind a queued writer.
-    drop(info.binding_lease.take());
     let mut cgi_service = CgiService::with_config(cgi_config);
 
     match cgi_service.call(req).await {
-        Ok(response) if legacy_advertisement && response.status().is_success() => {
-            let response = response.into_response();
-            let (mut parts, body) = response.into_parts();
-            let advertisement = match axum::body::to_bytes(body, 64 * 1024 * 1024).await {
-                Ok(bytes) => bytes,
-                Err(error) => {
-                    warn!("Cannot read legacy Git advertisement: {error}");
-                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-                }
-            };
-            let translated = match crate::git_http::legacy_advertisement(&advertisement) {
-                Ok(bytes) => bytes,
-                Err(error) => {
-                    warn!("Cannot translate legacy Git advertisement: {error:#}");
-                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-                }
-            };
-            parts.headers.remove(header::CONTENT_LENGTH);
-            Response::from_parts(parts, Body::from(translated))
-        }
         Ok(response) => response.into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
@@ -1039,7 +923,7 @@ async fn ssh_agent_handler(
         Some(h) if h.starts_with("Bearer ") => &h[7..],
         _ => return StatusCode::UNAUTHORIZED.into_response(),
     };
-    let mut info = match state.get_pod_info(token) {
+    let info = match state.get_pod_info(token) {
         Ok(Some(info)) => info,
         Ok(None) => return StatusCode::UNAUTHORIZED.into_response(),
         Err(error) => {
@@ -1063,7 +947,6 @@ async fn ssh_agent_handler(
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
-    drop(info.binding_lease.take());
     let ambient_ssh_agents = state.ambient_ssh_agents;
     ws.on_upgrade(move |socket| async move {
         match ssh_agent {
