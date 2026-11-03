@@ -40,6 +40,21 @@ fn record_disconnected_pod(repo: &TestRepo, home: &TestHome, name: &str, host: &
         "[]",
     )
     .unwrap();
+    let checkout = rumpelpod::pod_metadata::client_identity(repo.path(), false).unwrap();
+    let store = rumpelpod::pod_metadata::ref_store_id(repo.path()).unwrap();
+    conn.execute(
+        "UPDATE pods SET checkout_id = ?, store_id = ? WHERE id = ?",
+        rusqlite::params![checkout.id, store, i64::from(id)],
+    )
+    .unwrap();
+    rumpelpod::pod_metadata::claim_refs(
+        repo.path(),
+        host,
+        name,
+        &rumpelpod::pod_metadata::instance_id(&token),
+        &None,
+    )
+    .unwrap();
     db::update_pod_status(&conn, id, PodStatus::Ready).unwrap();
     id
 }

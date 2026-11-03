@@ -3731,6 +3731,12 @@ impl DaemonServer {
         )
         .map_err(&mark_error)?;
 
+        // Error reporting takes this mutex too, so release it before mapping the result.
+        let recorded = self.db.lock().unwrap().execute(
+            "UPDATE pods SET container_id = ? WHERE id = ?",
+            rusqlite::params![backend_container_id, i64::from(pod_id)],
+        );
+        recorded.map_err(|error| mark_error(error.into()))?;
         self.container_ids.lock().unwrap().ids.insert(
             (repo_path.to_path_buf(), pod_name.0.clone()),
             backend_container_id,

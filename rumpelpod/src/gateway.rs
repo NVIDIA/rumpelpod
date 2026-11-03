@@ -18,7 +18,6 @@
 //!
 //! Host branches live at their native `refs/heads/*`.  The current HEAD
 //! commit is advertised by upload-pack from the checkout's private Git directory.
-//! Legacy runtimes receive that HEAD through a virtual advertisement alias.
 //!
 //! Pod branches live under `refs/rumpelpod/`:
 //! - `refs/rumpelpod/<branch>@<pod>` for each branch in a pod.

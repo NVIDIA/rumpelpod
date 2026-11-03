@@ -217,6 +217,21 @@ fn resolve_registration(request: &RegisterClientRequest) -> Result<RegisterClien
     Ok(request)
 }
 
+fn set_remote_url(config: &mut git2::Config, key: &str, url: &str) -> Result<()> {
+    if let Some(old) = optional_config(config, key)?.filter(|old| old != url) {
+        // A retired port may belong to an unrelated server after reconnect.
+        for setting in ["extraHeader", "followRedirects"] {
+            match config.remove(&format!("http.{old}.{setting}")) {
+                Ok(()) => {}
+                Err(error) if error.code() == git2::ErrorCode::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    config.set_str(key, url)?;
+    Ok(())
+}
+
 fn configure(
     repo: &Path,
     pod: &str,
@@ -240,7 +255,7 @@ fn configure(
             &format!("Authorization: Bearer {}", request.client.token),
         )?;
         config.set_bool(&format!("http.{url}.followRedirects"), false)?;
-        config.set_str(&format!("{remote}.url"), &url)?;
+        set_remote_url(&mut config, &format!("{remote}.url"), &url)?;
         config.set_str(
             &format!("{remote}.push"),
             &format!("+refs/heads/*:refs/rumpelpod/*@{pod}"),
@@ -250,7 +265,7 @@ fn configure(
             config.set_str("rumpelpod.source-store", store)?;
         }
     } else {
-        config.set_str(&format!("{remote}.url"), "PUSH_DISABLED")?;
+        set_remote_url(&mut config, &format!("{remote}.url"), "PUSH_DISABLED")?;
     }
     if primary {
         config.set_str("rumpelpod.primary-client", id)?;
@@ -265,36 +280,27 @@ fn configure(
             &format!("Authorization: Bearer {token}"),
         )?;
         config.set_bool(&format!("http.{url}.followRedirects"), false)?;
-        config.set_str("remote.host.url", &url)?;
-        config.set_str("remote.rumpelpod.url", &url)?;
+        set_remote_url(&mut config, "remote.host.url", &url)?;
+        set_remote_url(&mut config, "remote.rumpelpod.url", &url)?;
     }
     Ok(())
 }
 
 fn refs(repo: &Path, prefix: &str) -> Result<BTreeMap<String, String>> {
     let repository = git2::Repository::open(repo)?;
-    let references = repository.references()?;
-    references
-        .filter_map(|reference| {
-            let result = (|| {
-                let reference = reference?;
-                let name = reference.name().context("non-UTF-8 Git ref")?;
-                if !name.starts_with(prefix) {
-                    return Ok(None);
-                }
-                let oid = reference
-                    .resolve()?
-                    .target()
-                    .context("Git ref has no target")?;
-                Ok(Some((name.to_string(), oid.to_string())))
-            })();
-            match result {
-                Ok(None) => None,
-                Ok(Some(value)) => Some(Ok(value)),
-                Err(error) => Some(Err(error)),
-            }
-        })
-        .collect()
+    let mut refs = BTreeMap::new();
+    for reference in repository.references()? {
+        let reference = reference?;
+        let name = reference.name().context("non-UTF-8 Git ref")?;
+        if name.starts_with(prefix) {
+            let oid = reference
+                .resolve()?
+                .target()
+                .context("Git ref has no target")?;
+            refs.insert(name.to_string(), oid.to_string());
+        }
+    }
+    Ok(refs)
 }
 
 fn write_json(path: &Path, value: &impl serde::Serialize) -> Result<()> {

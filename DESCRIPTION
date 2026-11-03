@@ -31,3 +31,7 @@ snapshots through integration tests.
 Apply the same ref ownership rules to Kubernetes and reject control
 operations on incomplete Docker bindings. Pass captured Git
 configuration without parsing URL characters as option delimiters.
+
+Keep failed creations removable by recording Kubernetes backend identity
+and releasing database guards before error reporting. Remove obsolete
+tunnel credentials when reconnection changes their destination.

@@ -342,12 +342,10 @@ pub fn claim_refs(
 }
 
 pub fn owns_refs(repo: &Path, pod: &str, instance: &str) -> Result<bool> {
-    Ok(ref_owner_snapshot(repo, pod)?
-        .map(|bytes| {
-            serde_json::from_slice::<RefOwner>(&bytes).map(|owner| owner.instance == instance)
-        })
-        .transpose()?
-        .unwrap_or(false))
+    match ref_owner_snapshot(repo, pod)? {
+        Some(bytes) => Ok(serde_json::from_slice::<RefOwner>(&bytes)?.instance == instance),
+        None => Ok(false),
+    }
 }
 
 // Ownership stays fixed through backend completion. Shared readers permit
