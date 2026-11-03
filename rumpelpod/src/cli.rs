@@ -534,8 +534,9 @@ pub struct DeleteCommand {
     /// Forget local tracking without contacting the host
     ///
     /// Use when a host or cluster is permanently gone. Removes local pod
-    /// metadata and Git tracking refs; any remote resources are left untouched.
-    /// Unmerged commits still require confirmation or --force.
+    /// metadata and attempts Git ref cleanup. Leftover resources are reported;
+    /// remote resources are not deleted. Unmerged commits still require --force
+    /// or confirmation.
     #[arg(long, conflicts_with = "wait")]
     pub forget: bool,
 }

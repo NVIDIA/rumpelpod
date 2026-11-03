@@ -66,12 +66,19 @@ pub fn delete(cmd: &DeleteCommand) -> Result<()> {
                 continue;
             }
         };
-        if let Err(e) = client.delete_pod(pod_name, repo_path.clone(), cmd.wait, cmd.forget) {
-            eprintln!("failed to delete pod '{name}': {e}");
-            if !cmd.forget {
-                eprintln!("if the host is permanently gone, use --forget to remove local tracking");
+        match client.delete_pod(pod_name, repo_path.clone(), cmd.wait, cmd.forget) {
+            Ok(warnings) => {
+                for warning in warnings {
+                    eprintln!("warning: {warning}");
+                }
             }
-            failed += 1;
+            Err(error) => {
+                eprintln!("failed to delete pod '{name}': {error}");
+                if !cmd.forget {
+                    eprintln!("retry deletion, or use --forget to abandon cleanup and remove local tracking");
+                }
+                failed += 1;
+            }
         }
     }
 

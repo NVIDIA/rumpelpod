@@ -35,3 +35,7 @@ configuration without parsing URL characters as option delimiters.
 Keep failed creations removable by recording Kubernetes backend identity
 and releasing database guards before error reporting. Remove obsolete
 tunnel credentials when reconnection changes their destination.
+
+Keep deletion intent until every cleanup step succeeds so users can
+retry after partial removal. Explicit forgetting reports leftover
+resources instead of silently discarding a failed cleanup.

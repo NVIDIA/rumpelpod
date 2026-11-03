@@ -331,6 +331,7 @@ struct DeletePodRequest {
 #[derive(Debug, Serialize, Deserialize)]
 struct DeletePodResponse {
     deleted: bool,
+    warnings: Vec<String>,
 }
 
 /// Response body for delete_all_pods endpoint.
@@ -576,7 +577,7 @@ pub trait Daemon: Send + Sync + 'static {
         repo_path: PathBuf,
         wait: bool,
         forget: bool,
-    ) -> Result<()>;
+    ) -> Result<Vec<String>>;
 
     // GET /pod
     // Lists all pods for a given repository.
@@ -909,7 +910,7 @@ impl Daemon for DaemonClient {
         repo_path: PathBuf,
         wait: bool,
         forget: bool,
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         let url = self.url.join("/pod")?;
         let description = format!("deleting pod '{}'", pod_name.0);
         let request = DeletePodRequest {
@@ -926,8 +927,8 @@ impl Daemon for DaemonClient {
             .send()
             .map_err(|e| anyhow::anyhow!("failed to send request: {e}"))?;
 
-        let _: DeletePodResponse = read_sse_result(response, &description)?;
-        Ok(())
+        let result: DeletePodResponse = read_sse_result(response, &description)?;
+        Ok(result.warnings)
     }
 
     fn list_pods(
@@ -1725,13 +1726,16 @@ async fn delete_pod_handler<D: Daemon>(
 ) -> Response {
     let name = request.pod_name.0.clone();
     streaming_result_response(format!("deleting pod '{name}'..."), move || {
-        daemon.delete_pod(
+        let warnings = daemon.delete_pod(
             request.pod_name,
             request.repo_path,
             request.wait,
             request.forget,
         )?;
-        Ok(DeletePodResponse { deleted: true })
+        Ok(DeletePodResponse {
+            deleted: true,
+            warnings,
+        })
     })
 }
 

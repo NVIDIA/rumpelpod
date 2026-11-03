@@ -159,6 +159,14 @@ impl DaemonServer {
         container: &str,
         expected_name: &str,
     ) -> Result<()> {
+        if db::get_pod(&self.db.lock().unwrap(), repo, expected_name)?.is_some_and(|record| {
+            matches!(
+                record.status,
+                db::PodStatus::Deleting | db::PodStatus::DeleteFailed
+            )
+        }) {
+            return Ok(());
+        }
         let owner = crate::pod_metadata::ref_owner_snapshot(repo, expected_name)?;
         let executor = self.host_executor_async(host).await?;
         let (manifest, container_id) = executor.read_manifest(container).await?;

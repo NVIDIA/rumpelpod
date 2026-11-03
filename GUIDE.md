@@ -88,13 +88,21 @@ Use `rumpel list --sync` to connect to the configured host, discover pods, and s
 `rumpel list --host ssh://dev-box --sync` selects another host explicitly.
 Without `--sync`, listing uses local state and does not connect to the host.
 
-If a pod's host or Kubernetes cluster is permanently gone, use
-`rumpel delete --forget NAME [NAME ...]` to remove its local tracking without
-contacting the host. This removes the pod's metadata and Git tracking refs;
-any containers or other resources that still exist on the host are left
-untouched. Pods with unmerged commits still require confirmation, or
-`--force` when running without a terminal. `--forget` cannot be combined
-with `--wait`, which waits for actual container removal.
+A failed deletion remains listed as `deleting` until cleanup succeeds. Run
+`rumpel delete --wait NAME` again to retry and see any error directly. Backend
+removal is idempotent, so retrying also works after the container is already gone.
+Discovery preserves that pending deletion's original identity. Backend removal
+attempts time out rather than retaining the lifecycle lease indefinitely.
+
+To abandon cleanup, use `rumpel delete --forget NAME [NAME ...]`. It does not
+contact the host. It removes local tracking and attempts Git ref cleanup, but
+prints warnings if refs or ownership records could not be cleaned. Remote
+resources are not removed by `--forget`, and the CLI reports that explicitly.
+Pending creation cleanup must be cancelled before tracking can be forgotten.
+
+`--force` permits discarding unmerged commits; it does not implicitly forget a
+failed deletion. Unmerged commits still require confirmation or `--force` with
+`--forget`. `--forget` cannot be combined with `--wait`.
 
 ## Container configuration
 

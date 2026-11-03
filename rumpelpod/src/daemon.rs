@@ -5426,6 +5426,12 @@ impl DaemonServer {
             self.emit_status_changed(&repo_path, &pod_name.0);
             return Ok(());
         }
+        if let Some(ref record) = pod_record {
+            let conn = self.db.lock().unwrap();
+            db::update_pod_status(&conn, record.id, db::PodStatus::Deleting)?;
+        }
+
+        self.emit_status_changed(&repo_path, &pod_name.0);
         let host = match pod_record.as_ref() {
             Some(record) => serde_json::from_str::<Host>(&record.host)?,
             None => Host::Localhost {
@@ -5460,12 +5466,6 @@ impl DaemonServer {
             .transpose()?
             .flatten();
 
-        if let Some(ref record) = pod_record {
-            let conn = self.db.lock().unwrap();
-            db::update_pod_status(&conn, record.id, db::PodStatus::Deleting)?;
-        }
-
-        self.emit_status_changed(&repo_path, &pod_name.0);
         match connection_disposition {
             PodConnectionDisposition::Remove => {
                 self.connections.remove_pod(&repo_path, &pod_name.0);
@@ -5479,104 +5479,42 @@ impl DaemonServer {
         self.cleanup_codex_runtime_async(&repo_path, &pod_name.0)
             .await;
 
-        // Drop the backend-specific handles up-front so any exec
-        // sessions inside the container are cleaned up before we try
-        // to remove it.  The docker overlay unmount only finishes
-        // once exec sessions have gone away.
-        // K8s delete is a quick API call, so wait inline.  Docker
-        // overlay unmounts are sometimes slow and unreliable, so the
-        // non-wait path runs deletion in a background task with
-        // retries and only marks the DB record removed on success.
-        if is_k8s || wait {
-            let result = match compose_project.as_ref() {
-                Some(project) => project.delete_instance(&executor, &instance).await,
-                None => {
-                    if identity_missing || is_k8s {
+        let daemon = self.handle();
+        let name = pod_name.0.clone();
+        let cleanup = async move {
+            let _guard = lifecycle_guard;
+            // A timeout preserves the intent even if remote deletion finishes later.
+            crate::control::bounded("removing pod backend", async {
+                match compose_project.as_ref() {
+                    Some(project) => project.delete_instance(&executor, &instance).await,
+                    None if identity_missing || is_k8s => {
                         executor.delete_creation_async(&instance).await
-                    } else {
-                        executor.delete_async(&pod_id).await
                     }
+                    None => executor.delete_async(&pod_id).await,
                 }
-            };
-            if result.is_ok() {
-                self.container_ids
-                    .lock()
-                    .unwrap()
-                    .ids
-                    .remove(&(repo_path.clone(), pod_name.0.clone()));
-                self.cleanup_local_pod_refs(&repo_path, &pod_name)?;
-                let conn = self.db.lock().unwrap();
-                db::delete_pod(&conn, &repo_path, &pod_name.0)?;
-                drop(conn);
-                self.emit_status_changed(&repo_path, &pod_name.0);
-            }
-            result?;
+            })
+            .await?;
+            daemon
+                .container_ids
+                .lock()
+                .unwrap()
+                .ids
+                .remove(&(repo_path.clone(), pod_name.0.clone()));
+            // The binding is the retry record, including after the backend is gone.
+            daemon.cleanup_local_pod_refs(&repo_path, &pod_name)?;
+            db::delete_pod(&daemon.db.lock().unwrap(), &repo_path, &pod_name.0)?;
+            daemon.emit_status_changed(&repo_path, &pod_name.0);
+            Ok::<(), anyhow::Error>(())
+        };
+        if is_k8s || wait {
+            cleanup.await?;
         } else {
-            let daemon = self.handle();
-            let repo_path = repo_path.clone();
-            let pod_name = pod_name.clone();
             crate::async_runtime::RUNTIME.spawn(async move {
-                let _lifecycle_guard = lifecycle_guard;
-                let delays_secs = [0, 10, 60];
-                for (attempt, &delay) in delays_secs.iter().enumerate() {
-                    if delay > 0 {
-                        tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
-                    }
-                    let result = match compose_project.as_ref() {
-                        Some(project) => project.delete_instance(&executor, &instance).await,
-                        None => {
-                            if identity_missing || is_k8s {
-                                executor.delete_creation_async(&instance).await
-                            } else {
-                                executor.delete_async(&pod_id).await
-                            }
-                        }
-                    };
-                    match result {
-                        Ok(()) => {
-                            daemon
-                                .container_ids
-                                .lock()
-                                .unwrap()
-                                .ids
-                                .remove(&(repo_path.clone(), pod_name.0.clone()));
-                            if let Err(error) = daemon.cleanup_local_pod_refs(&repo_path, &pod_name)
-                            {
-                                error!("cleaning deleted pod refs: {error:#}");
-                            }
-                            let conn = daemon.db.lock().unwrap();
-                            let _ = db::delete_pod(&conn, &repo_path, &pod_name.0);
-                            drop(conn);
-                            let _ = daemon.events_tx.send(DaemonEvent::PodStatusChanged {
-                                repository: repo_path.to_string_lossy().into_owned(),
-                                pod: pod_name.0.clone(),
-                            });
-                            return;
-                        }
-                        Err(e) => {
-                            error!(
-                                "delete attempt {} for pod '{}' failed: {}",
-                                attempt + 1,
-                                pod_name.0,
-                                e
-                            );
-                        }
-                    }
+                if let Err(error) = cleanup.await {
+                    error!("Pod '{name}' remains deleting: {error:#}. Retry rumpel delete --wait {name}, or use --forget to abandon cleanup.");
                 }
-                let name = &pod_name.0;
-                error!("all delete attempts failed for pod '{name}'");
-                let conn = daemon.db.lock().unwrap();
-                if let Ok(Some(record)) = db::get_pod(&conn, &repo_path, &pod_name.0) {
-                    let _ = db::update_pod_status(&conn, record.id, db::PodStatus::DeleteFailed);
-                }
-                drop(conn);
-                let _ = daemon.events_tx.send(DaemonEvent::PodStatusChanged {
-                    repository: repo_path.to_string_lossy().into_owned(),
-                    pod: pod_name.0,
-                });
             });
         }
-
         Ok(())
     }
 
@@ -5903,7 +5841,7 @@ impl Daemon for DaemonServer {
         repo_path: PathBuf,
         wait: bool,
         forget: bool,
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         if forget && wait {
             return Err(anyhow::anyhow!("--forget cannot be combined with --wait"));
         }
@@ -5920,12 +5858,19 @@ impl Daemon for DaemonServer {
                 .unwrap()
                 .ids
                 .remove(&(repo_path.clone(), pod_name.0.clone()));
-            self.cleanup_local_pod_refs(&repo_path, &pod_name)?;
+            let mut warnings = vec![format!(
+                "Remote resources for pod '{pod_name}' were not removed by --forget."
+            )];
+            if let Err(error) = self.cleanup_local_pod_refs(&repo_path, &pod_name) {
+                warnings.push(format!(
+                    "Local Git refs and ownership for pod '{pod_name}' may remain: {error:#}"
+                ));
+            }
             let conn = self.db.lock().unwrap();
             db::delete_pod(&conn, &repo_path, &pod_name.0)?;
             drop(conn);
             self.emit_status_changed(&repo_path, &pod_name.0);
-            return Ok(());
+            return Ok(warnings);
         }
         self.validate_named_scope(&repo_path, &pod_name.0, None)?;
         self.delete_pod_impl(
@@ -5934,7 +5879,8 @@ impl Daemon for DaemonServer {
             wait,
             Some(lifecycle_guard),
             PodConnectionDisposition::Remove,
-        )
+        )?;
+        Ok(Vec::new())
     }
 
     fn list_pods(
@@ -6019,6 +5965,12 @@ impl Daemon for DaemonServer {
         {
             let mut cache = self.container_ids.lock().unwrap();
             for pod in &db_pods {
+                if matches!(
+                    pod.status,
+                    db::PodStatus::Deleting | db::PodStatus::DeleteFailed
+                ) {
+                    continue;
+                }
                 let Some(Some(status_map)) = status_maps.get(&pod.host) else {
                     continue;
                 };
