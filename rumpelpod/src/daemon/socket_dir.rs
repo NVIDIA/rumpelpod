@@ -11,8 +11,7 @@ use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 use tokio::net::UnixListener;
 
-/// The persistent lock is outside `sockets`, so startup cleanup cannot
-/// unlink a lock another process is waiting to acquire.
+/// The lock file must survive cleanup; replacing it would allow two owners.
 pub(crate) struct DaemonSocketDir {
     path: PathBuf,
     _lock: File,
@@ -73,8 +72,7 @@ impl DaemonSocketDir {
             .context("creating private Codex socket directory")?;
         let path = directory.path().join("proxy.sock");
         let canonical = fs::canonicalize(directory.path())?.join("proxy.sock");
-        // Even the canonical /private/tmp spelling must fit macOS's 104-byte
-        // sun_path, including its NUL. IDs never include unbounded user paths.
+        // macOS allows 104 bytes including NUL, and resolves /tmp to /private/tmp.
         if path.as_os_str().as_encoded_bytes().len() >= 104
             || canonical.as_os_str().as_encoded_bytes().len() >= 104
         {
@@ -94,8 +92,7 @@ impl DaemonSocketDir {
     }
 }
 
-/// Keep ownership locked until proxy tasks have stopped too. Their cleanup
-/// cannot race a new daemon acquiring the same namespace.
+/// Keep the daemon lock held during proxy cleanup.
 pub(crate) struct ProxySocketDir {
     directory: tempfile::TempDir,
     _owner: Arc<DaemonSocketDir>,

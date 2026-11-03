@@ -121,8 +121,7 @@ fn daemon_sockets_isolate_coexisting_daemons_and_lock_endpoint() {
         .unwrap()
         .ino();
 
-    // A duplicate must fail before touching either live namespace or the
-    // control listener. Parent-directory aliases must map to the same lock.
+    // A parent-directory symlink must not bypass the ownership lock.
     let alias = runtime.path().join("alias");
     symlink(runtime.path(), &alias).unwrap();
     let mut duplicate = spawn(&first_home, &alias.join("first.sock"));
@@ -179,8 +178,6 @@ fn daemon_sockets_restart_reclaims_crash_leftovers() {
     assert!(stale.try_exists().unwrap(), "SIGKILL cannot run cleanup");
 
     let mut restarted = spawn(&home, &socket);
-    // The old control socket exists after SIGKILL; wait for a successful
-    // connection, rather than mistaking its existence for readiness.
     wait_for_listener(&mut restarted, &socket);
     assert!(!stale.try_exists().unwrap());
     assert_eq!(
@@ -248,8 +245,7 @@ fn daemon_sockets_socket_activation_uses_inherited_identity() {
         .env("XDG_STATE_HOME", home.path().join("state"))
         .env("RUMPELPOD_DAEMON_SOCKET", &configured_socket)
         .env("LISTEN_FDS", "1");
-    // Socket activation passes the listening descriptor at fd 3 across exec.
-    // Only async-signal-safe descriptor operations run between fork and exec.
+    // Only async-signal-safe calls are allowed here; activation requires fd 3.
     unsafe {
         command.pre_exec(move || {
             if libc::dup2(fd, 3) == -1 || libc::fcntl(3, libc::F_SETFD, 0) == -1 {

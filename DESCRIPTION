@@ -1,19 +1,7 @@
-Keep Codex sockets private and daemon-owned
+Use Unix sockets for the Codex TUI
 
-Use a private Unix socket for the local Codex frontend proxy so the TUI
-connection does not expose a loopback TCP port. Codex 0.131.0 (May 18,
-2026) introduced frontend Unix socket support. Keep socket paths short
-enough for macOS, restrict access through a mode-0700 directory, and
-remove the socket when the proxy stops. Exercise the real frontend and
-cleanup.
-
-Scope proxy sockets to a hash of the daemon control socket path. Hold a
-private ownership lock outside the socket tree so concurrent daemons and
-integration tests cannot clean each other's live sockets. Reclaim crash
-leftovers only after acquiring the lock. Use normal process termination
-and reclaim any remaining sockets on the next daemon startup.
-Keep the lock file stable across restarts. Bound canonical socket paths
-for macOS and reject untrusted ownership paths before cleanup.
-
-Use the inherited listener identity under socket activation, preserving
-the service manager-owned control socket across daemon restarts.
+The Codex TUI also supports Unix sockets, so there is no need to
+expose a loopback TCP port to other local users. Use a private
+socket directory instead, with short paths for macOS and a per-
+daemon lock so startup can remove stale sockets without disturbing
+another daemon.

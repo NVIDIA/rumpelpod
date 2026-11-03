@@ -14,8 +14,7 @@ use crate::common::pod_command;
 #[test]
 fn codex_frontend_uses_private_unix_socket() {
     let (home, repo, _executor, daemon) = setup_codex_test_repo();
-    // Install the real package before wrapping only the host frontend. The
-    // wrapper records the endpoint while the real TUI exercises its transport.
+    // Install Codex before wrapping the host CLI to record its arguments.
     pod_command(&repo, &daemon)
         .args([
             "enter",
@@ -64,8 +63,7 @@ fn codex_frontend_uses_private_unix_socket() {
         fs::metadata(directory).unwrap().permissions().mode() & 0o777,
         0o700
     );
-    // Canonicalization adds /private on macOS. Both spellings must fit its
-    // sockaddr_un.sun_path, including the trailing NUL byte.
+    // Allow for macOS's /private prefix and the terminating NUL.
     assert!(socket.as_os_str().as_encoded_bytes().len() < 104);
     assert!(
         fs::canonicalize(&socket)

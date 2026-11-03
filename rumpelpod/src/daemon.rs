@@ -5464,9 +5464,6 @@ impl DaemonServer {
         }
     }
 
-    /// Keep a private Unix endpoint available while the pod connection owns
-    /// its proxy, so the local TUI can reconnect without exposing a TCP port.
-    /// The accept loop removes its socket directory when that ownership ends.
     pub(crate) fn ensure_codex_proxy(
         &self,
         repo_path: &Path,
@@ -6604,8 +6601,7 @@ pub fn run_daemon() -> Result<()> {
     };
     let socket = std::path::absolute(socket)?;
     fs::create_dir_all(socket.parent().context("daemon socket has no parent")?)?;
-    // Acquire ownership before opening the database or removing the control
-    // socket, so a duplicate daemon cannot disturb the running instance.
+    // Lock first so a second daemon cannot unlink the live control socket.
     let socket_dir = socket_dir::DaemonSocketDir::acquire(&socket)?;
     let _guard = crate::async_runtime::RUNTIME.enter();
 

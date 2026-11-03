@@ -230,8 +230,7 @@ fn build_codex_spec(
         write_codex_credentials(&pod)?;
     }
 
-    // A private Unix socket restricts access to this user without exposing
-    // a TCP listener. Codex supports this frontend transport since 0.131.0.
+    // Codex 0.131.0+ can use a Unix socket restricted to the current user.
     let proxy =
         daemon.ensure_codex_proxy(repo_path, pod_name, container_url, container_token, bypass)?;
 
