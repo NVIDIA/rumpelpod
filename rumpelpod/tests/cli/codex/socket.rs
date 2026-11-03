@@ -9,14 +9,24 @@ use std::time::{Duration, Instant};
 use rumpelpod::CommandExt;
 
 use super::common::{setup_codex_test_repo, CodexSession};
-use crate::common::{launch_pod_via_daemon, pod_command};
+use crate::common::pod_command;
 
 #[test]
 fn codex_frontend_uses_private_unix_socket() {
     let (home, repo, _executor, daemon) = setup_codex_test_repo();
     // Install the real package before wrapping only the host frontend. The
     // wrapper records the endpoint while the real TUI exercises its transport.
-    launch_pod_via_daemon(&repo, &daemon, "test");
+    pod_command(&repo, &daemon)
+        .args([
+            "enter",
+            "--create",
+            "test",
+            "--",
+            "/opt/rumpelpod/bin/codex",
+            "--version",
+        ])
+        .success()
+        .expect("install the real Codex package in the pod");
     let codex = daemon.bin_dir.join("codex");
     fs::rename(&codex, daemon.bin_dir.join("real-codex")).expect("move Codex symlink");
     fs::write(
