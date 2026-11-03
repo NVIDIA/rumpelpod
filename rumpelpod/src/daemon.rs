@@ -2427,8 +2427,7 @@ pub(crate) const PI_CONFIG_COPIED_SENTINEL: &str = ".pi/agent/.rumpelpod-config-
 pub(crate) const GROK_CONTAINER_BIN: &str = "/opt/rumpelpod/bin/grok";
 
 struct CodexProxyHandle {
-    port: u16,
-    token: String,
+    socket_path: PathBuf,
     bypass: Arc<AtomicBool>,
     container_url: String,
     container_token: String,
@@ -2436,8 +2435,7 @@ struct CodexProxyHandle {
 }
 
 pub(crate) struct CodexProxyEndpoint {
-    pub(crate) port: u16,
-    pub(crate) token: String,
+    pub(crate) socket_path: PathBuf,
 }
 
 /// Enables test-only paths in container-serve.  Detected via the
@@ -5464,11 +5462,9 @@ impl DaemonServer {
         }
     }
 
-    /// Idempotently bind a per-pod loopback TCP listener that
-    /// proxies WebSocket traffic to the pod server's /codex endpoint.
-    /// Returns the listener port and local capability token.  The codex
-    /// TUI process gets the token in its environment and dials the port
-    /// via `--remote ws://127.0.0.1:{port}`.
+    /// Keep a private Unix endpoint available while the pod connection owns
+    /// its proxy, so the local TUI can reconnect without exposing a TCP port.
+    /// The accept loop removes its socket directory when that ownership ends.
     pub(crate) fn ensure_codex_proxy(
         &self,
         repo_path: &Path,
@@ -5745,11 +5741,6 @@ impl DaemonServer {
         }));
         Ok(connection)
     }
-}
-
-pub(crate) fn generate_codex_proxy_token() -> String {
-    let bytes: [u8; 32] = rand::random();
-    hex::encode(bytes)
 }
 
 impl Daemon for DaemonServer {

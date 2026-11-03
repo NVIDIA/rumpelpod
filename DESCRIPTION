@@ -1,0 +1,8 @@
+Keep the Codex frontend proxy off the TCP loopback interface
+
+Use a private Unix socket for the local Codex frontend proxy so the TUI
+connection does not expose a loopback TCP port. Codex 0.131.0 (May 18,
+2026) introduced frontend Unix socket support. Keep socket paths short
+enough for macOS, restrict access through a mode-0700 directory, and
+remove the socket when the proxy stops. Exercise the real frontend and
+cleanup.

@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -881,32 +882,40 @@ impl PodConnection {
                 {
                     handle.bypass.store(bypass, Ordering::Relaxed);
                     return Ok(CodexProxyEndpoint {
-                        port: handle.port,
-                        token: handle.token.clone(),
+                        socket_path: handle.socket_path.clone(),
                     });
                 }
             }
         }
 
-        let listener =
-            std::net::TcpListener::bind("127.0.0.1:0").context("binding codex proxy listener")?;
+        // macOS has a 104-byte socket path limit, and its default TMPDIR can
+        // be long. A private directory under /tmp also protects access on
+        // systems that do not enforce permissions on the socket itself.
+        let directory = tempfile::Builder::new()
+            .prefix("rumpel-codex-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .context("creating private codex proxy directory")?;
+        let socket_path = directory.path().join("proxy.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket_path)
+            .context("binding codex proxy listener")?;
+        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))
+            .context("restricting codex proxy socket permissions")?;
         listener
             .set_nonblocking(true)
             .context("setting nonblocking")?;
-        let port = listener.local_addr()?.port();
 
         let tokio_listener =
-            tokio::net::TcpListener::from_std(listener).context("converting to tokio listener")?;
+            tokio::net::UnixListener::from_std(listener).context("converting to tokio listener")?;
 
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(0);
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-        let token = crate::daemon::generate_codex_proxy_token();
         let bypass = Arc::new(AtomicBool::new(bypass));
         tokio::task::spawn(crate::codex::run_codex_proxy(
             tokio_listener,
+            directory,
             container_url.clone(),
             container_token.clone(),
-            token.clone(),
             Arc::clone(&bypass),
             ready_tx,
             cancel_rx,
@@ -916,15 +925,14 @@ impl PodConnection {
             .context("waiting for codex proxy accept loop")?;
 
         self.resources.lock().unwrap().codex_proxy = Some(CodexProxyHandle {
-            port,
-            token: token.clone(),
+            socket_path: socket_path.clone(),
             bypass,
             container_url,
             container_token,
             _cancel_tx: cancel_tx,
         });
 
-        Ok(CodexProxyEndpoint { port, token })
+        Ok(CodexProxyEndpoint { socket_path })
     }
 
     pub fn notify_host_connected(&self) {
