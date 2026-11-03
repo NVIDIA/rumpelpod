@@ -657,6 +657,80 @@ fn mount_persists_across_restarts() {
     assert_eq!(stdout.trim(), "persisted");
 }
 
+#[test]
+fn mount_bind_remote_isolates_clients_and_replacements() {
+    if !matches!(crate::executor::executor_mode(), ExecutorMode::Docker) {
+        crate::executor::skip_test();
+        return;
+    }
+    let a = TestRepo::new();
+    let b = TestRepo::new();
+    let a_home = TestHome::new();
+    let b_home = TestHome::new();
+    let remote = SshRemoteHost::start();
+    write_ssh_config(&a_home, &[&remote]);
+    write_ssh_config(&b_home, &[&remote]);
+    let a_daemon = TestDaemon::start(&a_home);
+    let b_daemon = TestDaemon::start(&b_home);
+    for (repo, content) in [(&a, "first"), (&b, "second")] {
+        let source = repo.path().join("bind-src");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("value"), content).unwrap();
+        let source = source.display();
+        write_devcontainer_with_mounts(
+            repo,
+            &format!(r#"[{{"type":"bind","source":"{source}","target":"/mnt/data"}}]"#),
+        );
+        fs::write(
+            repo.path().join(".rumpelpod.json"),
+            serde_json::to_vec(&serde_json::json!({"host": remote.ssh_spec()})).unwrap(),
+        )
+        .unwrap();
+    }
+    // Equal pod names in different repository namespaces must not imply that
+    // these private copies of client files share a writable Docker volume.
+    for (repo, daemon) in [(&a, &a_daemon), (&b, &b_daemon)] {
+        pod_command(repo, daemon)
+            .args(["enter", "--create", "same-name", "--", "true"])
+            .success()
+            .unwrap();
+    }
+    for (repo, daemon, content) in [(&a, &a_daemon, "first"), (&b, &b_daemon, "second")] {
+        let actual = pod_command(repo, daemon)
+            .args(["enter", "same-name", "--", "cat", "/mnt/data/value"])
+            .success()
+            .unwrap();
+        assert_eq!(actual, content.as_bytes());
+    }
+    pod_command(&a, &a_daemon)
+        .args([
+            "enter",
+            "same-name",
+            "--",
+            "touch",
+            "/mnt/data/old-instance",
+        ])
+        .success()
+        .unwrap();
+    pod_command(&a, &a_daemon)
+        .args(["delete", "--force", "--wait", "same-name"])
+        .success()
+        .unwrap();
+    pod_command(&a, &a_daemon)
+        .args([
+            "enter",
+            "--create",
+            "same-name",
+            "--",
+            "test",
+            "!",
+            "-e",
+            "/mnt/data/old-instance",
+        ])
+        .success()
+        .unwrap();
+}
+
 /// Bind mounts on remote Docker hosts are converted to volumes and
 /// populated via tar upload.  The source directory contents should
 /// appear at the target path inside the container.

@@ -766,6 +766,22 @@ async fn handle_request(State(state): State<SharedGitServerState>, req: Request<
         )
             .into_response();
     };
+    if let Some(store) = endpoint.store {
+        match crate::pod_metadata::ref_store_matches(&served_git_dir, store) {
+            Ok(true) => {}
+            Ok(false) => {
+                return (
+                    StatusCode::CONFLICT,
+                    "The delivery Git store changed. Run rumpel list --sync.",
+                )
+                    .into_response()
+            }
+            Err(error) => {
+                warn!("Cannot validate delivery Git store: {error:#}");
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+        }
+    }
     if endpoint.delivery {
         info.source_access = false;
     }
@@ -918,6 +934,8 @@ async fn handle_request(State(state): State<SharedGitServerState>, req: Request<
         .env("RUMPELPOD_CHECKOUT_ID", &info.checkout_id)
         .env("RUMPELPOD_STORE_ID", &info.store_id)
         .env("RUMPELPOD_REF_REPO", info.repo_path.to_string_lossy())
+        .env("RUMPELPOD_DELIVERY_STORE", endpoint.store.unwrap_or(""))
+        .env("RUMPELPOD_SERVED_GIT_DIR", served_git_dir.to_string_lossy())
         .env(
             "RUMPELPOD_REF_INSTANCE",
             info.instance.as_deref().unwrap_or(""),

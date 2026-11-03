@@ -328,6 +328,17 @@ pub fn host_backend() -> Result<u8> {
         // receive-pack if its HTTP parent exits before the ref update.
         fcntl(&**guard, FcntlArg::F_SETFD(FdFlag::empty()))?;
     }
+    let store = std::env::var("RUMPELPOD_DELIVERY_STORE")?;
+    if !store.is_empty()
+        && !crate::pod_metadata::ref_store_matches(
+            Path::new(&std::env::var("RUMPELPOD_SERVED_GIT_DIR")?),
+            &store,
+        )?
+    {
+        return Err(anyhow::anyhow!(
+            "The delivery Git store changed. Run rumpel list --sync."
+        ));
+    }
     Err(Command::new(std::env::var("RUMPELPOD_GIT_BACKEND")?)
         .exec()
         .into())

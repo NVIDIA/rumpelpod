@@ -628,6 +628,112 @@ fn multi_client_sync_discovers_and_connects_without_creator_database() {
 }
 
 #[test]
+fn multi_client_overlay_retry_preserves_replacement() {
+    match executor_mode() {
+        ExecutorMode::Docker => {}
+        ExecutorMode::Podman | ExecutorMode::Ssh | ExecutorMode::K8s => {
+            crate::executor::skip_test();
+            return;
+        }
+    }
+    let a = TestRepo::new();
+    let b = TestRepo::new();
+    let a_home = TestHome::new();
+    let b_home = TestHome::new();
+    let _executor = ExecutorResources::setup(&a_home);
+    b_home.link_local_bin("docker");
+    let docker = a_home.bin_dir().join("docker");
+    let real_docker = fs::canonicalize(&docker).unwrap();
+    let blocked = a_home.path().join("setup-blocked");
+    let release = a_home.path().join("release-error");
+    fs::remove_file(&docker).unwrap();
+    fs::write(
+        &docker,
+        formatdoc! {r#"
+        #!/bin/sh
+        case " $* " in
+            *" container-serve "*)
+                echo $$ > '{blocked}'
+                while [ ! -f '{release}' ]; do sleep 0.05; done
+                echo '.git/index.lock: No such file or directory' >&2
+                exit 1
+                ;;
+        esac
+        exec '{real_docker}' "$@"
+    "#, blocked=blocked.display(), release=release.display(), real_docker=real_docker.display()},
+    )
+    .unwrap();
+    fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
+    let a_daemon = TestDaemon::start(&a_home);
+    let b_daemon = TestDaemon::start(&b_home);
+    let namespace = a.path().file_name().unwrap().to_str().unwrap();
+    for repo in [&a, &b] {
+        write_test_devcontainer(repo, "", "");
+        fs::write(
+            repo.path().join(".rumpelpod.json"),
+            serde_json::to_vec(&serde_json::json!({"repoName": namespace})).unwrap(),
+        )
+        .unwrap();
+    }
+    let mut creation = TestProcess::spawn(
+        pod_command(&a, &a_daemon).args(["enter", "--create", "test", "--", "true"]),
+    );
+    wait_for_pid(&blocked);
+    pod_command(&b, &b_daemon)
+        .args(["list", "--sync"])
+        .success()
+        .unwrap();
+    pod_command(&b, &b_daemon)
+        .args(["delete", "--force", "--wait", "test"])
+        .success()
+        .unwrap();
+    pod_command(&b, &b_daemon)
+        .args([
+            "enter",
+            "--create",
+            "test",
+            "--",
+            "sh",
+            "-c",
+            "echo irreplaceable > work.txt && git add work.txt && git commit --no-verify -m replacement",
+        ])
+        .success()
+        .unwrap();
+    let name = rumpelpod::pod_metadata::pod_id(
+        &rumpelpod::daemon::protocol::PodName::new("test").unwrap(),
+        b.path(),
+    )
+    .unwrap();
+    let replacement = Command::new("docker")
+        .args(["inspect", "--format", "{{.Id}}", name.as_str()])
+        .success()
+        .unwrap();
+    // The old creator receives its failure only after the other checkout has
+    // published useful work in a replacement with the same Docker name.
+    fs::write(&release, "").unwrap();
+    creation.failure(Duration::from_secs(30), "old creation must fail safely");
+    let current = Command::new("docker")
+        .args(["inspect", "--format", "{{.Id}}", name.as_str()])
+        .success()
+        .unwrap();
+    assert_eq!(
+        current, replacement,
+        "recovery replaced another client's pod"
+    );
+    let contents = pod_command(&b, &b_daemon)
+        .args(["enter", "test", "--", "cat", "work.txt"])
+        .success()
+        .unwrap();
+    assert_eq!(contents, b"irreplaceable\n");
+    let commit = Command::new("git")
+        .args(["log", "-1", "--format=%s", "refs/rumpelpod/test"])
+        .current_dir(b.path())
+        .success()
+        .unwrap();
+    assert_eq!(String::from_utf8(commit).unwrap().trim(), "replacement");
+}
+
+#[test]
 fn multi_client_creation_conflict_imports_for_next_enter() {
     if !executor_supports_stop() {
         return;
@@ -1011,6 +1117,7 @@ fn multi_client_backend_fences_replacement_until_git_exits() {
         .args(["git-hook", "host-backend"])
         .env("RUMPELPOD_REF_REPO", repo.path())
         .env("RUMPELPOD_REF_INSTANCE", "old")
+        .env("RUMPELPOD_DELIVERY_STORE", "")
         .env("POD_NAME", "test")
         .env("RUMPELPOD_GIT_BACKEND", &backend)
         .env("GATE", gate.path());

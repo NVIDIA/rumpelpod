@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 pub(crate) fn repository_url(
     base_url: &str,
     submodule: Option<&str>,
-    delivery: bool,
+    delivery_store: Option<&str>,
 ) -> Result<String> {
     let mut url = url::Url::parse(base_url)?;
     if url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
@@ -23,8 +23,9 @@ pub(crate) fn repository_url(
             .path_segments_mut()
             .map_err(|()| anyhow::anyhow!("Git gateway URL has no path segments."))?;
         path.clear();
-        if delivery {
+        if let Some(store) = delivery_store {
             path.push("delivery");
+            path.push(store);
         }
         if let Some(submodule) = submodule {
             path.push("submodules");
@@ -51,6 +52,7 @@ pub(crate) struct RepositoryEndpoint<'a> {
     pub repository: RepositoryTarget<'a>,
     pub operation: RepositoryOperation<'a>,
     pub delivery: bool,
+    pub store: Option<&'a str>,
     pub base_path: &'a str,
 }
 
@@ -62,18 +64,20 @@ impl<'a> RepositoryEndpoint<'a> {
             .rsplit_once("/rumpelpod.git")
             .context("Missing Git repository endpoint.")?;
         let base_path = &path[..path.len() - service.len()];
-        let (delivery, address) = if address == "/delivery" {
-            (true, "")
-        } else if address.starts_with("/delivery/") {
-            (true, &address["/delivery".len()..])
+        let (store, address) = if let Some(delivery) = address.strip_prefix("/delivery/") {
+            let (store, repository) = delivery.split_once('/').unwrap_or((delivery, ""));
+            if store.is_empty() || !store.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+                return Err(anyhow::anyhow!("Invalid delivery store identity."));
+            }
+            (Some(store), repository)
         } else {
-            (false, address)
+            (None, address.strip_prefix('/').unwrap_or(address))
         };
         let repository = if address.is_empty() {
             RepositoryTarget::Root
         } else {
             let encoded = address
-                .strip_prefix("/submodules/")
+                .strip_prefix("submodules/")
                 .context("Unknown Git repository endpoint.")?;
             if encoded.is_empty() {
                 return Err(anyhow::anyhow!("Missing submodule path."));
@@ -101,7 +105,8 @@ impl<'a> RepositoryEndpoint<'a> {
         Ok(Self {
             repository,
             operation,
-            delivery,
+            delivery: store.is_some(),
+            store,
             base_path,
         })
     }

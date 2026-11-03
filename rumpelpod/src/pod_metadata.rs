@@ -167,6 +167,16 @@ pub fn checkout_matches(repo: &Path, checkout_id: &str, store_id: &str) -> Resul
     Ok(serde_json::from_slice::<ClientIdentity>(&bytes)?.id == store_id)
 }
 
+pub(crate) fn ref_store_matches(git_dir: &Path, expected: &str) -> Result<bool> {
+    let repository = git2::Repository::open(git_dir)?;
+    let bytes = match fs::read(repository.commondir().join("rumpelpod-client.json")) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    Ok(serde_json::from_slice::<ClientIdentity>(&bytes)?.id == expected)
+}
+
 pub fn delivery_token(source_token: &str) -> String {
     hex::encode(Sha256::digest(format!("delivery:{source_token}")))
 }

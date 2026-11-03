@@ -1061,3 +1061,130 @@ fn submodule_repository_endpoints_preserve_protocol_named_paths() {
         assert_eq!(downloaded, format!("{path}\n").as_bytes());
     }
 }
+
+#[test]
+fn submodule_replacement_rejects_stale_delivery_and_restores_lfs() {
+    match executor::executor_mode() {
+        executor::ExecutorMode::Docker => {}
+        executor::ExecutorMode::Podman
+        | executor::ExecutorMode::Ssh
+        | executor::ExecutorMode::K8s => {
+            executor::skip_test();
+            return;
+        }
+    }
+    let (parent, _child, sub_name) = create_test_repo_with_submodule();
+    let home = TestHome::new();
+    let executor = ExecutorResources::setup(&home);
+    let daemon = TestDaemon::start(&home);
+    write_test_devcontainer(&parent, "RUN apk add --no-cache git-lfs", "");
+    fs::write(parent.path().join(".rumpelpod.json"), &executor.json).unwrap();
+    pod_command(&parent, &daemon)
+        .args([
+            "enter",
+            "--create",
+            "test",
+            "--",
+            "sh",
+            "-c",
+            indoc! {r#"
+            set -eu
+            cd child-sub
+            git config user.name Test
+            git config user.email test@example.com
+            git lfs install --local
+            git lfs track '*.bin'
+            printf 'replacement payload\n' > payload.bin
+            git add .gitattributes payload.bin
+            git commit --no-verify -m 'Preserve LFS after replacing a submodule'
+        "#},
+        ])
+        .success()
+        .unwrap();
+    let sub = parent.path().join(&sub_name);
+    let old_git = fs::canonicalize(rumpelpod::gateway::resolve_git_dir(&sub).unwrap()).unwrap();
+    let head = get_pod_ref_commit(&old_git, "refs/rumpelpod/test").unwrap();
+    let pointer = Command::new("git")
+        .args(["show", "refs/rumpelpod/test:payload.bin"])
+        .current_dir(&sub)
+        .success()
+        .unwrap();
+    let pointer = String::from_utf8(pointer).unwrap();
+    let oid = pointer
+        .lines()
+        .find_map(|line| line.strip_prefix("oid sha256:"))
+        .unwrap();
+    // Fetched source refs are also old-store acknowledgments. Keeping them in
+    // the pod must not excuse an upload to a replacement primary submodule.
+    Command::new("git")
+        .args(["update-ref", "refs/heads/lfs-source", &head])
+        .current_dir(&sub)
+        .success()
+        .unwrap();
+    pod_command(&parent, &daemon)
+        .args([
+            "exec", "test", "--", "git", "-C", &sub_name, "fetch", "host",
+        ])
+        .success()
+        .unwrap();
+    fs::remove_dir_all(&sub).unwrap();
+    fs::remove_dir_all(&old_git).unwrap();
+    Command::new("git")
+        .args([
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--init",
+        ])
+        .current_dir(parent.path())
+        .success()
+        .unwrap();
+    let replacement_git = rumpelpod::gateway::resolve_git_dir(&sub).unwrap();
+    let stale = pod_command(&parent, &daemon)
+        .args([
+            "exec",
+            "test",
+            "--",
+            "sh",
+            "-c",
+            indoc! {r#"
+            set -eu
+            cd child-sub
+            id=$(git config rumpelpod.primary-client)
+            git push "rumpelpod-client-$id"
+        "#},
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !stale.status.success(),
+        "stale delivery unexpectedly succeeded"
+    );
+    assert_eq!(
+        get_pod_ref_commit(&replacement_git, "refs/rumpelpod/test"),
+        None
+    );
+    assert_eq!(
+        get_pod_ref_commit(&replacement_git, "refs/rumpelpod/test@test"),
+        None
+    );
+    pod_command(&parent, &daemon)
+        .args(["list", "--sync"])
+        .success()
+        .unwrap();
+    assert_eq!(
+        get_pod_ref_commit(&replacement_git, "refs/rumpelpod/test"),
+        Some(head.clone())
+    );
+    assert_eq!(
+        get_pod_ref_commit(&replacement_git, "refs/rumpelpod/test@test"),
+        Some(head)
+    );
+    let object = replacement_git
+        .join("lfs/objects")
+        .join(&oid[..2])
+        .join(&oid[2..4])
+        .join(oid);
+    assert_eq!(fs::read(object).unwrap(), b"replacement payload\n");
+}

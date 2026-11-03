@@ -52,3 +52,11 @@ remove cached refs that an unfinished creation does not own.
 Give Compose workspaces ordinary pod container names so Docker enforces
 name collisions. Keep creation metadata on that workspace, and clean
 failed attempts by creation identity without affecting an existing pod.
+
+Fence recovery cleanup by creation identity so a delayed setup failure
+cannot remove another client's replacement. Give uploaded remote bind
+copies private container volumes instead of sharing by pod name.
+
+Bind branch delivery and its LFS acknowledgments to the destination Git
+store so replacing a submodule cannot silently inherit old delivery
+evidence. Serialize capability changes with deliveries.

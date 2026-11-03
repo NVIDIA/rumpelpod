@@ -414,7 +414,16 @@ fn remote_tracking_ancestors(
             .output()?;
         match output.status.code() {
             Some(0) => {
-                if String::from_utf8(output.stdout)?.trim() == id {
+                let source_store =
+                    crate::pod_clients::git_config_value(repo_path, "rumpelpod.source-store")?;
+                let delivery_store = crate::pod_clients::git_config_value(
+                    repo_path,
+                    &format!("remote.{remote}.rumpelpod-store"),
+                )?;
+                if String::from_utf8(output.stdout)?.trim() == id
+                    && source_store.is_some()
+                    && source_store == delivery_store
+                {
                     command.arg("refs/remotes/host/");
                 }
             }

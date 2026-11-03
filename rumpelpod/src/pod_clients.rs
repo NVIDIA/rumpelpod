@@ -96,13 +96,21 @@ pub fn primary_route() -> Result<Option<RegisterClientRequest>> {
     Ok(None)
 }
 
-fn lock() -> Result<Flock<File>> {
+fn lock(exclusive: bool) -> Result<Flock<File>> {
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open("/opt/rumpelpod/clients.lock")?;
-    Flock::lock(file, FlockArg::LockExclusive).map_err(|(_, error)| error.into())
+    Flock::lock(
+        file,
+        if exclusive {
+            FlockArg::LockExclusive
+        } else {
+            FlockArg::LockShared
+        },
+    )
+    .map_err(|(_, error)| error.into())
 }
 
 pub fn registrations() -> Result<Vec<RegisterClientRequest>> {
@@ -132,8 +140,22 @@ fn git_config(repo: &Path, key: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn git_config_value(repo: &Path, key: &str) -> Result<Option<String>> {
+    let output = Command::new("git")
+        .args(["config", "--local", "--get", key])
+        .current_dir(repo)
+        .output()?;
+    match output.status.code() {
+        Some(0) => Ok(Some(String::from_utf8(output.stdout)?.trim().to_string())),
+        Some(1) => Ok(None),
+        _ => Err(anyhow::anyhow!(
+            "Reading pod Git configuration failed ({key})."
+        )),
+    }
+}
+
 pub fn register(repo: &Path, pod: &str, request: &RegisterClientRequest) -> Result<bool> {
-    let _lock = lock()?;
+    let _lock = lock(true)?;
     register_request_locked(repo, pod, request)
 }
 
@@ -155,7 +177,7 @@ pub fn refresh_capabilities(
     pod: &str,
     capabilities: &crate::pod_metadata::ClientCapabilities,
 ) -> Result<()> {
-    let _lock = lock()?;
+    let _lock = lock(true)?;
     let mut request = registrations()?
         .into_iter()
         .find(|request| request.client.id == capabilities.id)
@@ -235,7 +257,7 @@ fn store_registration_locked(request: &RegisterClientRequest) -> Result<()> {
 }
 
 pub fn store_bootstrap_route(request: &RegisterClientRequest) -> Result<()> {
-    let _lock = lock()?;
+    let _lock = lock(true)?;
     let request = resolve_registration_locked(request)?;
     store_registration_locked(&request)
 }
@@ -316,7 +338,29 @@ fn register_locked(
     git_config(repo, "rumpelpod.pod-name", pod)?;
     let id = &request.client.id;
     let remote = format!("rumpelpod-client-{id}");
-    let url = crate::git_http::repository_url(&request.base_url, submodule, true)?;
+    // A failed configuration write must not publish a new URL alongside the
+    // previous store's lock identity or LFS acknowledgments.
+    git_config(
+        repo,
+        &format!("remote.{remote}.rumpelpod-unavailable"),
+        "Client registration did not finish. Reconnect or run rumpel list --sync.",
+    )?;
+    let store_key = format!("remote.{remote}.rumpelpod-store");
+    if git_config_value(repo, &store_key)?.is_some_and(|store| store != request.client.store_id) {
+        // A replacement store has not acknowledged any of the old store's LFS
+        // payloads, even if its route and checkout identity are unchanged.
+        for name in refs(repo, &format!("refs/remotes/{remote}/"))?.keys() {
+            Command::new("git")
+                .args(["update-ref", "-d", name])
+                .current_dir(repo)
+                .success()?;
+        }
+    }
+    let url = crate::git_http::repository_url(
+        &request.base_url,
+        submodule,
+        Some(&request.client.store_id),
+    )?;
     git_config(
         repo,
         &format!("http.{url}.extraHeader"),
@@ -345,6 +389,9 @@ fn register_locked(
     let primary = is_primary(&request.client)?;
     if primary {
         git_config(repo, "rumpelpod.primary-client", id)?;
+        if git_config_value(repo, "rumpelpod.source-store")?.is_none() {
+            git_config(repo, "rumpelpod.source-store", &request.client.store_id)?;
+        }
     }
     // A previously unavailable submodule becomes usable only after its route
     // and destination identity have both been installed.
@@ -445,6 +492,9 @@ pub fn sync(repo: &Path, pod: &str, client_id: Option<&str>) -> Result<()> {
 }
 
 fn sync_target(repo: &Path, pod: &str, remote: &str) -> Result<()> {
+    // Configuration and LFS acknowledgments must describe the same store for
+    // the entire delivery, including while a capability refresh is waiting.
+    let _registration = lock(false)?;
     let unavailable = Command::new("git")
         .args([
             "config",

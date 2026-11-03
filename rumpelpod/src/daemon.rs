@@ -1258,7 +1258,7 @@ struct ResolvedLaunch<'a> {
     local_env_vars: HashMap<String, String>,
     client_env: HashMap<String, String>,
     /// Docker mount list with bind mounts on remote hosts already
-    /// converted to named volumes.  Unused by the k8s path, which
+    /// converted to volumes.  Unused by the k8s path, which
     /// builds its own mount spec.
     mounts: Vec<devcontainer::MountObject>,
     /// Host-side bind mount sources that get tar-uploaded into the
@@ -1274,7 +1274,7 @@ struct ResolvedLaunch<'a> {
     docker_socket: Option<PathBuf>,
 }
 
-/// On remote hosts, convert bind mounts to named volumes so the container
+/// On remote hosts, convert bind mounts to volumes so the container
 /// can be created without referencing the developer's filesystem.  Returns
 /// the (possibly converted) mount list and the original bind source/target
 /// pairs that still need to be uploaded.
@@ -1282,6 +1282,7 @@ fn split_bind_mounts(
     mounts: Vec<devcontainer::MountObject>,
     host: &Host,
     pod_name: &str,
+    protocol: db::PodProtocol,
 ) -> (Vec<devcontainer::MountObject>, Vec<BindSource>) {
     if !host.is_remote() {
         return (mounts, Vec::new());
@@ -1302,15 +1303,22 @@ fn split_bind_mounts(
             target: m.target.clone(),
         });
 
-        // Deterministic volume name so re-creation reuses the same volume.
-        let hash_input = format!("{pod_name}\0{}", m.target);
-        let hash = Sha256::digest(hash_input.as_bytes());
-        let short_hash = hex::encode(&hash[..6]);
-        let volume_name = format!("rumpelpod-bind-{short_hash}");
+        let source = match protocol {
+            // Reconstruct the saved mount names when managing an older pod.
+            db::PodProtocol::Legacy => {
+                let hash_input = format!("{pod_name}\0{}", m.target);
+                let hash = Sha256::digest(hash_input.as_bytes());
+                let short_hash = hex::encode(&hash[..6]);
+                Some(format!("rumpelpod-bind-{short_hash}"))
+            }
+            // An upload belongs to this container, even if another client is
+            // creating a pod with the same name or replacing this instance.
+            db::PodProtocol::MultiClient => None,
+        };
 
         converted.push(devcontainer::MountObject {
             mount_type: devcontainer::MountType::Volume,
-            source: Some(volume_name),
+            source,
             target: m.target,
             // Writable so we can copy data in; original read_only is not
             // preserved (documented limitation for now).
@@ -2691,7 +2699,7 @@ impl DaemonServer {
         let devcontainer = compatibility::parse_devcontainer(record)?;
         let all_mounts = devcontainer.resolved_mounts()?;
         check_no_unresolved_mount_vars(&all_mounts)?;
-        let (mounts, _) = split_bind_mounts(all_mounts, host, &record.name);
+        let (mounts, _) = split_bind_mounts(all_mounts, host, &record.name, record.protocol);
         let project_id = compatibility::pod_id(record)?;
         let host_conn = self.connections.get_or_create_host(host)?;
         let docker_socket = self.engine_cli_socket(&host_conn)?;
@@ -4173,7 +4181,12 @@ impl DaemonServer {
             .iter()
             .any(|mount| mount.mount_type == MountType::Bind);
         let mount_targets: Vec<String> = all_mounts.iter().map(|m| m.target.clone()).collect();
-        let (mounts, bind_sources) = split_bind_mounts(all_mounts, &docker_host, &pod_name.0);
+        let (mounts, bind_sources) = split_bind_mounts(
+            all_mounts,
+            &docker_host,
+            &pod_name.0,
+            db::PodProtocol::MultiClient,
+        );
 
         let container_repo_path = devcontainer.container_repo_path(&repo_path);
         let git_dir = fs::canonicalize(repo_path.join(".git")).context("resolving .git dir")?;
@@ -4552,7 +4565,8 @@ impl DaemonServer {
 
         let all_mounts = devcontainer.resolved_mounts()?;
         check_no_unresolved_mount_vars(&all_mounts)?;
-        let (mounts, bind_sources) = split_bind_mounts(all_mounts, &docker_host, &pod_name.0);
+        let (mounts, bind_sources) =
+            split_bind_mounts(all_mounts, &docker_host, &pod_name.0, protocol);
         let container_repo_path = devcontainer.container_repo_path(&repo_path);
         let compose_model = if source_compose_config.is_empty() {
             None
@@ -5031,15 +5045,16 @@ impl DaemonServer {
                     "overlay2 setup error, removing container and retrying: {:#}",
                     first_err
                 );
-                let delete_result = if let Some(project) = compose_project.as_ref() {
-                    project.down_async().await?;
-                    executor.delete_creation_async(&creation::id(&token)).await
-                } else {
-                    executor.delete_async(&exec_pod_id).await
-                };
-                if let Err(e) = delete_result {
-                    error!("failed to remove broken container {exec_pod_id}: {e}");
+                if let Some(project) = compose_project.as_ref() {
+                    project.down_async().await.map_err(&mark_error)?;
                 }
+                // Another client can replace the failed pod before recovery.
+                // Its reused name must never authorize deleting that replacement.
+                executor
+                    .delete_creation_async(&creation::id(&token))
+                    .await
+                    .context("removing failed creation before retry")
+                    .map_err(&mark_error)?;
                 self.container_ids
                     .lock()
                     .unwrap()

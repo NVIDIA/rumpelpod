@@ -266,7 +266,7 @@ pub fn setup_git_impl(req: &GitSetupRequest) -> Result<()> {
 }
 
 pub(crate) fn refresh_gateway_urls_impl(req: &GitGatewayRefreshRequest) -> Result<()> {
-    let repo_url = crate::git_http::repository_url(&req.base_url, None, false)?;
+    let repo_url = crate::git_http::repository_url(&req.base_url, None, None)?;
     configure_gateway_urls(&req.repo_path, &repo_url, &req.token)?;
     refresh_submodule_gateway_urls(&req.repo_path, &req.base_url, &req.token)?;
     Ok(())
@@ -820,7 +820,7 @@ fn refresh_submodule_gateway_url(
 ) -> Result<()> {
     let sub_path = container_repo_path.join(&sub.displaypath);
     let displaypath = &sub.displaypath;
-    let sub_url = crate::git_http::repository_url(base_url, Some(displaypath), false)?;
+    let sub_url = crate::git_http::repository_url(base_url, Some(displaypath), None)?;
 
     let parent_dir = submodule_parent_dir(container_repo_path, sub);
     let submodule_url_key = format!("submodule.{}.url", sub.name);
@@ -860,7 +860,7 @@ pub fn setup_submodules_impl(req: &GitSetupSubmodulesRequest) -> Result<()> {
             let mut all = Vec::new();
             for sub in &subs {
                 let displaypath = &sub.displaypath;
-                let sub_url = crate::git_http::repository_url(base_url, Some(displaypath), false)?;
+                let sub_url = crate::git_http::repository_url(base_url, Some(displaypath), None)?;
 
                 Command::new("git")
                     .args(["submodule", "init", &sub.path])
@@ -957,7 +957,7 @@ fn configure_submodule(
         .args(["config", "rumpelpod.pod-name", pod_name])
         .current_dir(&sub_path)
         .success()?;
-    let sub_url = crate::git_http::repository_url(base_url, Some(displaypath), false)?;
+    let sub_url = crate::git_http::repository_url(base_url, Some(displaypath), None)?;
     let push_refspec = format!("+refs/heads/*:refs/rumpelpod/*@{pod_name}");
 
     // Resolve the git dir (submodules use gitlink files)

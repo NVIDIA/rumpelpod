@@ -100,8 +100,11 @@ and holds the discovery labels and manifest. Docker rejects another workspace
 with that name. Each creation has its own Compose project, so cleanup can target
 the failed attempt without touching the existing pod. Discovery reads completion
 from the workspace itself and can repair an unfinished local database record.
-Named volumes, bind mounts, and explicitly external resources retain their
-configured sharing behavior. They are not isolated merely by sharing a pod.
+Named volumes, local bind mounts, and explicitly external resources retain
+their configured sharing behavior. Remote bind mounts uploaded by the client
+use anonymous container volumes, so unrelated namespaces and replacement
+instances cannot overwrite one another's copies. Recovery cleanup targets the
+failed creation identity even when another client has reused its pod name.
 
 Recreation captures a private recovery checkpoint on disk before deletion. Git
 history, HEAD, dirty files, cached LFS contents, and agent archives remain
@@ -164,6 +167,11 @@ lock before delivery, preserving the registered URL, credentials, and primary
 identity. Transport and capability generations are tracked independently using
 that clock. An older capability refresh is rejected, while a transport setup
 that finishes later retains capabilities already published by explicit sync.
+
+Delivery URLs include the destination Git store identity. A replaced submodule
+store rejects the old route until explicit sync refreshes it. Refresh discards
+acknowledgments from the previous store and runs exclusively with delivery, so
+a replacement cannot inherit evidence that it already has missing LFS objects.
 
 This refresh is separate from creating a tunnel. A healthy connection does
 not need to be replaced, and ordinary `enter` and `exec` do not gain requests.

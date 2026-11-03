@@ -223,7 +223,8 @@ Unless noted below, rumpelpod ignores them with a warning when they appear.
 - `userEnvProbe` is supported but behaves differently: the probe runs once when the pod is first created and the result is cached for the container's lifetime.
   Changes to shell init files do not take effect until the pod is recreated.
 - Bind mounts work fully only when containers run locally.
-  On remote machines and Kubernetes, the source is copied into the pod once at creation and never synchronized back.
+  On remote machines and Kubernetes, the source is copied into private container storage once at creation and never synchronized back.
+  Recreating the pod uploads a fresh copy; save edits outside the workspace with `rumpel cp` first.
   Use `rumpel cp` to move files across the boundary manually.
 
 One further consequence of the git-based workspace is that untracked and gitignored files from the local checkout are not present in the container.
