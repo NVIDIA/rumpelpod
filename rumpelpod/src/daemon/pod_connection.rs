@@ -870,6 +870,7 @@ impl PodConnection {
         container_url: String,
         container_token: String,
         bypass: bool,
+        socket_dir: &Arc<super::socket_dir::DaemonSocketDir>,
     ) -> Result<CodexProxyEndpoint> {
         {
             let resources = self.resources.lock().unwrap();
@@ -881,32 +882,23 @@ impl PodConnection {
                 {
                     handle.bypass.store(bypass, Ordering::Relaxed);
                     return Ok(CodexProxyEndpoint {
-                        port: handle.port,
-                        token: handle.token.clone(),
+                        socket_path: handle.socket_path.clone(),
                     });
                 }
             }
         }
 
-        let listener =
-            std::net::TcpListener::bind("127.0.0.1:0").context("binding codex proxy listener")?;
-        listener
-            .set_nonblocking(true)
-            .context("setting nonblocking")?;
-        let port = listener.local_addr()?.port();
-
-        let tokio_listener =
-            tokio::net::TcpListener::from_std(listener).context("converting to tokio listener")?;
+        let (tokio_listener, directory) = socket_dir.bind_codex()?;
+        let socket_path = directory.socket_path();
 
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(0);
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-        let token = crate::daemon::generate_codex_proxy_token();
         let bypass = Arc::new(AtomicBool::new(bypass));
         tokio::task::spawn(crate::codex::run_codex_proxy(
             tokio_listener,
+            directory,
             container_url.clone(),
             container_token.clone(),
-            token.clone(),
             Arc::clone(&bypass),
             ready_tx,
             cancel_rx,
@@ -916,15 +908,14 @@ impl PodConnection {
             .context("waiting for codex proxy accept loop")?;
 
         self.resources.lock().unwrap().codex_proxy = Some(CodexProxyHandle {
-            port,
-            token: token.clone(),
+            socket_path: socket_path.clone(),
             bypass,
             container_url,
             container_token,
             _cancel_tx: cancel_tx,
         });
 
-        Ok(CodexProxyEndpoint { port, token })
+        Ok(CodexProxyEndpoint { socket_path })
     }
 
     pub fn notify_host_connected(&self) {

@@ -8,6 +8,7 @@ pub mod host_connection;
 pub mod pod_connection;
 pub mod protocol;
 pub mod reconnect;
+pub(crate) mod socket_dir;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -390,6 +391,7 @@ pub struct DaemonServer {
     /// outlive any single client connection so the user can detach
     /// (Ctrl-a d) and reattach to the same TUI process.
     pty_sessions: crate::pty_session::PtySessions,
+    socket_dir: Arc<socket_dir::DaemonSocketDir>,
     /// Backend container ids served by plain `list` (no --sync).
     container_ids: Mutex<ContainerIdCache>,
     /// Invalidation stream consumed by editor integrations.
@@ -2427,8 +2429,7 @@ pub(crate) const PI_CONFIG_COPIED_SENTINEL: &str = ".pi/agent/.rumpelpod-config-
 pub(crate) const GROK_CONTAINER_BIN: &str = "/opt/rumpelpod/bin/grok";
 
 struct CodexProxyHandle {
-    port: u16,
-    token: String,
+    socket_path: PathBuf,
     bypass: Arc<AtomicBool>,
     container_url: String,
     container_token: String,
@@ -2436,8 +2437,7 @@ struct CodexProxyHandle {
 }
 
 pub(crate) struct CodexProxyEndpoint {
-    pub(crate) port: u16,
-    pub(crate) token: String,
+    pub(crate) socket_path: PathBuf,
 }
 
 /// Enables test-only paths in container-serve.  Detected via the
@@ -5464,11 +5464,6 @@ impl DaemonServer {
         }
     }
 
-    /// Idempotently bind a per-pod loopback TCP listener that
-    /// proxies WebSocket traffic to the pod server's /codex endpoint.
-    /// Returns the listener port and local capability token.  The codex
-    /// TUI process gets the token in its environment and dials the port
-    /// via `--remote ws://127.0.0.1:{port}`.
     pub(crate) fn ensure_codex_proxy(
         &self,
         repo_path: &Path,
@@ -5481,7 +5476,7 @@ impl DaemonServer {
             .connections
             .pod(repo_path, pod_name)
             .with_context(|| format!("no pod connection for pod '{pod_name}'"))?;
-        connection.ensure_codex_proxy(container_url, container_token, bypass)
+        connection.ensure_codex_proxy(container_url, container_token, bypass, &self.socket_dir)
     }
 
     fn delete_pod_impl(
@@ -5745,11 +5740,6 @@ impl DaemonServer {
         }));
         Ok(connection)
     }
-}
-
-pub(crate) fn generate_codex_proxy_token() -> String {
-    let bytes: [u8; 32] = rand::random();
-    hex::encode(bytes)
 }
 
 impl Daemon for DaemonServer {
@@ -6597,13 +6587,28 @@ impl Daemon for DaemonServer {
 }
 
 pub fn run_daemon() -> Result<()> {
+    let mut listenfd = ListenFd::from_env();
+    let inherited = listenfd
+        .take_unix_listener(0)
+        .context("taking inherited daemon listener")?;
+    let socket = match &inherited {
+        Some(listener) => listener
+            .local_addr()?
+            .as_pathname()
+            .context("inherited daemon listener has no filesystem path")?
+            .to_path_buf(),
+        None => socket_path()?,
+    };
+    let socket = std::path::absolute(socket)?;
+    fs::create_dir_all(socket.parent().context("daemon socket has no parent")?)?;
+    // Lock first so a second daemon cannot unlink the live control socket.
+    let socket_dir = socket_dir::DaemonSocketDir::acquire(&socket)?;
+    let _guard = crate::async_runtime::RUNTIME.enter();
+
     // Initialize database
     let db_path = db::db_path()?;
     let db_conn = db::open_db(&db_path)?;
     let db = Arc::new(Mutex::new(db_conn));
-
-    // Enter the runtime context so UnixListener::bind can register with the reactor
-    let _guard = crate::async_runtime::RUNTIME.enter();
 
     // Create shared state for the git HTTP server.  The server
     // validates tokens by querying the database directly.
@@ -6646,24 +6651,10 @@ pub fn run_daemon() -> Result<()> {
         }
     }
 
-    let mut listenfd = ListenFd::from_env();
-    let listener = if let Some(listener) = listenfd
-        .take_unix_listener(0)
-        .context("failed to take inherited unix listener")?
-    {
+    let listener = if let Some(listener) = inherited {
         listener.set_nonblocking(true)?;
         UnixListener::from_std(listener)?
     } else {
-        let socket = socket_path()?;
-
-        // The fallback socket dir (/tmp/rumpelpod-<uid>/) may not exist yet
-        if let Some(parent) = socket.parent() {
-            std::fs::create_dir_all(parent).with_context(|| {
-                let parent = parent.display();
-                format!("failed to create {parent}")
-            })?;
-        }
-
         // Remove stale socket file if it exists
         if socket.exists() {
             std::fs::remove_file(&socket)?;
@@ -6683,6 +6674,7 @@ pub fn run_daemon() -> Result<()> {
         localhost_server_port: localhost_server.port,
         connections,
         pty_sessions: crate::pty_session::PtySessions::new(),
+        socket_dir: socket_dir.clone(),
         container_ids: Mutex::new(ContainerIdCache::default()),
         events_tx,
         lifecycle_locks: PodLifecycleLocks::default(),

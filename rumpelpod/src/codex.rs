@@ -43,11 +43,7 @@ use crate::git::get_repo_root;
 use crate::pty_attach;
 use crate::pty_session::{serve_ws_session_with_params, SessionSpec, SessionWatch};
 
-const CODEX_PROXY_TOKEN_ENV: &str = "RUMPELPOD_CODEX_PROXY_TOKEN";
 pub(crate) const CODEX_MAX_MESSAGE_SIZE: usize = 128 * 1024 * 1024;
-type WsServerRequest = tungstenite::handshake::server::Request;
-type WsServerResponse = tungstenite::handshake::server::Response;
-type WsServerErrorResponse = tungstenite::handshake::server::ErrorResponse;
 
 pub fn codex(cmd: &CodexCommand) -> Result<()> {
     let repo_root = get_repo_root()?;
@@ -234,19 +230,15 @@ fn build_codex_spec(
         write_codex_credentials(&pod)?;
     }
 
-    // Bind a per-pod loopback proxy that forwards to the pod's /codex.
-    // The codex TUI dials it via `--remote`; we cannot use a Unix
-    // socket here because we do not control the codex CLI.
+    // Codex 0.131.0+ can use a Unix socket restricted to the current user.
     let proxy =
         daemon.ensure_codex_proxy(repo_path, pod_name, container_url, container_token, bypass)?;
 
-    let remote_url = format!("ws://127.0.0.1:{}", proxy.port);
+    let remote_url = format!("unix://{}", proxy.socket_path.display());
     let mut cmd = vec![
         codex_bin.to_string_lossy().into_owned(),
         "--remote".to_string(),
         remote_url,
-        "--remote-auth-token-env".to_string(),
-        CODEX_PROXY_TOKEN_ENV.to_string(),
     ];
     // Let Codex choose the latest remote thread, or start one when history is
     // empty, without interpreting the frontend's protocol traffic.
@@ -265,7 +257,7 @@ fn build_codex_spec(
         name: codex_session_name(repo_path, pod_name),
         cmd,
         workdir: None,
-        env: vec![format!("{CODEX_PROXY_TOKEN_ENV}={}", proxy.token)],
+        env: Vec::new(),
         on_spawn: Some(Box::new(move |watch| {
             tokio::spawn(async move {
                 if let Err(error) = recovery.monitor(watch).await {
@@ -502,11 +494,11 @@ pub(crate) fn codex_websocket_config() -> tungstenite::protocol::WebSocketConfig
 ///
 /// `ready_tx` fires once the accept loop is running so callers know
 /// the proxy is actually processing connections (not just bound).
-pub async fn run_codex_proxy(
-    listener: tokio::net::TcpListener,
+pub(crate) async fn run_codex_proxy(
+    listener: tokio::net::UnixListener,
+    directory: crate::daemon::socket_dir::ProxySocketDir,
     container_url: String,
     container_token: String,
-    client_token: String,
     bypass: Arc<AtomicBool>,
     ready_tx: std::sync::mpsc::SyncSender<()>,
     mut cancel_rx: tokio::sync::watch::Receiver<bool>,
@@ -527,33 +519,29 @@ pub async fn run_codex_proxy(
         };
         let url = container_url.clone();
         let container_token = container_token.clone();
-        let client_token = client_token.clone();
         let bypass = bypass.load(Ordering::Relaxed);
         tokio::spawn(async move {
-            if let Err(e) =
-                proxy_connection(stream, &url, &container_token, &client_token, bypass).await
-            {
+            if let Err(e) = proxy_connection(stream, &url, &container_token, bypass).await {
                 eprintln!("codex proxy: connection error: {e:#}");
             }
         });
     }
+    drop(listener);
+    if let Err(error) = directory.close() {
+        eprintln!("Codex proxy socket cleanup: {error}");
+    }
 }
 
 async fn proxy_connection(
-    stream: tokio::net::TcpStream,
+    stream: tokio::net::UnixStream,
     container_url: &str,
     container_token: &str,
-    client_token: &str,
     bypass: bool,
 ) -> Result<()> {
-    let expected_auth = format!("Bearer {client_token}");
-    let client_ws = tokio_tungstenite::accept_hdr_async_with_config(
-        stream,
-        CodexProxyAuthCallback { expected_auth },
-        Some(codex_websocket_config()),
-    )
-    .await
-    .context("accepting WebSocket from codex TUI")?;
+    let client_ws =
+        tokio_tungstenite::accept_async_with_config(stream, Some(codex_websocket_config()))
+            .await
+            .context("accepting WebSocket from codex TUI")?;
 
     // The pod server may not be ready yet (e.g. container-serve is
     // still starting). Retry the upstream connection briefly so a
@@ -607,44 +595,6 @@ async fn proxy_connection(
     }
 
     Ok(())
-}
-
-struct CodexProxyAuthCallback {
-    expected_auth: String,
-}
-
-impl tungstenite::handshake::server::Callback for CodexProxyAuthCallback {
-    fn on_request(
-        self,
-        request: &WsServerRequest,
-        response: WsServerResponse,
-    ) -> std::result::Result<WsServerResponse, WsServerErrorResponse> {
-        validate_codex_proxy_auth(request, response, &self.expected_auth)
-    }
-}
-
-// Tungstenite's callback trait fixes this response type.
-#[allow(clippy::result_large_err)]
-fn validate_codex_proxy_auth(
-    request: &WsServerRequest,
-    response: WsServerResponse,
-    expected_auth: &str,
-) -> std::result::Result<WsServerResponse, WsServerErrorResponse> {
-    let header = request
-        .headers()
-        .get(tungstenite::http::header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok());
-
-    match header {
-        Some(value) if value == expected_auth => Ok(response),
-        Some(_) | None => Err(unauthorized_ws_response()),
-    }
-}
-
-fn unauthorized_ws_response() -> WsServerErrorResponse {
-    let mut response = tungstenite::http::Response::new(Some("unauthorized".to_string()));
-    *response.status_mut() = tungstenite::http::StatusCode::UNAUTHORIZED;
-    response
 }
 
 fn build_pod_ws_request(
