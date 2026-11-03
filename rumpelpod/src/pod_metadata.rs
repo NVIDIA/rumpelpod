@@ -304,14 +304,14 @@ fn ref_guard(repo: &Path, pod: &str, mode: FlockArg) -> Result<Flock<std::fs::Fi
 pub fn claim_refs(
     repo: &Path,
     host: &crate::config::Host,
-    manifest: &Manifest,
+    pod: &str,
+    instance: &str,
     expected: &Option<Vec<u8>>,
 ) -> Result<()> {
-    let pod = &manifest.pod_name;
     let owner = RefOwner {
-        repo_name: manifest.repo_name.clone(),
+        repo_name: repo_name(repo)?,
         host: host.clone(),
-        instance: manifest.instance.clone(),
+        instance: instance.to_string(),
     };
     let bytes = serde_json::to_vec(&owner)?;
     // Refreshing an existing binding must not interrupt its active transfers.

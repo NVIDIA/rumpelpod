@@ -3715,12 +3715,22 @@ impl DaemonServer {
             .ok();
         spec.labels
             .insert(crate::executor::LABEL_CREATION.into(), creation::id(&token));
+        let owner = crate::pod_metadata::ref_owner_snapshot(repo_path, &pod_name.0)?;
         let intent = creation::CreateIntent::new(repo_path, &pod_name.0, docker_host, &token)?;
         let backend_container_id = executor
             .launch_async(&exec_pod_id, spec)
             .await
             .map_err(|e| mark_error(e.context("creating k8s pod")))?;
         intent.confirmed()?;
+        crate::pod_metadata::claim_refs(
+            repo_path,
+            docker_host,
+            &pod_name.0,
+            &creation::id(&token),
+            &owner,
+        )
+        .map_err(&mark_error)?;
+
         self.container_ids.lock().unwrap().ids.insert(
             (repo_path.to_path_buf(), pod_name.0.clone()),
             backend_container_id,
@@ -4741,7 +4751,13 @@ impl DaemonServer {
                     .await?
             };
             intent.confirmed()?;
-            crate::pod_metadata::claim_refs(&repo_path, &docker_host, &manifest, &owner)?;
+            crate::pod_metadata::claim_refs(
+                &repo_path,
+                &docker_host,
+                &pod_name.0,
+                &manifest.instance,
+                &owner,
+            )?;
             self.save_pod_metadata(
                 pod_id,
                 &agent_container,
@@ -5469,7 +5485,7 @@ impl DaemonServer {
             let result = match compose_project.as_ref() {
                 Some(project) => project.delete_instance(&executor, &instance).await,
                 None => {
-                    if identity_missing {
+                    if identity_missing || is_k8s {
                         executor.delete_creation_async(&instance).await
                     } else {
                         executor.delete_async(&pod_id).await
@@ -5503,7 +5519,7 @@ impl DaemonServer {
                     let result = match compose_project.as_ref() {
                         Some(project) => project.delete_instance(&executor, &instance).await,
                         None => {
-                            if identity_missing {
+                            if identity_missing || is_k8s {
                                 executor.delete_creation_async(&instance).await
                             } else {
                                 executor.delete_async(&pod_id).await
@@ -6298,6 +6314,11 @@ impl Daemon for DaemonServer {
                 serde_json::from_str(&pod_rec.host).context("parsing stored host for pod")?;
             (pod_rec, host, service)
         };
+        if pod_record.container_id.is_empty() && !matches!(host, Host::Kubernetes { .. }) {
+            return Err(anyhow::anyhow!(
+                "Pod creation is incomplete. Delete it or refresh with list --sync."
+            ));
+        }
         let db_pod_id = pod_record.id;
         let pod_connection = self.configure_pod_connection_ssh_agent(
             &pod_name,

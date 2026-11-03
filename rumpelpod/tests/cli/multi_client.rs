@@ -1111,7 +1111,14 @@ fn multi_client_backend_fences_replacement_until_git_exits() {
     let host = rumpelpod::config::Host::Localhost {
         engine: rumpelpod::config::ContainerEngine::Docker,
     };
-    rumpelpod::pod_metadata::claim_refs(repo.path(), &host, &manifest, &None).unwrap();
+    rumpelpod::pod_metadata::claim_refs(
+        repo.path(),
+        &host,
+        &manifest.pod_name,
+        &manifest.instance,
+        &None,
+    )
+    .unwrap();
     let mut command = Command::new("rumpel");
     command
         .args(["git-hook", "host-backend"])
@@ -1126,12 +1133,25 @@ fn multi_client_backend_fences_replacement_until_git_exits() {
     let mut replacement = manifest.clone();
     replacement.instance = "new".into();
     let expected = rumpelpod::pod_metadata::ref_owner_snapshot(repo.path(), "test").unwrap();
-    let error = rumpelpod::pod_metadata::claim_refs(repo.path(), &host, &replacement, &expected)
-        .unwrap_err();
+    let error = rumpelpod::pod_metadata::claim_refs(
+        repo.path(),
+        &host,
+        &replacement.pod_name,
+        &replacement.instance,
+        &expected,
+    )
+    .unwrap_err();
     assert!(error.to_string().contains("busy"), "{error}");
     fs::write(gate.path().join("release"), "").unwrap();
     transfer.success(Duration::from_secs(10), "Git backend did not finish");
-    rumpelpod::pod_metadata::claim_refs(repo.path(), &host, &replacement, &expected).unwrap();
+    rumpelpod::pod_metadata::claim_refs(
+        repo.path(),
+        &host,
+        &replacement.pod_name,
+        &replacement.instance,
+        &expected,
+    )
+    .unwrap();
     Command::new("git")
         .args(["update-ref", "-d", "refs/rumpelpod/test"])
         .current_dir(repo.path())

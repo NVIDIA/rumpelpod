@@ -72,7 +72,7 @@ struct PodInfo {
     submodule_git_dirs: Vec<(String, PathBuf)>,
     /// Name of the pod (used for access control in hooks).
     pod_name: String,
-    instance: Option<String>,
+    instance: String,
     source_access: bool,
     binding_id: crate::daemon::db::PodId,
     checkout_id: String,
@@ -225,16 +225,9 @@ impl SharedGitServerState {
         )? {
             return Ok(None);
         }
-        let instance = if record.manifest.is_empty() {
-            None
-        } else {
-            let manifest: crate::pod_metadata::Manifest = serde_json::from_str(&record.manifest)?;
-            Some(manifest.instance)
-        };
-        if let Some(instance) = &instance {
-            if !crate::pod_metadata::owns_refs(&repo_path, &record.name, instance)? {
-                return Ok(None);
-            }
+        let instance = crate::pod_metadata::instance_id(&record.token);
+        if !crate::pod_metadata::owns_refs(&repo_path, &record.name, &instance)? {
+            return Ok(None);
         }
         let git_dir = std::fs::canonicalize(crate::gateway::resolve_git_dir(&repo_path)?)
             .with_context(|| {
@@ -848,10 +841,7 @@ async fn handle_request(State(state): State<SharedGitServerState>, req: Request<
         .env("RUMPELPOD_REF_REPO", info.repo_path.to_string_lossy())
         .env("RUMPELPOD_DELIVERY_STORE", endpoint.store.unwrap_or(""))
         .env("RUMPELPOD_SERVED_GIT_DIR", served_git_dir.to_string_lossy())
-        .env(
-            "RUMPELPOD_REF_INSTANCE",
-            info.instance.as_deref().unwrap_or(""),
-        )
+        .env("RUMPELPOD_REF_INSTANCE", &info.instance)
         .env("PATH_TRANSLATED", translated_path)
         .env("GIT_HTTP_EXPORT_ALL", "")
         .env(POD_NAME_ENV, &info.pod_name)

@@ -266,12 +266,26 @@ fn checkout_identity_stale_ref_claim_cannot_erase_replacement_refs() {
         "compose_config": "", "compose_project": "", "compose_override": "", "creator_client": ""
     })).unwrap();
     let absent = rumpelpod::pod_metadata::ref_owner_snapshot(repo.path(), "test").unwrap();
-    rumpelpod::pod_metadata::claim_refs(repo.path(), &host, &manifest, &absent).unwrap();
+    rumpelpod::pod_metadata::claim_refs(
+        repo.path(),
+        &host,
+        &manifest.pod_name,
+        &manifest.instance,
+        &absent,
+    )
+    .unwrap();
     let before_discovery =
         rumpelpod::pod_metadata::ref_owner_snapshot(repo.path(), "test").unwrap();
     let original = manifest.clone();
     manifest.instance = "replacement".into();
-    rumpelpod::pod_metadata::claim_refs(repo.path(), &host, &manifest, &before_discovery).unwrap();
+    rumpelpod::pod_metadata::claim_refs(
+        repo.path(),
+        &host,
+        &manifest.pod_name,
+        &manifest.instance,
+        &before_discovery,
+    )
+    .unwrap();
     Command::new("git")
         .args(["update-ref", "refs/rumpelpod/test", "HEAD"])
         .current_dir(repo.path())
@@ -279,9 +293,14 @@ fn checkout_identity_stale_ref_claim_cannot_erase_replacement_refs() {
         .unwrap();
     // A delayed engine response describes the old instance. Its stale claim
     // must fail before the old binding could authorize cleanup of new refs.
-    let error =
-        rumpelpod::pod_metadata::claim_refs(repo.path(), &host, &original, &before_discovery)
-            .unwrap_err();
+    let error = rumpelpod::pod_metadata::claim_refs(
+        repo.path(),
+        &host,
+        &original.pod_name,
+        &original.instance,
+        &before_discovery,
+    )
+    .unwrap_err();
     assert!(error.to_string().contains("ownership changed"));
     rumpelpod::pod_metadata::clean_owned_refs(repo.path(), "test", "original", || {
         panic!("stale binding was allowed to remove replacement refs")
@@ -410,4 +429,53 @@ fn checkout_identity_stale_discovery_cannot_clear_live_replacement() {
         .success()
         .unwrap();
     assert_eq!(content, b"replacement\n");
+}
+
+#[test]
+fn checkout_identity_failed_kubernetes_creation_preserves_owned_refs() {
+    let repo = TestRepo::new();
+    let home = TestHome::new();
+    let host = rumpelpod::config::Host::Kubernetes {
+        context: "unavailable-context".into(),
+        namespace: "unavailable-namespace".into(),
+        registry: "unavailable.invalid".into(),
+        node_selector: None,
+        tolerations: None,
+        builder: None,
+        image_builder: rumpelpod::config::ContainerEngine::Docker,
+    };
+    let live = rumpelpod::pod_metadata::instance_id("live-token");
+    rumpelpod::pod_metadata::claim_refs(repo.path(), &host, "test", &live, &None).unwrap();
+    Command::new("git")
+        .args(["update-ref", "refs/rumpelpod/test", "HEAD"])
+        .current_dir(repo.path())
+        .success()
+        .unwrap();
+    let path = home.path().join("state/rumpelpod/db.sqlite");
+    let conn = db::open_db(&path).unwrap();
+    db::create_pod(
+        &conn,
+        repo.path(),
+        "test",
+        &host,
+        "failed-token",
+        "image",
+        "{}",
+        "[]",
+    )
+    .unwrap();
+    drop(conn);
+    let daemon = TestDaemon::start(&home);
+    // A failed contender has no manifest or backend ID. Forgetting it must
+    // neither contact its unavailable cluster nor erase the live owner's refs.
+    pod_command(&repo, &daemon)
+        .args(["delete", "--forget", "test"])
+        .success()
+        .unwrap();
+    Command::new("git")
+        .args(["show-ref", "--verify", "refs/rumpelpod/test"])
+        .current_dir(repo.path())
+        .success()
+        .unwrap();
+    assert!(rumpelpod::pod_metadata::owns_refs(repo.path(), "test", &live).unwrap());
 }

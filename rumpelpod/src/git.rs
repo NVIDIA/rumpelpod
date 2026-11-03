@@ -116,9 +116,14 @@ pub fn get_remotes(repo_path: &Path) -> Result<Vec<GitRemote>> {
 
 pub(crate) fn configured_git(repo: &Path, config: &[(String, String)]) -> Command {
     let mut command = Command::new("git");
-    command.current_dir(repo);
-    for (key, value) in config {
-        command.arg("-c").arg(format!("{key}={value}"));
+    command
+        .current_dir(repo)
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env("GIT_CONFIG_COUNT", config.len().to_string());
+    for (index, (key, value)) in config.iter().enumerate() {
+        command
+            .env(format!("GIT_CONFIG_KEY_{index}"), key)
+            .env(format!("GIT_CONFIG_VALUE_{index}"), value);
     }
     command
 }
