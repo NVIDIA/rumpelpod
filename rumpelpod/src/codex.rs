@@ -32,6 +32,7 @@ use log::{info, trace};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio_tungstenite::tungstenite;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use url::Url;
 
 use crate::cli::CodexCommand;
@@ -504,8 +505,19 @@ pub(crate) async fn run_codex_proxy(
     mut cancel_rx: tokio::sync::watch::Receiver<bool>,
 ) {
     let _ = ready_tx.send(());
+    let mut connections = tokio::task::JoinSet::new();
     loop {
         let stream = tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => break,
+            Some(result) = connections.join_next() => {
+                if let Err(error) = result {
+                    if !error.is_cancelled() {
+                        log::error!("Codex proxy connection task failed: {error}");
+                    }
+                }
+                continue;
+            }
             result = listener.accept() => {
                 match result {
                     Ok((stream, _)) => stream,
@@ -515,16 +527,25 @@ pub(crate) async fn run_codex_proxy(
                     }
                 }
             }
-            _ = cancel_rx.changed() => break,
         };
         let url = container_url.clone();
         let container_token = container_token.clone();
         let bypass = bypass.load(Ordering::Relaxed);
-        tokio::spawn(async move {
+        connections.spawn(async move {
             if let Err(e) = proxy_connection(stream, &url, &container_token, bypass).await {
                 eprintln!("codex proxy: connection error: {e:#}");
             }
         });
+    }
+    // Dropping a pod or replacing its endpoint must also release upstream
+    // exec sessions, including handshakes that never produced a response.
+    connections.abort_all();
+    while let Some(result) = connections.join_next().await {
+        if let Err(error) = result {
+            if !error.is_cancelled() {
+                log::error!("Codex proxy connection task failed: {error}");
+            }
+        }
     }
     drop(listener);
     if let Err(error) = directory.close() {
@@ -538,35 +559,30 @@ async fn proxy_connection(
     container_token: &str,
     bypass: bool,
 ) -> Result<()> {
-    let client_ws =
+    let mut client_ws =
         tokio_tungstenite::accept_async_with_config(stream, Some(codex_websocket_config()))
             .await
             .context("accepting WebSocket from codex TUI")?;
 
-    // The pod server may not be ready yet (e.g. container-serve is
-    // still starting). Retry the upstream connection briefly so a
-    // slow container start does not cause a permanent failure.
-    let mut server_ws = None;
-    for _ in 0..50 {
-        let request = build_pod_ws_request(container_url, container_token, bypass)?;
-        match tokio_tungstenite::connect_async_with_config(
-            request,
-            Some(codex_websocket_config()),
-            false,
-        )
-        .await
-        {
-            Ok((ws, _)) => {
-                server_ws = Some(ws);
-                break;
+    let server_ws = match connect_pod_codex(container_url, container_token, bypass).await {
+        Ok(ws) => ws,
+        Err(error) => {
+            let frame = tungstenite::protocol::CloseFrame {
+                code: tungstenite::protocol::frame::coding::CloseCode::Error,
+                reason: "Rumpelpod cannot reach the pod's Codex endpoint; run `rumpel connect <pod>` and retry."
+                    .into(),
+            };
+            // A disconnected frontend must not hold up upstream cleanup.
+            match tokio::time::timeout(Duration::from_secs(1), client_ws.close(Some(frame))).await {
+                Ok(Ok(())) => {}
+                Ok(Err(close_error)) => {
+                    log::debug!("Codex proxy failure notification: {close_error}")
+                }
+                Err(_) => log::debug!("Codex proxy failure notification timed out"),
             }
-            Err(_) => {
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            }
+            return Err(error);
         }
-    }
-    let server_ws = server_ws
-        .ok_or_else(|| anyhow::anyhow!("could not connect to pod server /codex after retries"))?;
+    };
 
     let (mut client_write, mut client_read) = client_ws.split();
     let (mut server_write, mut server_read) = server_ws.split();
@@ -595,6 +611,45 @@ async fn proxy_connection(
     }
 
     Ok(())
+}
+
+async fn connect_pod_codex(
+    container_url: &str,
+    container_token: &str,
+    bypass: bool,
+) -> Result<WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>> {
+    // A live local listener does not prove that its SSH/Docker exec is
+    // responsive. Bound the entire retry loop so a stalled exec cannot
+    // outlive the frontend's wait for initialize. An individual handshake
+    // can use the remaining budget, including a slow but healthy SSH hop.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let request = build_pod_ws_request(container_url, container_token, bypass)?;
+        let error = match tokio::time::timeout_at(
+            deadline,
+            tokio_tungstenite::connect_async_with_config(
+                request,
+                Some(codex_websocket_config()),
+                false,
+            ),
+        )
+        .await
+        {
+            Ok(Ok((ws, _))) => return Ok(ws),
+            Ok(Err(error)) => anyhow::Error::new(error).context("pod /codex WebSocket handshake"),
+            Err(error) => {
+                anyhow::Error::new(error).context("pod /codex WebSocket handshake timed out")
+            }
+        };
+        let retry_at = tokio::time::Instant::now() + Duration::from_millis(100);
+        if retry_at >= deadline {
+            return Err(error.context(format!(
+                "could not connect to pod Codex endpoint {container_url} within 5 seconds"
+            )));
+        }
+        trace!("Codex proxy retrying pod connection: {error:#}");
+        tokio::time::sleep_until(retry_at).await;
+    }
 }
 
 fn build_pod_ws_request(
@@ -634,6 +689,9 @@ fn build_pod_ws_request(
         .body(())
         .context("building WebSocket request for pod server")
 }
+
+#[cfg(test)]
+mod proxy_tests;
 
 #[cfg(test)]
 mod tests {

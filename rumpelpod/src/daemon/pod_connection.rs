@@ -1278,6 +1278,50 @@ mod tests {
     use super::*;
     use crate::config::ContainerEngine;
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn codex_proxy_removal_cancels_stalled_upstream() {
+        let temp = tempfile::tempdir().unwrap();
+        let sockets =
+            super::super::socket_dir::DaemonSocketDir::acquire(&temp.path().join("daemon.sock"))
+                .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (events, _) = broadcast::channel(16);
+        let pod = PodConnection::new(
+            events,
+            PodConnectionKey::new("/repo", "test"),
+            Host::Localhost {
+                engine: ContainerEngine::Docker,
+            },
+            "test-token".to_string(),
+            PodConnectionStatus::Connected,
+            None,
+        );
+        let endpoint = pod
+            .ensure_codex_proxy(url, "test-token".to_string(), false, &sockets)
+            .unwrap();
+        let stream = tokio::net::UnixStream::connect(&endpoint.socket_path)
+            .await
+            .unwrap();
+        let (_client, _) = tokio_tungstenite::client_async("ws://localhost/", stream)
+            .await
+            .unwrap();
+        let (mut upstream, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(upstream.read_u8().await.unwrap());
+        }
+        // Removing just the listener used to leave the detached connection
+        // task and its exec transport waiting forever for this response.
+        pod.remove_codex_proxy();
+        let mut remainder = Vec::new();
+        tokio::time::timeout(Duration::from_secs(1), upstream.read_to_end(&mut remainder))
+            .await
+            .expect("removing the proxy must cancel its handshakes")
+            .unwrap();
+        assert!(remainder.is_empty());
+    }
+
     #[test]
     fn reconnect_eligibility_requires_processing_or_current_demand() {
         let (events, _) = broadcast::channel(16);
