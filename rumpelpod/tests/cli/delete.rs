@@ -1275,3 +1275,172 @@ fn delete_backend_timeout_keeps_intent_and_allows_forget() {
         .success()
         .unwrap();
 }
+
+#[test]
+fn delete_ref_cleanup_skips_user_hooks_and_preserves_other_refs() {
+    let repo = TestRepo::new();
+    let home = TestHome::new();
+    let daemon = TestDaemon::start(&home);
+    record_disconnected_pod(&repo, &home, "test", &retired_cluster());
+    let git = Repository::open(repo.path()).unwrap();
+    let head = git.head().unwrap().target().unwrap();
+    let removed = [
+        "refs/rumpelpod/test",
+        "refs/rumpelpod/main@test",
+        "refs/rumpelpod/topic/nested@test",
+        "refs/rumpelpod/symbolic@test",
+    ];
+    let retained = [
+        "refs/rumpelpod/other",
+        "refs/rumpelpod/topic@test-other",
+        "refs/heads/not-a-pod@test",
+        "refs/tags/saved@test",
+    ];
+    for name in removed.iter().chain(&retained) {
+        git.reference(name, head, false, "cached pod branch")
+            .unwrap();
+    }
+    git.reference_symbolic(
+        "refs/rumpelpod/symbolic@test",
+        "refs/heads/not-a-pod@test",
+        true,
+        "cached symbolic ref",
+    )
+    .unwrap();
+    Command::new("git")
+        .args(["pack-refs", "--all"])
+        .current_dir(repo.path())
+        .success()
+        .unwrap();
+    let hooks = repo.path().join("user-hooks");
+    fs::create_dir(&hooks).unwrap();
+    git.config()
+        .unwrap()
+        .set_str("core.hooksPath", hooks.to_str().unwrap())
+        .unwrap();
+    let marker = home.path().join("hook-ran");
+    let hook = hooks.join("reference-transaction");
+    // A hook could reenter deletion and wait on its caller's lifecycle lease.
+    // Make any invocation visible and fatal without hanging the test itself.
+    let script = formatdoc! {r#"
+        #!/bin/sh
+        echo invoked > '{marker}'
+        exit 97
+    "#, marker=marker.display()};
+    fs::write(&hook, &script).unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut forget =
+        TestProcess::spawn(pod_command(&repo, &daemon).args(["delete", "--forget", "test"]));
+    let output = forget.success(
+        Duration::from_secs(5),
+        "internal ref cleanup invoked a user hook",
+    );
+    assert!(!output.contains("Local Git refs"), "{output}");
+    assert!(!marker.exists());
+    assert_eq!(fs::read_to_string(&hook).unwrap(), script);
+    for name in removed {
+        assert_eq!(
+            git.find_reference(name)
+                .err()
+                .expect("managed ref remains")
+                .code(),
+            git2::ErrorCode::NotFound
+        );
+    }
+    for name in retained {
+        assert_eq!(git.find_reference(name).unwrap().target(), Some(head));
+    }
+    assert_eq!(git.head().unwrap().target(), Some(head));
+}
+
+#[test]
+fn delete_submodule_discovery_failure_keeps_cleanup_retryable() {
+    match executor_mode() {
+        ExecutorMode::Docker => {}
+        ExecutorMode::Podman | ExecutorMode::Ssh | ExecutorMode::K8s => {
+            skip_test();
+            return;
+        }
+    }
+    let repo = TestRepo::new();
+    let child = TestRepo::new();
+    Command::new("git")
+        .args(["-c", "protocol.file.allow=always", "submodule", "add"])
+        .arg(child.path())
+        .arg("child")
+        .current_dir(repo.path())
+        .success()
+        .unwrap();
+    Command::new("git")
+        .args(["commit", "--no-verify", "-m", "Add submodule"])
+        .current_dir(repo.path())
+        .success()
+        .unwrap();
+    let home = TestHome::new();
+    let _executor = ExecutorResources::setup(&home);
+    let daemon = TestDaemon::start(&home);
+    write_test_devcontainer(&repo, "", "");
+    pod_command(&repo, &daemon)
+        .args(["enter", "--create", "test", "--", "true"])
+        .success()
+        .unwrap();
+    let conn = db::open_db(&home.path().join("state/rumpelpod/db.sqlite")).unwrap();
+    let record = db::get_pod(&conn, repo.path(), "test").unwrap().unwrap();
+    let instance = rumpelpod::pod_metadata::instance_id(&record.token);
+    let root = Repository::open(repo.path()).unwrap();
+    let submodule = Repository::open(repo.path().join("child")).unwrap();
+    let reference = "refs/rumpelpod/test";
+    let root_tip = root.find_reference(reference).unwrap().target();
+    let child_tip = submodule.find_reference(reference).unwrap().target();
+    let modules_path = repo.path().join(".gitmodules");
+    let modules = fs::read(&modules_path).unwrap();
+    fs::write(&modules_path, "[malformed\n").unwrap();
+    let mut delete =
+        TestProcess::spawn(pod_command(&repo, &daemon).args(["delete", "--wait", "test"]));
+    let error = delete.failure(
+        Duration::from_secs(15),
+        "submodule discovery failure was ignored",
+    );
+    assert!(error.contains("listing initialized submodules"), "{error}");
+    assert_eq!(
+        db::get_pod(&conn, repo.path(), "test")
+            .unwrap()
+            .unwrap()
+            .status,
+        PodStatus::Deleting
+    );
+    assert!(!Command::new("docker")
+        .args(["inspect", &record.container_id])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(rumpelpod::pod_metadata::owns_refs(repo.path(), "test", &instance).unwrap());
+    assert_eq!(root.find_reference(reference).unwrap().target(), root_tip);
+    assert_eq!(
+        submodule.find_reference(reference).unwrap().target(),
+        child_tip
+    );
+    fs::write(modules_path, modules).unwrap();
+    pod_command(&repo, &daemon)
+        .args(["delete", "--wait", "test"])
+        .success()
+        .unwrap();
+    assert!(db::get_pod(&conn, repo.path(), "test").unwrap().is_none());
+    assert!(!rumpelpod::pod_metadata::owns_refs(repo.path(), "test", &instance).unwrap());
+    assert_eq!(
+        root.find_reference(reference)
+            .err()
+            .expect("managed ref remains")
+            .code(),
+        git2::ErrorCode::NotFound
+    );
+    assert_eq!(
+        submodule
+            .find_reference(reference)
+            .err()
+            .expect("managed ref remains")
+            .code(),
+        git2::ErrorCode::NotFound
+    );
+}

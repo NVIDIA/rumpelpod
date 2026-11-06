@@ -15,13 +15,11 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use crate::image::OutputLine;
-use crate::CommandExt;
 
 use anyhow::{Context, Result};
 use git2::Repository;
@@ -1001,42 +999,39 @@ fn validate_bind_mount_ownership(devcontainer: &DevContainer) -> Result<()> {
 /// Removes all refs matching `refs/rumpelpod/*@<pod_name>` and the primary
 /// shortcut `refs/rumpelpod/<pod_name>`.
 fn cleanup_pod_refs_in_git_dir(git_dir: &Path, pod_name: &PodName) -> Result<()> {
+    let repository = Repository::open(git_dir)?;
     let pod = &pod_name.0;
-    let git_dir_arg = git_dir.to_string_lossy();
-    let pattern = format!("refs/rumpelpod/*@{pod}");
-    let output = Command::new("git")
-        .args([
-            "--git-dir",
-            &git_dir_arg,
-            "for-each-ref",
-            "--format=%(refname)",
-            &pattern,
-        ])
-        .success()?;
-    for reference in String::from_utf8(output)?.lines() {
-        Command::new("git")
-            .args(["--git-dir", &git_dir_arg, "update-ref", "-d", reference])
-            .success()?;
+    let primary = format!("refs/rumpelpod/{pod}");
+    let suffix = format!("@{pod}");
+    // Internal cache cleanup must not invoke hooks that can reenter deletion
+    // while this operation owns the lifecycle lease.
+    let mut references = Vec::new();
+    for reference in repository.references()? {
+        let reference = reference?;
+        let name = reference.name_bytes();
+        if name == primary.as_bytes()
+            || (name.starts_with(b"refs/rumpelpod/") && name.ends_with(suffix.as_bytes()))
+        {
+            references.push(reference);
+        }
     }
-    Command::new("git")
-        .args([
-            "--git-dir",
-            &git_dir_arg,
-            "update-ref",
-            "-d",
-            &format!("refs/rumpelpod/{pod}"),
-        ])
-        .success()?;
+    for mut reference in references {
+        reference.delete()?;
+    }
     Ok(())
 }
 
 fn cleanup_pod_refs(repo_path: &Path, pod_name: &PodName) -> Result<()> {
-    cleanup_pod_refs_in_git_dir(&gateway::resolve_git_dir(repo_path)?, pod_name)?;
-    for sub in gateway::detect_submodules(repo_path) {
+    let mut git_dirs = vec![gateway::resolve_git_dir(repo_path)?];
+    // A discovery failure must preserve the refs and the deletion retry record.
+    for sub in gateway::try_detect_submodules(repo_path)? {
         let path = repo_path.join(&sub.displaypath);
-        if path.join(".git").exists() {
-            cleanup_pod_refs_in_git_dir(&gateway::resolve_git_dir(&path)?, pod_name)?;
+        if path.join(".git").try_exists()? {
+            git_dirs.push(gateway::resolve_git_dir(&path)?);
         }
+    }
+    for git_dir in git_dirs {
+        cleanup_pod_refs_in_git_dir(&git_dir, pod_name)?;
     }
     Ok(())
 }

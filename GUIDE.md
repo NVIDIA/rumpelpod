@@ -88,10 +88,16 @@ Use `rumpel list --sync` to connect to the configured host, discover pods, and s
 `rumpel list --host ssh://dev-box --sync` selects another host explicitly.
 Without `--sync`, listing uses local state and does not connect to the host.
 
+The unmerged-work warning is a best-effort check of the cached primary branch.
+Deletion does not synchronize branches or start a stopped pod for verification;
+commits that have not reached the cache may be missed by this warning.
+
 A failed deletion remains listed as `deleting` until cleanup succeeds. Run
 `rumpel delete --wait NAME` again to retry and see any error directly. Backend
 removal is idempotent, so retrying also works after the container is already gone.
-Discovery preserves that pending deletion's original identity. Backend removal
+Discovery preserves that pending deletion's original identity. Internal ref
+cleanup does not run user Git hooks, and submodule-discovery errors retain the
+record so cleanup can be retried after repairing the checkout. Backend removal
 attempts time out rather than retaining the lifecycle lease indefinitely.
 
 To abandon cleanup, use `rumpel delete --forget NAME [NAME ...]`. It does not

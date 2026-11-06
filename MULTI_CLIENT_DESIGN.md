@@ -30,11 +30,14 @@ Stop and delete target the saved container identity. Recovery after setup
 failure uses the creation identity, never a reused pod name. A failed creation
 can be deleted and retried without changing a different established instance.
 Deletion keeps its original binding in `deleting` until backend removal, ref
-cleanup, and database removal succeed. Each request makes one bounded backend attempt; failures
-leave a retryable record, even after the backend is gone. Discovery cannot adopt
-a replacement into that record. Explicit `--forget` cancels pending creation
-cleanup and drops local tracking, reporting any ref cleanup failures and warning
-that it did not remove remote resources.
+cleanup, and database removal succeed. Each request makes one bounded backend
+attempt; failures leave a retryable record, even after the backend is gone.
+Discovery cannot adopt a replacement into that record. Internal ref cleanup
+bypasses Git hooks and propagates submodule-discovery errors. The deletion
+warning uses cached primary-branch state as a best-effort check; deletion does
+not refresh branches. Explicit `--forget` cancels pending creation cleanup and
+drops local tracking, reporting any ref cleanup failures and warning that it
+did not remove remote resources.
 
 Named volumes and local bind mounts retain their explicitly configured sharing.
 Uploaded remote bind copies use private container volumes; recreation uploads
