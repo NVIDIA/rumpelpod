@@ -277,6 +277,7 @@ pub enum Command {
     ///
     /// Examples:
     ///   rumpel codex dev                       # Launch Codex in 'dev' pod
+    ///   rumpel codex dev reauth                # Replace the pod login
     ///   rumpel codex dev -- --model o3         # Pass args to codex TUI
     #[command(verbatim_doc_comment)]
     Codex(CodexCommand),
@@ -713,6 +714,10 @@ pub struct CodexCommand {
     /// Name for this pod instance (e.g., 'dev', 'test')
     #[arg(value_parser = validate_pod_name, add = PodNameCompleter::candidates())]
     pub name: String,
+
+    /// Replace pod credentials with the current host login and resume
+    #[arg(value_parser = ["reauth"])]
+    pub action: Option<String>,
 
     #[command(flatten)]
     pub container_config: ContainerConfigArgs,

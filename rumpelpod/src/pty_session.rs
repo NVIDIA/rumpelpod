@@ -182,6 +182,23 @@ impl Default for PtySessions {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum SessionMode {
+    Attach,
+    Create,
+    Replace,
+}
+
+impl SessionMode {
+    fn from_create(create: bool) -> Self {
+        if create {
+            Self::Create
+        } else {
+            Self::Attach
+        }
+    }
+}
+
 impl PtySessions {
     pub fn new() -> Self {
         Self::default()
@@ -195,24 +212,29 @@ impl PtySessions {
         name: String,
         cols: u16,
         rows: u16,
-        create: bool,
+        mode: SessionMode,
         build_spec: F,
     ) -> Result<SessionAcquire>
     where
         F: FnOnce() -> Result<Option<SessionSpec>> + Send,
     {
-        if let Some(attached) = self.attach_existing(&name, cols, rows).await? {
-            return Ok(SessionAcquire::Attached(attached));
+        if mode != SessionMode::Replace {
+            if let Some(attached) = self.attach_existing(&name, cols, rows).await? {
+                return Ok(SessionAcquire::Attached(attached));
+            }
         }
-        if !create {
+        if mode == SessionMode::Attach {
             return Ok(SessionAcquire::Missing);
         }
 
         let creation_lock = self.creation_lock(&name).await;
         let _creation_guard = creation_lock.lock().await;
 
-        // Another request may have created the session while this one waited.
-        if let Some(attached) = self.attach_existing(&name, cols, rows).await? {
+        if mode == SessionMode::Replace {
+            // Explicit replacement must not lose a race to ordinary attachment
+            // and skip the builder that performs reauthentication.
+            self.terminate(&name).await?;
+        } else if let Some(attached) = self.attach_existing(&name, cols, rows).await? {
             return Ok(SessionAcquire::Attached(attached));
         }
 
@@ -338,6 +360,10 @@ impl PtySessions {
         let creation_lock = self.creation_lock(name).await;
         let _creation_guard = creation_lock.lock().await;
         cleanup();
+        self.terminate(name).await
+    }
+
+    async fn terminate(&self, name: &str) -> Result<()> {
         let session = self.inner.lock().await.remove(name);
         let Some(session) = session else {
             return Ok(());
@@ -689,15 +715,23 @@ pub async fn serve_ws_session(
     }
 
     let requested_name = name.clone();
-    run_bridge(socket, sessions, name, cols, rows, create, move || {
-        Ok(Some(SessionSpec {
-            name: requested_name,
-            cmd,
-            workdir,
-            env,
-            on_spawn: None,
-        }))
-    })
+    run_bridge(
+        socket,
+        sessions,
+        name,
+        cols,
+        rows,
+        SessionMode::from_create(create),
+        move || {
+            Ok(Some(SessionSpec {
+                name: requested_name,
+                cmd,
+                workdir,
+                env,
+                on_spawn: None,
+            }))
+        },
+    )
     .await
 }
 
@@ -708,6 +742,7 @@ pub async fn serve_ws_session_with_params<F, C>(
     mut socket: WebSocket,
     sessions: PtySessions,
     session_name: String,
+    replace: bool,
     remember_client_context: C,
     build_spec: F,
 ) where
@@ -751,7 +786,11 @@ pub async fn serve_ws_session_with_params<F, C>(
         session_name,
         cols,
         rows,
-        create,
+        if replace && create {
+            SessionMode::Replace
+        } else {
+            SessionMode::from_create(create)
+        },
         move || build_spec(extra_args),
     )
     .await
@@ -766,13 +805,13 @@ async fn run_bridge<F>(
     name: String,
     mut cols: u16,
     mut rows: u16,
-    create: bool,
+    mode: SessionMode,
     build_spec: F,
 ) where
     F: FnOnce() -> Result<Option<SessionSpec>> + Send,
 {
     let (mut session_id, screen, mut output_rx) = match sessions
-        .spawn_or_attach(name.clone(), cols, rows, create, build_spec)
+        .spawn_or_attach(name.clone(), cols, rows, mode, build_spec)
         .await
     {
         Ok(SessionAcquire::Attached(tuple)) => tuple,

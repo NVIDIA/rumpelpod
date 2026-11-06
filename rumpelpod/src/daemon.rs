@@ -5464,6 +5464,12 @@ impl DaemonServer {
         }
     }
 
+    pub(crate) fn remove_codex_proxy(&self, repo_path: &Path, pod_name: &str) {
+        if let Some(connection) = self.connections.pod(repo_path, pod_name) {
+            connection.remove_codex_proxy();
+        }
+    }
+
     pub(crate) fn ensure_codex_proxy(
         &self,
         repo_path: &Path,

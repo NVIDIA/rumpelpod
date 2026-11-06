@@ -14,6 +14,8 @@ mod status_tests;
 pub(super) use snapshot::{archive as archive_state, reset_fork_identity, SNAPSHOT_SOURCE_FILE};
 
 use std::collections::HashMap;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::Ordering;
@@ -23,7 +25,9 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
-use axum::response::Response;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use tokio::net::UnixStream;
@@ -117,6 +121,48 @@ async fn handle_codex_proxy(
     }
 }
 
+pub async fn reauth_handler(
+    State(state): State<PodServerState>,
+    Json(credentials): Json<serde_json::Value>,
+) -> Response {
+    let result = async {
+        crate::codex::validate_codex_credentials(&credentials)?;
+        let repo = state
+            .repo_path
+            .lock()
+            .await
+            .clone()
+            .context("pod repository is not initialized")?;
+        manage_daemon(&state, &repo, None, Some(&credentials)).await?;
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    match result {
+        Ok(()) => Json(serde_json::json!({})).into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error":format!("{error:#}")})),
+        )
+            .into_response(),
+    }
+}
+
+fn replace_credentials(home: &Path, credentials: &serde_json::Value) -> Result<()> {
+    let directory = home.join(".codex");
+    std::fs::create_dir_all(&directory).context("creating Codex credential directory")?;
+    let mut file =
+        tempfile::NamedTempFile::new_in(&directory).context("staging Codex credentials")?;
+    file.as_file()
+        .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    serde_json::to_writer(&mut file, credentials).context("writing Codex credentials")?;
+    file.flush()?;
+    file.as_file().sync_all()?;
+    file.persist(directory.join("auth.json"))
+        .map_err(|e| e.error)
+        .context("replacing Codex credentials")?;
+    Ok(())
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DaemonStartOutput {
@@ -129,7 +175,39 @@ async fn start_daemon(
     repo_path: &Path,
     bypass: Option<bool>,
 ) -> Result<PathBuf> {
+    manage_daemon(state, repo_path, bypass, None).await
+}
+
+async fn manage_daemon(
+    state: &PodServerState,
+    repo_path: &Path,
+    bypass: Option<bool>,
+    credentials: Option<&serde_json::Value>,
+) -> Result<PathBuf> {
     let mut socket = state.codex_app_server.lock().await;
+    if let Some(credentials) = credentials {
+        // Stop before replacing the file so an in-flight native refresh cannot
+        // write the old login back over the explicit replacement.
+        let output = tokio::time::timeout(
+            DAEMON_START_TIMEOUT,
+            Command::new(find_codex_cli()?)
+                .args(["app-server", "daemon", "stop"])
+                .current_dir(repo_path)
+                .stdin(Stdio::null())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .context("timed out stopping native Codex daemon")?
+        .context("stopping native Codex daemon")?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(anyhow::anyhow!("Codex daemon stop failed: {stderr}"));
+        }
+        *socket = None;
+        state.codex_state.send_replace(None);
+        replace_credentials(&super::server::server_home()?, credentials)?;
+    }
     if let Some(bypass) = bypass {
         initialize_config(&super::server::server_home()?, bypass)?;
     }

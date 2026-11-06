@@ -12,6 +12,7 @@ mod install;
 mod large_catalog;
 mod lifecycle;
 mod permissions;
+mod reauth;
 mod resume;
 mod session_isolation;
 mod smoke;

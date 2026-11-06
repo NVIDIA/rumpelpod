@@ -374,7 +374,7 @@ impl CodexSession {
 
     /// Wait for the child process to exit.  Returns once the PTY reader
     /// disconnects (child exited) and the process has been reaped.
-    pub fn wait_for_exit(&mut self) {
+    pub fn wait_for_exit(&mut self) -> portable_pty::ExitStatus {
         loop {
             match self.rx.recv_timeout(Duration::from_secs(10)) {
                 Ok(bytes) => {
@@ -387,9 +387,9 @@ impl CodexSession {
                 }
             }
         }
-        if let Err(e) = self.child.wait() {
-            eprintln!("warning: failed to wait for child: {e}");
-        }
+        self.child
+            .wait()
+            .expect("wait for rumpel codex exit status")
     }
 
     fn input_echo(text: &str) -> String {

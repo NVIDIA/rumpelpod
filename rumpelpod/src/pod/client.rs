@@ -155,6 +155,11 @@ impl PodClient {
     // Write-home-files
     // -------------------------------------------------------------------
 
+    pub fn reauth_codex(&self, credentials: &serde_json::Value) -> Result<()> {
+        block_on(self.post::<_, serde_json::Value>("/codex/reauth", credentials))?;
+        Ok(())
+    }
+
     /// Write multiple files under the container user's home directory.
     /// Returns the home directory path.
     pub fn write_home_files(

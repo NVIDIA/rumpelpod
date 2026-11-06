@@ -28,6 +28,7 @@ use axum::response::Response;
 use axum::routing::any;
 use axum::Router;
 use futures_util::{SinkExt, StreamExt};
+use indoc::formatdoc;
 use log::{info, trace};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -62,6 +63,14 @@ pub fn codex(cmd: &CodexCommand) -> Result<()> {
     query.append_pair(
         "no_dangerously_bypass_approvals_and_sandbox",
         if cmd.no_dangerously_bypass_approvals_and_sandbox {
+            "true"
+        } else {
+            "false"
+        },
+    );
+    query.append_pair(
+        "reauth",
+        if cmd.action.is_some() {
             "true"
         } else {
             "false"
@@ -156,6 +165,8 @@ pub fn daemon_routes(daemon: Arc<DaemonServer>) -> Router<()> {
 #[derive(Debug, Deserialize)]
 struct CodexQuery {
     repo_path: PathBuf,
+    #[serde(default)]
+    reauth: bool,
     /// Absolute path to the local codex binary, resolved by the
     /// client.  Forwarded so the daemon does not have to find codex
     /// on its own (typically narrower) PATH.
@@ -169,17 +180,60 @@ async fn codex_ws_handler(
     Path(name): Path<String>,
     Query(q): Query<CodexQuery>,
 ) -> Response {
-    ws.on_upgrade(move |socket| async move {
+    ws.on_upgrade(move |mut socket| async move {
         let session_name = codex_session_name(&q.repo_path, &name);
         let sessions = daemon.pty_sessions();
+        let preparation = if q.reauth {
+            read_host_credentials().map(Some)
+        } else {
+            Ok(None)
+        };
+        let preparation = match preparation {
+            Ok(preparation) => preparation,
+            Err(error) => {
+                // The client sends Attach before reading responses. Closing
+                // before consuming it can hide this error behind Broken pipe.
+                match socket.recv().await {
+                    Some(Ok(_)) => {}
+                    Some(Err(error)) => {
+                        eprintln!("codex: reading failed reauth attachment: {error}");
+                        return;
+                    }
+                    None => return,
+                }
+                let message = json!({"type":"session_error", "error":format!("{error:#}")});
+                if let Err(error) = socket
+                    .send(axum::extract::ws::Message::Text(message.to_string().into()))
+                    .await
+                {
+                    eprintln!("codex: reporting reauth failure: {error}");
+                }
+                return;
+            }
+        };
         let context_daemon = daemon.clone();
         serve_ws_session_with_params(
             socket,
             sessions,
             session_name,
+            q.reauth,
             move |client_context| context_daemon.remember_client_context(client_context),
             move |extra_args| {
                 tokio::task::block_in_place(|| {
+                    let credentials = preparation;
+                    if let Some(credentials) = credentials {
+                        let Some((url, token, _)) = daemon.connected_codex_pod(&q.repo_path, &name)
+                        else {
+                            return Ok(None);
+                        };
+                        daemon.remove_codex_proxy(&q.repo_path, &name);
+                        let pod = crate::pod::PodClient::new_with_timeout(
+                            &url,
+                            &token,
+                            Duration::from_secs(250),
+                        )?;
+                        pod.reauth_codex(&credentials)?;
+                    }
                     build_codex_spec(
                         &daemon,
                         &q.repo_path,
@@ -230,6 +284,9 @@ fn build_codex_spec(
         )?;
         write_codex_credentials(&pod)?;
     }
+
+    crate::async_runtime::block_on(probe_app_server(&container_url, &container_token, bypass))
+        .map_err(|error| bootstrap_error(pod_name, error))?;
 
     // Codex 0.131.0+ can use a Unix socket restricted to the current user.
     let proxy =
@@ -309,7 +366,7 @@ impl FrontendRecovery {
             {
                 // Pod connectivity alone does not prove that its Codex daemon
                 // can initialize a frontend. Probe without starting a thread.
-                match probe_app_server(&url, &token).await {
+                match probe_app_server(&url, &token, false).await {
                     Ok(()) => {
                         if watch
                             .replace(|| {
@@ -331,6 +388,9 @@ impl FrontendRecovery {
                             info!("codex: replaced exhausted frontend for '{}'", self.pod_name);
                             return Ok(());
                         }
+                    }
+                    Err(error) if error.downcast_ref::<CodexAuthenticationError>().is_some() => {
+                        return Err(bootstrap_error(&self.pod_name, error));
                     }
                     Err(error) => trace!("codex: waiting for app-server recovery: {error:#}"),
                 }
@@ -392,44 +452,137 @@ fn reconnect_failed(screen: &vt100::Screen) -> bool {
             .any(|row| row.trim_end().ends_with(" quit"))
 }
 
-async fn probe_app_server(url: &str, token: &str) -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        let request = build_pod_ws_request(url, token, false)?;
+async fn probe_app_server(url: &str, token: &str, bypass: bool) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let request = build_pod_ws_request(url, token, bypass)?;
         let (mut ws, _) = tokio_tungstenite::connect_async_with_config(
             request,
             Some(codex_websocket_config()),
             false,
         )
         .await
-        .context("connecting to recovered Codex app-server")?;
+        .context("connecting to Codex app-server for bootstrap")?;
         ws.send(tungstenite::Message::Text(
             json!({
                 "id": 1,
                 "method": "initialize",
                 "params": {
-                    "clientInfo": {"name": "rumpelpod-recovery", "version": env!("CARGO_PKG_VERSION")},
+                    "clientInfo": {"name": "rumpelpod-bootstrap", "version": env!("CARGO_PKG_VERSION")},
                 },
             })
             .to_string()
             .into(),
         ))
         .await?;
-        while let Some(message) = ws.next().await {
-            if let tungstenite::Message::Text(text) = message? {
+        for (id, operation) in [(1, "initialize"), (2, "account/read")] {
+            loop {
+                let message = ws.next().await.context("Codex closed during bootstrap")??;
+                let tungstenite::Message::Text(text) = message else {
+                    continue;
+                };
                 let response: Value = serde_json::from_str(&text)?;
-                if response["id"] == 1 {
-                    if response.get("result").is_none() {
-                        return Err(anyhow::anyhow!("Codex initialize probe failed: {response}"));
-                    }
-                    ws.close(None).await?;
-                    return Ok(());
+                if response["id"] != id {
+                    continue;
                 }
+                check_bootstrap_response(operation, &response)?;
+                break;
+            }
+            if id == 1 {
+                ws.send(tungstenite::Message::Text(
+                    json!({"method":"initialized"}).to_string().into(),
+                )).await?;
+                ws.send(tungstenite::Message::Text(json!({
+                    "id":2,"method":"account/read","params":{"refreshToken":false}
+                }).to_string().into())).await?;
             }
         }
-        Err(anyhow::anyhow!("Codex closed before answering initialize"))
+        ws.close(None).await?;
+        Ok(())
     })
     .await
-    .context("timed out probing recovered Codex app-server")?
+    .context("timed out probing Codex app-server bootstrap")?
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct CodexAuthenticationError(String);
+
+fn check_bootstrap_response(operation: &str, response: &Value) -> Result<()> {
+    if let Some(error) = response.get("error") {
+        let message = error["message"].as_str().unwrap_or("unknown Codex error");
+        let code = &error["code"];
+        let detail = format!("{operation} failed: {message} (code {code})");
+        let lower = message.to_ascii_lowercase();
+        // -32603 is also used for unrelated configuration and service errors.
+        let auth_failure = operation == "account/read"
+            && ((lower.contains("cloud config")
+                && lower.contains("authentication failed")
+                && lower.contains("401"))
+                || lower.contains("token_revoked")
+                || (lower.contains("refresh token")
+                    && (lower.contains("revoked")
+                        || lower.contains("expired")
+                        || lower.contains("already been used"))));
+        if auth_failure {
+            return Err(CodexAuthenticationError(detail).into());
+        }
+        return Err(anyhow::anyhow!("{detail}"));
+    }
+    let result = response
+        .get("result")
+        .context("Codex bootstrap response has no result")?;
+    if operation == "account/read"
+        && result["requiresOpenaiAuth"] == true
+        && result["account"].is_null()
+    {
+        return Err(CodexAuthenticationError("Codex has no account; sign in again".into()).into());
+    }
+    Ok(())
+}
+
+fn bootstrap_error(pod: &str, error: anyhow::Error) -> anyhow::Error {
+    if error.downcast_ref::<CodexAuthenticationError>().is_some() {
+        error.context(formatdoc! {"
+            Codex authentication failed inside pod '{pod}'.
+            To replace the pod's credentials with your current host login, run:
+              rumpel codex {pod} reauth
+            If your host login is also invalid, run 'codex login' first, then retry reauth.
+        "})
+    } else {
+        error
+    }
+}
+
+/// Validate the credential shape without echoing values or treating login
+/// status as proof that an OAuth session has not been revoked.
+pub(crate) fn validate_codex_credentials(credentials: &Value) -> Result<()> {
+    let nonempty = |value: &Value| value.as_str().is_some_and(|s| !s.trim().is_empty());
+    let valid = match credentials["auth_mode"].as_str() {
+        Some("apikey") => nonempty(&credentials["OPENAI_API_KEY"]),
+        Some("chatgpt") | None => {
+            let tokens = &credentials["tokens"];
+            nonempty(&tokens["access_token"])
+                && nonempty(&tokens["refresh_token"])
+                && nonempty(&tokens["id_token"])
+        }
+        Some(_) => false,
+    };
+    if !valid {
+        return Err(anyhow::anyhow!(
+            "Host Codex credentials are missing or unsupported. Run `codex login` first."
+        ));
+    }
+    Ok(())
+}
+
+fn read_host_credentials() -> Result<Value> {
+    let home = dirs::home_dir().context("could not determine home directory")?;
+    let data = std::fs::read(home.join(".codex/auth.json"))
+        .context("Cannot read host Codex credentials. Run `codex login` first.")?;
+    let credentials = serde_json::from_slice(&data)
+        .map_err(|_| anyhow::anyhow!("Invalid host Codex auth.json. Run `codex login` first."))?;
+    validate_codex_credentials(&credentials)?;
+    Ok(credentials)
 }
 
 pub(crate) fn codex_session_name(repo_path: &std::path::Path, pod_name: &str) -> String {
