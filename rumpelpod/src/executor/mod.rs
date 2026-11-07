@@ -212,7 +212,7 @@ pub fn pod_id_for(pod: &PodName, repo_name: &str) -> PodId {
 /// single hyphen; leading/trailing hyphens are trimmed; the result
 /// is capped at `max` chars.  Returns the empty string when nothing
 /// survives -- callers omit the segment in that case.
-fn sanitize_dns_label_fragment(s: &str, max: usize) -> String {
+pub(crate) fn sanitize_dns_label_fragment(s: &str, max: usize) -> String {
     let mut out = String::with_capacity(s.len().min(max));
     let mut last_was_hyphen = true; // suppresses leading hyphens too
     for c in s.chars() {

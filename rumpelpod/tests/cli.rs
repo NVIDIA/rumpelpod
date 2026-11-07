@@ -47,6 +47,8 @@ mod gateway;
 mod grok;
 #[path = "cli/k8s/mod.rs"]
 mod k8s;
+#[path = "cli/legacy_pods.rs"]
+mod legacy_pods;
 #[path = "cli/list.rs"]
 mod list;
 #[path = "cli/merge.rs"]

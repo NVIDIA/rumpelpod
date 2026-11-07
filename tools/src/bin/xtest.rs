@@ -1325,7 +1325,7 @@ fn run() -> Result<ExitCode> {
         .cloned()
         .collect();
 
-    let config = RunConfig {
+    let mut config = RunConfig {
         test_binaries,
         filter_args,
         test_flags,
@@ -1357,6 +1357,24 @@ fn run() -> Result<ExitCode> {
     if cases.is_empty() {
         eprintln!("No tests to run");
         return Ok(ExitCode::SUCCESS);
+    }
+
+    if cases
+        .iter()
+        .any(|case| case.name.starts_with("legacy_pods::"))
+    {
+        let directory = tools::legacy_fixture::prepare(&targets, native_name, cli.release)?;
+        config.env_vars.push((
+            "RUMPELPOD_TEST_LEGACY_BIN_DIR".into(),
+            directory
+                .to_str()
+                .context("legacy fixture path is not UTF-8")?
+                .into(),
+        ));
+        config.env_vars.push((
+            "RUMPELPOD_TEST_LEGACY_REVISION".into(),
+            tools::legacy_fixture::REVISION.into(),
+        ));
     }
 
     eprintln!(

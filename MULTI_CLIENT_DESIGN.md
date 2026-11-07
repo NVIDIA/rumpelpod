@@ -52,8 +52,13 @@ therefore have distinct clients but share one destination ref store.
 Bindings do not move automatically. Moving a checkout or replacing its Git
 directory rejects its old credentials. Restore the original checkout/path, or
 explicitly forget its local bindings before attaching an independent client.
-Incompatible database schemas fail without altering the database or containers.
-Pre-feature runtimes and migration are outside this patch's compatibility scope.
+The 0.16 database upgrades transactionally, retaining pod IDs, tokens, flags,
+ports, and timestamps. An explicit protocol marker keeps existing pods on their
+original runtime and path-based identity. Host adapters verify creation labels,
+pin backend identity, and initialize only absent ref ownership. Legacy Git
+fetches receive a virtual host-head alias without modifying repository refs.
+New pods use the current protocol; unknown schemas fail without mutation.
+Legacy fork is rejected because its source image contains the old runtime.
 
 The common Git store records the instance owning each pod's ref namespace.
 Discovery and creation capture that record before contacting the engine and

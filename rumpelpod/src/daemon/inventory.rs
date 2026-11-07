@@ -28,6 +28,16 @@ impl DaemonServer {
     pub(super) fn cleanup_local_pod_refs(&self, repo: &Path, name: &PodName) -> Result<()> {
         let record = db::get_pod(&self.db.lock().unwrap(), repo, &name.0)?;
         if let Some(record) = record {
+            if record.protocol == db::PodProtocol::Legacy {
+                self.bind_legacy_checkout(&record)?;
+                crate::pod_metadata::claim_refs(
+                    repo,
+                    &serde_json::from_str(&record.host)?,
+                    &name.0,
+                    &super::creation::id(&record.token),
+                    &None,
+                )?;
+            }
             crate::pod_metadata::clean_owned_refs(
                 repo,
                 &name.0,
@@ -44,7 +54,8 @@ impl DaemonServer {
         name: &str,
         host: Option<Host>,
     ) -> Result<()> {
-        if let Some(record) = db::get_pod(&self.db.lock().unwrap(), repo, name)? {
+        let record = db::get_pod(&self.db.lock().unwrap(), repo, name)?;
+        if let Some(record) = record {
             self.validate_pod_scope(&record, repo, host)?;
         }
         Ok(())
@@ -56,7 +67,11 @@ impl DaemonServer {
         repo: &Path,
         host: Option<Host>,
     ) -> Result<()> {
-        super::checkouts::validate_identity(record, repo)?;
+        if record.protocol == db::PodProtocol::Legacy {
+            self.bind_legacy_checkout(record)?;
+        } else {
+            super::checkouts::validate_identity(record, repo)?;
+        }
         if let Some(selected) = host {
             let stored: Host = serde_json::from_str(&record.host)?;
             if !matches_host(&selected, &stored) {
@@ -85,6 +100,10 @@ impl DaemonServer {
     ) -> Result<crate::tunnel::TunnelConfiguration> {
         let record = db::get_pod(&self.db.lock().unwrap(), repo, name)?
             .context("pod is not known locally")?;
+        if record.protocol == db::PodProtocol::Legacy {
+            self.bind_legacy_checkout(&record)?;
+            return Ok(crate::tunnel::TunnelConfiguration::Legacy);
+        }
         if record.checkout_id.is_empty() && record.status == db::PodStatus::Initializing {
             self.reconcile_checkout(repo, name)?;
         } else {
@@ -103,16 +122,18 @@ impl DaemonServer {
         } else {
             record.git_token
         };
-        Ok(crate::pod_metadata::ClientRoute {
-            id,
-            store_id: capabilities.store_id,
-            submodule_stores: capabilities.submodule_stores,
-            token: crate::pod_metadata::delivery_token(&source_token),
-            source_token: primary.then_some(source_token),
-            primary,
-            generation: capabilities.generation,
-            capabilities_generation: capabilities.generation,
-        })
+        Ok(crate::tunnel::TunnelConfiguration::MultiClient(
+            crate::pod_metadata::ClientRoute {
+                id,
+                store_id: capabilities.store_id,
+                submodule_stores: capabilities.submodule_stores,
+                token: crate::pod_metadata::delivery_token(&source_token),
+                source_token: primary.then_some(source_token),
+                primary,
+                generation: capabilities.generation,
+                capabilities_generation: capabilities.generation,
+            },
+        ))
     }
 
     pub(super) fn save_pod_metadata(
@@ -182,6 +203,9 @@ impl DaemonServer {
                 .context("reconciling checkout identity")??;
         let previous = db::get_pod(&self.db.lock().unwrap(), repo, &name.0)?;
         if let Some(previous) = previous.as_ref() {
+            if previous.protocol == db::PodProtocol::Legacy {
+                return Err(anyhow::anyhow!("Pod '{}' is bound to a 0.16 pod. Use another name or an independent checkout for the shared pod.", name.0));
+            }
             let previous_host: Host = serde_json::from_str(&previous.host)?;
             if previous_host != *host {
                 return Err(anyhow::anyhow!(
@@ -307,6 +331,13 @@ impl DaemonServer {
     ) -> Result<HashMap<String, PodBackendInfo>> {
         let executor = self.host_executor(host)?;
         let mut inventory = executor.list_by_repo(repo)?;
+        let legacy = db::list_pods(&self.db.lock().unwrap(), repo)?
+            .into_iter()
+            .filter(|pod| pod.protocol == db::PodProtocol::Legacy)
+            .collect::<Vec<_>>();
+        for record in &legacy {
+            inventory.remove(&record.name);
+        }
         let mut failures = Vec::new();
         for (name, info) in &mut inventory {
             if matches!(host, Host::Kubernetes { .. }) {
@@ -325,6 +356,31 @@ impl DaemonServer {
                 failures.push(format!("Pod '{name}': {error:#}"));
                 info.status = crate::daemon::protocol::PodStatus::Broken;
                 continue;
+            }
+        }
+        for record in legacy {
+            if !matches_host(host, &serde_json::from_str(&record.host)?) {
+                continue;
+            }
+            let lifecycle = self.lifecycle_locks.for_pod(repo, &record.name);
+            let Ok(_lease) = lifecycle.lease.clone().try_lock_owned() else {
+                continue;
+            };
+            match crate::async_runtime::block_on(self.resolve_legacy_record(&record)) {
+                Ok(bound) => {
+                    inventory.insert(
+                        record.name,
+                        PodBackendInfo {
+                            status: executor.status(&bound.container_id)?,
+                            container_id: bound.container_id,
+                        },
+                    );
+                }
+                Err(error)
+                    if error
+                        .downcast_ref::<super::compatibility::MissingLegacyPod>()
+                        .is_some() => {}
+                Err(error) => failures.push(format!("Pod '{}': {error:#}", record.name)),
             }
         }
         if !failures.is_empty() {

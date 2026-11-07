@@ -23,10 +23,11 @@ settings when another checkout attaches. Use ordinary Compose workspace
 names for collision enforcement and private volumes for remote bind
 copies.
 
-Keep this patch focused on current runtimes. Reject incompatible
-databases without changing them. Leave durable recreation recovery to
-separate work. Cover creation, delivery, reconnect, and portable image
-snapshots through integration tests.
+Migrate 0.16 databases transactionally while preserving existing pod
+runtimes, identities, credentials, and ports. Keep their original
+single-client protocol until recreation; new pods use shared clients.
+Reject unknown schemas without changing them. Leave durable recreation
+recovery to separate work and cover upgrades with the released runtime.
 
 Apply the same ref ownership rules to Kubernetes and reject control
 operations on incomplete Docker bindings. Pass captured Git
@@ -44,3 +45,7 @@ Remove managed refs without invoking user hooks that could reenter
 deletion. Propagate submodule discovery failures before changing root
 refs so cleanup remains retryable. Keep the existing best-effort cached
 primary-branch warning without branch synchronization.
+
+Keep old Compose cleanup scoped to creation labels. Retain deletion
+intent for unattributable named volumes, and reject recreation before
+removing a container when those volumes would prevent restoration.

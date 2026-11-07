@@ -414,6 +414,75 @@ impl Executor {
         }
     }
 
+    pub(crate) async fn check_legacy_compose_volumes(&self, project: &str) -> Result<()> {
+        let backend = match &self.inner {
+            Inner::Docker(backend) => backend,
+            Inner::Kubernetes(_) => {
+                return Err(anyhow::anyhow!(
+                    "Compose volumes cannot belong to Kubernetes"
+                ))
+            }
+        };
+        // 0.16 named volumes have reusable names and no creation identity.
+        // Leaving the binding permits a retry after deliberate manual cleanup.
+        crate::control::bounded("checking 0.16 Compose volumes", async {
+            let filter = format!("label=com.docker.compose.project={project}");
+            let volumes = backend.command().args(["volume", "ls", "-q", "--filter", &filter]).success_async().await?;
+            let volumes = String::from_utf8(volumes)?;
+            if !volumes.trim().is_empty() {
+                return Err(anyhow::anyhow!("0.16 Compose volumes have no verifiable creation identity and were retained: {}. Inspect and remove only intended leftover volumes, then retry delete, or use delete --forget to retain them and forget the pod.", volumes.split_whitespace().collect::<Vec<_>>().join(", ")));
+            }
+            Ok(())
+        }).await
+    }
+
+    /// Resolve a saved creation binding before a legacy name can be used for
+    /// control operations. Docker names can be reused after external deletion.
+    pub(crate) async fn resolve_instance_id_async(
+        &self,
+        id: &str,
+        instance: &str,
+    ) -> Result<Option<String>> {
+        crate::control::bounded("checking pod creation identity", async {
+            let (identifier, labels) = match &self.inner {
+                Inner::Docker(backend) => {
+                    let Some(container) = docker_inspect_container_async(backend, id).await? else {
+                        return Ok(None);
+                    };
+                    let labels = container
+                        .config
+                        .and_then(|config| config.labels)
+                        .context("container has no creation labels")?;
+                    (container.id.context("container has no backend ID")?, labels)
+                }
+                Inner::Kubernetes(backend) => {
+                    let pods: kube::Api<k8s_openapi::api::core::v1::Pod> = kube::Api::namespaced(
+                        backend.client.client().clone(),
+                        backend.client.namespace(),
+                    );
+                    let Some(pod) = pods.get_opt(id).await? else {
+                        return Ok(None);
+                    };
+                    (
+                        pod.metadata.name.context("pod has no backend name")?,
+                        pod.metadata
+                            .labels
+                            .context("pod has no creation labels")?
+                            .into_iter()
+                            .collect(),
+                    )
+                }
+            };
+            if labels.get(super::LABEL_CREATION).map(String::as_str) != Some(instance) {
+                return Err(anyhow::anyhow!(
+                    "Container '{id}' no longer matches this pod's saved creation identity."
+                ));
+            }
+            Ok(Some(identifier))
+        })
+        .await
+    }
+
     /// Current pod status.  Returns `Gone` when the pod no longer
     /// exists on the backend.
     pub fn status<T: AsRef<str> + ?Sized>(&self, id: &T) -> Result<PodStatus> {

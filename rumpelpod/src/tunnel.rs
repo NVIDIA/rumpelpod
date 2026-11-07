@@ -35,7 +35,10 @@ use tokio::sync::{mpsc, Mutex};
 use crate::executor::{ExecStreams, Executor};
 use crate::jitter;
 
-pub(crate) type TunnelConfiguration = crate::pod_metadata::ClientRoute;
+pub(crate) enum TunnelConfiguration {
+    Legacy,
+    MultiClient(crate::pod_metadata::ClientRoute),
+}
 
 const FRAME_OPEN: u8 = 0x01;
 const FRAME_DATA: u8 = 0x02;
@@ -646,12 +649,17 @@ async fn start_tunnel_inner(
     target_addr: &str,
     client: &TunnelConfiguration,
 ) -> Result<TunnelHandle> {
-    let command = vec![
+    let mut command = vec![
         "/opt/rumpelpod/bin/rumpel".to_string(),
         "tunnel-server".to_string(),
-        "--client".to_string(),
-        serde_json::to_string(client)?,
     ];
+    match client {
+        TunnelConfiguration::Legacy => {}
+        TunnelConfiguration::MultiClient(registration) => {
+            command.push("--client".to_string());
+            command.push(serde_json::to_string(registration)?);
+        }
+    }
     let ExecStreams {
         stdin,
         stdout,
@@ -693,30 +701,46 @@ async fn start_tunnel_inner(
                     return Err(SetupRejected(message.trim().to_string()).into());
                 }
                 if line.starts_with("tunnel listening on port ") {
-                    let (greeting, protocol) =
-                        line.trim_end().rsplit_once(" protocol=").ok_or_else(|| {
-                            SetupRejected("This pod runs an unsupported preview version.".into())
-                        })?;
-                    if protocol != MULTI_CLIENT_PROTOCOL {
-                        return Err(SetupRejected(format!(
-                            "Unsupported pod tunnel protocol '{protocol}'."
-                        ))
-                        .into());
-                    }
-                    let (_, available) =
-                        greeting.rsplit_once(" server_available=").ok_or_else(|| {
-                            SetupRejected(
-                                "The pod runtime does not support the current tunnel protocol."
-                                    .into(),
-                            )
-                        })?;
-                    server_available = Some(match available {
-                        "true" => true,
-                        "false" => false,
-                        _ => {
-                            return Err(anyhow::anyhow!(
-                                "invalid pod server status in tunnel readiness"
-                            ))
+                    server_available = Some(match client {
+                        TunnelConfiguration::Legacy => {
+                            let port = line
+                                .trim_end()
+                                .strip_prefix("tunnel listening on port ")
+                                .context("invalid tunnel greeting")?;
+                            port.parse::<u16>().map_err(|_| {
+                                SetupRejected(
+                                    "The pod runtime does not match its recorded tunnel protocol."
+                                        .into(),
+                                )
+                            })?;
+                            // Legacy runtimes do not report server liveness. The
+                            // existing stopped-pod and route-repair paths handle it.
+                            true
+                        }
+                        TunnelConfiguration::MultiClient(_) => {
+                            let (greeting, protocol) =
+                                line.trim_end().rsplit_once(" protocol=").ok_or_else(|| {
+                                    SetupRejected(
+                                        "This pod runs an unsupported preview version.".into(),
+                                    )
+                                })?;
+                            if protocol != MULTI_CLIENT_PROTOCOL {
+                                return Err(SetupRejected(format!(
+                                    "Unsupported pod tunnel protocol '{protocol}'."
+                                ))
+                                .into());
+                            }
+                            let (_, available) = greeting.rsplit_once(" server_available=")
+                                .ok_or_else(|| SetupRejected("The pod runtime does not support the current tunnel protocol.".into()))?;
+                            match available {
+                                "true" => true,
+                                "false" => false,
+                                _ => {
+                                    return Err(anyhow::anyhow!(
+                                        "invalid pod server status in tunnel readiness"
+                                    ))
+                                }
+                            }
                         }
                     });
                     break;

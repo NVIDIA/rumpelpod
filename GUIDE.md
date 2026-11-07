@@ -407,10 +407,18 @@ editing.
 
 ### Existing pods and recreation
 
-This feature supports the current runtime and database schema. An incompatible
-database is rejected without altering its contents or stopping its containers;
-use the matching executable or a separate state directory. Automatic migration
-of older pods is outside this feature's scope.
+The daemon migrates 0.16 databases automatically, preserving pod records and
+forwarded ports. Existing pods keep their installed runtime and remain bound to
+their original checkout. Running pods are not restarted by the upgrade.
+Recreation switches a pod to the current runtime and enables shared clients.
+Forking an old runtime requires recreating that source pod first. Unknown
+database schemas are rejected without altering their contents.
+
+Deleting a 0.16 Compose pod removes resources with its creation label. Named
+volumes lack that identity: if any remain, deletion stays retryable and reports
+their names. Inspect and remove only intended leftovers before retrying, or
+use `delete --forget` to retain them and forget the pod. Recreation of such
+pods is rejected before deleting their containers.
 
 Recreation remains best-effort. There is no durable recovery checkpoint, and
 failure after deletion or edits concurrent with recreation can lose work.

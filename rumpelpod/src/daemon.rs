@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 pub(crate) mod checkouts;
+mod compatibility;
 mod connections;
 mod creation;
 pub mod db;
@@ -2637,6 +2638,9 @@ impl DaemonServer {
                 "stored compose configuration is missing its agent service or rendered model"
             ));
         }
+        if record.protocol == db::PodProtocol::Legacy {
+            return self.legacy_compose_project(record, host).map(Some);
+        }
         let manifest: crate::pod_metadata::Manifest = serde_json::from_str(&record.manifest)
             .context("Compose creation metadata is missing")?;
         let host_conn = self.connections.get_or_create_host(host)?;
@@ -2760,6 +2764,20 @@ impl DaemonServer {
                 }
             }
         }
+        let backend_container = if let Some(record) = record
+            .as_ref()
+            .filter(|record| record.protocol == db::PodProtocol::Legacy)
+        {
+            let lifecycle = self
+                .lifecycle_locks
+                .for_pod(Path::new(&record.repo_path), &record.name);
+            let Ok(_lease) = lifecycle.lease.clone().try_lock_owned() else {
+                return Ok(());
+            };
+            block_on(self.resolve_legacy_record(record))?.container_id
+        } else {
+            backend_container
+        };
         if !pod_connection.git_tunnel_is_alive() {
             pod_connection.remove_git_tunnel();
             let target = format!("127.0.0.1:{}", self.localhost_server_port);
@@ -2992,6 +3010,18 @@ impl DaemonServer {
         record: &db::PodRecord,
         options: ReconnectOptions,
     ) -> ReconnectPodResult {
+        let bound = match self.resolve_legacy_record(record).await {
+            Ok(bound) => bound,
+            Err(error)
+                if error
+                    .downcast_ref::<compatibility::MissingLegacyPod>()
+                    .is_some() =>
+            {
+                return ReconnectPodResult::Gone(error)
+            }
+            Err(error) => return ReconnectPodResult::Unavailable(error),
+        };
+        let record = &bound;
         if record.container_id.is_empty() && !matches!(docker_host, Host::Kubernetes { .. }) {
             return ReconnectPodResult::Unavailable(anyhow::anyhow!(
                 "pod creation did not record a container identity. Delete or recreate the pod"
@@ -3190,6 +3220,7 @@ impl DaemonServer {
         };
         self.validate_pod_scope(&record, &repo_path, client_context.host)?;
         Self::validate_connect_status(&pod_name.0, record.status)?;
+        let record = self.resolve_legacy_record(&record).await?;
         let host: Host =
             serde_json::from_str(&record.host).context("parsing stored host for pod")?;
         let host = host
@@ -3414,7 +3445,8 @@ impl DaemonServer {
     ) -> Result<LaunchResult> {
         // A failed restart may leave a running container without its server.
         // The Git checkpoint is required regardless of the container's state.
-        if record.status == db::PodStatus::Error {
+        if record.protocol == db::PodProtocol::MultiClient && record.status == db::PodStatus::Error
+        {
             let (metadata, _) = executor.read_manifest(agent_container).await?;
             metadata.validate(&record.repo_name, &record.name)?;
             if metadata.token != record.token || !metadata.git_initialized {
@@ -3466,10 +3498,12 @@ impl DaemonServer {
                 ));
             }
         }
-        if let Some(project) = compose_project {
-            project
-                .inject_rumpel_into_sidecars_async(&record.agent_service)
-                .await?;
+        if record.protocol == db::PodProtocol::MultiClient {
+            if let Some(project) = compose_project {
+                project
+                    .inject_rumpel_into_sidecars_async(&record.agent_service)
+                    .await?;
+            }
         }
 
         let token = record.token.clone();
@@ -4997,6 +5031,9 @@ impl DaemonServer {
             let dst = db::get_pod(&conn, &repo_path, &new_name)?.is_some();
             (src, dst)
         };
+        if source_record.protocol == db::PodProtocol::Legacy {
+            return Err(anyhow::anyhow!("Forking a 0.16 runtime is not supported. Recreate the source pod with the current runtime before forking."));
+        }
         if source == new_name {
             return Err(anyhow::anyhow!("source and new name must differ"));
         }
@@ -5244,8 +5281,13 @@ impl DaemonServer {
         let record = db::get_pod(&self.db.lock().unwrap(), &repo_path, &pod_name.0)?
             .context("pod does not exist")?;
         self.validate_pod_scope(&record, &repo_path, params.client_context.host.clone())?;
+        let record = self.resolve_legacy_record(&record).await?;
         let host: Host = serde_json::from_str(&record.host)?;
         let executor = self.host_executor_async(&host).await?;
+        if record.protocol == db::PodProtocol::Legacy && !record.compose_config.is_empty() {
+            executor.check_legacy_compose_volumes(record.pod_id()?.as_str()).await
+                .context("Cannot recreate this 0.16 Compose pod while named volumes remain. Its container was left intact")?;
+        }
         let mut snapshot = ForkSnapshot {
             patch: None,
             agents: Vec::new(),
@@ -5439,6 +5481,13 @@ impl DaemonServer {
             .as_ref()
             .context("pod disappeared during delete")?
             .pod_id()?;
+        let legacy = pod_record
+            .as_ref()
+            .is_some_and(|record| record.protocol == db::PodProtocol::Legacy);
+        let legacy_compose = legacy
+            && pod_record.as_ref().is_some_and(|record| {
+                !record.compose_config.is_empty() || !record.agent_service.is_empty()
+            });
         let identity_missing = pod_record
             .as_ref()
             .is_some_and(|record| record.container_id.is_empty());
@@ -5457,6 +5506,7 @@ impl DaemonServer {
         let executor = self.host_executor_async(&host).await?;
         let compose_project = pod_record
             .as_ref()
+            .filter(|_| !legacy)
             .map(|record| self.compose_project_from_record(record, &host))
             .transpose()?
             .flatten();
@@ -5482,13 +5532,18 @@ impl DaemonServer {
             crate::control::bounded("removing pod backend", async {
                 match compose_project.as_ref() {
                     Some(project) => project.delete_instance(&executor, &instance).await,
-                    None if identity_missing || is_k8s => {
+                    None if legacy || identity_missing || is_k8s => {
                         executor.delete_creation_async(&instance).await
                     }
                     None => executor.delete_async(&pod_id).await,
                 }
             })
             .await?;
+            if legacy_compose {
+                executor
+                    .check_legacy_compose_volumes(logical_id.as_str())
+                    .await?;
+            }
             daemon
                 .container_ids
                 .lock()
@@ -5739,6 +5794,9 @@ impl Daemon for DaemonServer {
             .as_ref()
             .with_context(|| format!("pod '{pod_name}' is not known locally"))?;
         self.validate_pod_scope(record, &repo_path, None)?;
+        let bound = block_on(self.resolve_legacy_record(record))?;
+        let pod_record = Some(bound);
+        let record = pod_record.as_ref().context("pod disappeared during stop")?;
         if record.container_id.is_empty()
             && !matches!(
                 serde_json::from_str::<Host>(&record.host)?,
@@ -6151,18 +6209,24 @@ impl Daemon for DaemonServer {
                     continue;
                 }
             };
-            let result = match self.compose_project_from_record(pod, &host) {
-                Ok(Some(project)) => self.host_executor(&host).and_then(|executor| {
-                    block_on(project.delete_instance(&executor, &creation::id(&pod.token)))
-                }),
-                Ok(None) => self.host_executor(&host).and_then(|e| {
-                    if pod.container_id.is_empty() {
-                        block_on(e.delete_creation_async(&creation::id(&pod.token)))
-                    } else {
-                        e.delete(&pod.container_id)
-                    }
-                }),
-                Err(e) => Err(e),
+            let result = if pod.protocol == db::PodProtocol::Legacy {
+                self.host_executor(&host).and_then(|executor| {
+                    block_on(executor.delete_creation_async(&creation::id(&pod.token)))
+                })
+            } else {
+                match self.compose_project_from_record(pod, &host) {
+                    Ok(Some(project)) => self.host_executor(&host).and_then(|executor| {
+                        block_on(project.delete_instance(&executor, &creation::id(&pod.token)))
+                    }),
+                    Ok(None) => self.host_executor(&host).and_then(|e| {
+                        if pod.container_id.is_empty() {
+                            block_on(e.delete_creation_async(&creation::id(&pod.token)))
+                        } else {
+                            e.delete(&pod.container_id)
+                        }
+                    }),
+                    Err(e) => Err(e),
+                }
             };
             match result {
                 Ok(()) => {
@@ -6267,6 +6331,7 @@ impl Daemon for DaemonServer {
                 serde_json::from_str(&pod_rec.host).context("parsing stored host for pod")?;
             (pod_rec, host, service)
         };
+        let pod_record = block_on(self.resolve_legacy_record(&pod_record))?;
         if pod_record.container_id.is_empty() && !matches!(host, Host::Kubernetes { .. }) {
             return Err(anyhow::anyhow!(
                 "Pod creation is incomplete. Delete it or refresh with list --sync."
@@ -6293,9 +6358,12 @@ impl Daemon for DaemonServer {
                 }
             }
         };
-        if let Some(project) = compose_project.as_ref() {
-            project.inject_rumpel_into_sidecars(&pod_record.agent_service)?;
+        if pod_record.protocol == db::PodProtocol::MultiClient {
+            if let Some(project) = compose_project.as_ref() {
+                project.inject_rumpel_into_sidecars(&pod_record.agent_service)?;
+            }
         }
+
         let target_container = forwarding_container(
             &service,
             &agent_container,

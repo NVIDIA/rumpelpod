@@ -7,7 +7,7 @@
 //! hooks validate updates before the repository's own hooks run.
 
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -64,6 +64,7 @@ pub const POD_NAME_ENV: &str = "POD_NAME";
 /// Information about a registered pod.
 #[derive(Clone)]
 struct PodInfo {
+    protocol: crate::daemon::db::PodProtocol,
     /// Repository root used for configuration that applies to the pod.
     repo_path: PathBuf,
     /// Path to the host repository's `.git` directory.
@@ -243,6 +244,7 @@ impl SharedGitServerState {
                 &record.git_token
             };
         Ok(Some(PodInfo {
+            protocol: record.protocol,
             binding_id: record.id,
             checkout_id: record.checkout_id,
             store_id: record.store_id,
@@ -784,12 +786,60 @@ async fn handle_request(State(state): State<SharedGitServerState>, req: Request<
         }
     };
 
+    let legacy_fetch = info.protocol == crate::daemon::db::PodProtocol::Legacy
+        && (service == "/git-upload-pack"
+            || (service == "/info/refs" && req.uri().query() == Some("service=git-upload-pack")));
+    let legacy_advertisement = legacy_fetch && service == "/info/refs";
+
     // PATH_TRANSLATED carries the resolved filesystem path. Encoding that
     // directory as a URL would make CGI confuse literal spaces and percent
     // signs with URL escapes in submodule directory names.
     let translated_path = format!("{}{service}", served_git_dir.display());
     let new_path = format!("/rumpelpod.git{service}");
-    let (mut parts, body) = req.into_parts();
+    let (mut parts, mut body) = req.into_parts();
+    if legacy_fetch {
+        parts.headers.remove("git-protocol");
+        if service == "/git-upload-pack" {
+            let bytes = match axum::body::to_bytes(body, 64 * 1024 * 1024).await {
+                Ok(bytes) => bytes,
+                Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+            };
+            let encoding = parts
+                .headers
+                .get(header::CONTENT_ENCODING)
+                .and_then(|value| value.to_str().ok());
+            let decoded = match encoding {
+                None | Some("identity") => bytes.to_vec(),
+                Some(value) if value.eq_ignore_ascii_case("gzip") => {
+                    let mut decoded = Vec::new();
+                    if flate2::read::GzDecoder::new(bytes.as_ref())
+                        .take(64 * 1024 * 1024 + 1)
+                        .read_to_end(&mut decoded)
+                        .is_err()
+                        || decoded.len() > 64 * 1024 * 1024
+                    {
+                        return StatusCode::BAD_REQUEST.into_response();
+                    }
+                    decoded
+                }
+                Some(_) => return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response(),
+            };
+            let translated = match crate::git_http::legacy_fetch_request(&decoded) {
+                Ok(translated) => translated,
+                Err(error) => {
+                    warn!("Invalid legacy Git request: {error:#}");
+                    return StatusCode::BAD_REQUEST.into_response();
+                }
+            };
+            parts.headers.remove(header::CONTENT_ENCODING);
+            parts.headers.remove(header::CONTENT_LENGTH);
+            parts.headers.remove(header::TRANSFER_ENCODING);
+            parts
+                .headers
+                .insert(header::CONTENT_LENGTH, translated.len().into());
+            body = Body::from(translated);
+        }
+    }
     // Preserve the query string when rewriting the URI.
     let new_uri_str = match parts.uri.query() {
         Some(q) => format!("{new_path}?{q}"),
@@ -871,9 +921,34 @@ async fn handle_request(State(state): State<SharedGitServerState>, req: Request<
         .env("RUMPELPOD_HOOK_BINARY", executable.to_string_lossy())
         .script_name("");
 
+    let cgi_config = if legacy_fetch {
+        cgi_config.env("GIT_PROTOCOL", "version=0")
+    } else {
+        cgi_config
+    };
     let mut cgi_service = CgiService::with_config(cgi_config);
 
     match cgi_service.call(req).await {
+        Ok(response) if legacy_advertisement && response.status().is_success() => {
+            let response = response.into_response();
+            let (mut parts, body) = response.into_parts();
+            let advertisement = match axum::body::to_bytes(body, 64 * 1024 * 1024).await {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    warn!("Cannot read legacy Git advertisement: {error}");
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+            };
+            let translated = match crate::git_http::legacy_advertisement(&advertisement) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    warn!("Cannot translate legacy Git advertisement: {error:#}");
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+            };
+            parts.headers.remove(header::CONTENT_LENGTH);
+            Response::from_parts(parts, Body::from(translated))
+        }
         Ok(response) => response.into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
