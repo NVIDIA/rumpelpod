@@ -1,0 +1,12 @@
+Bound pod upgrades to preserve shared work
+
+Separate local build checks, pod API epochs, runtime layouts, applied
+configuration, and agent capabilities so clients can use persistent pods
+without silently changing their environment or credentials.
+
+Propose explicit reconciliation, cross-client maintenance ownership, and
+recoverable recreation before optional in-place runtime replacement.
+Limit old-protocol support and account for the multi-client work.
+
+This branch contains only design documentation. Runtime behavior is
+unchanged.
