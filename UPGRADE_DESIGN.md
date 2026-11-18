@@ -56,19 +56,33 @@ decision and one update plan to users.
 Prepared-image cache versions remain an implementation detail. Changing a cache
 key must not become a reason to reject an otherwise compatible pod.
 
-## A small protocol window
+## A month of overlap after supersession
 
 Define an epoch as a wire and behavior contract, not a release. Many rumpel
-releases should share an epoch. Each build supports its current epoch and, when
-one exists, the immediately preceding epoch. Never ship three epochs. Announce
-removal in at least one stable release before introducing an epoch that drops
-the oldest one. A security fix can deliberately shorten support, with an
-explicit diagnostic.
+releases should share an epoch. Keep supporting an API epoch for one month
+following the first release of its successor. Measure from when it became
+superseded, not when it was introduced or last used. For example, if epoch 4
+first ships on November 18, retain epoch 3 until December 18. An epoch that
+has not been superseded does not expire.
 
-Both clients and servers implement this window. For example:
+This is a coding and review rule, not an enforced deadline. Record the
+supersession date and successor release alongside the protocol documentation;
+maintainers consult that record when changing adapters. After a month has
+passed, remove the superseded adapter and its compatibility fixtures in a
+normal code change. Later patch releases of the old epoch do not restart the
+month. There is no CI age gate, runtime clock check, or automatic shutdown:
+an installed binary continues to advertise and serve the APIs it implements.
+Negotiation still enforces the actual supported API sets.
+
+There is no fixed cap of two epochs. If several API changes ship within one
+month, retain all epochs still inside their overlap periods. Both clients and
+servers follow this rule, including rumpel's callback APIs. Keep breaking
+changes infrequent so this overlap usually stays small. Illustrative supported
+sets, depending on release and retirement dates:
 
 | Client support | Server support | Outcome |
 | --- | --- | --- |
+| 4, 3, 2 | 2, 1 | Use 2; several recent changes can require more than two epochs. |
 | 4, 3 | 3, 2 | Use 3; a new client can use an older pod. |
 | 3, 2 | 4, 3 | Use 3; an older client can use a newer pod. |
 | 4, 3 | 2, 1 | Stop before normal RPCs; update or recover/recreate the pod. |
@@ -474,16 +488,19 @@ an implicit downgrade or an unbounded chain of automatic migrations.
 4. Add immutable runtime bundles and activation only if avoiding recreation
    justifies the extra machinery. Limit in-place updates to rumpel-owned state.
 5. Introduce epoch 2 only for an actual breaking contract change, with epoch 1
-   adapters and tests. Remove the transitional 0.16 path after its announced
-   retirement. Retired normal APIs need not survive merely to provide export;
-   retain a small documented recovery format where feasible.
+   adapters and tests. Record when epoch 1 is superseded and retain its support
+   for one month. Apply the same rule to the transitional 0.16 path, recording
+   the release that superseded it. Retired normal APIs need not survive merely
+   to provide export; retain a small documented recovery format where feasible.
 
-Keep at most two API epochs, one previous runtime layout migration, and one
-rollback bundle. Versioned wire types live in isolated modules; delete their
-adapters and fixtures together at retirement. Compatibility tests use the oldest
-supported and newest binaries for each epoch, in both directions, rather than
-every historical release pair. A new optional operation gets capability tests,
-not a new permanent release-specific branch.
+Retain API epochs according to the one-month supersession rule, with no fixed
+count limit. Separately, keep one previous runtime layout migration and one
+rollback bundle. Versioned wire types live in isolated modules; maintainers
+remove their adapters and fixtures together after the overlap period.
+Compatibility tests use the oldest supported and newest binaries for each
+retained epoch, in both directions, rather than every historical release pair.
+These tests check behavior, not calendar deadlines. A new optional operation
+gets capability tests, not a new permanent release-specific branch.
 
 The runtime layout declares a supported tuple of manifest and resolved-config
 formats. Its migration budget includes those formats; separate schema numbers
