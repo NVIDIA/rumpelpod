@@ -1359,10 +1359,14 @@ fn run() -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
 
-    if cases
-        .iter()
-        .any(|case| case.name.starts_with("compatibility::"))
-    {
+    if cases.iter().any(|case| {
+        case.name.starts_with("compatibility::")
+            || matches!(
+                case.name.as_str(),
+                "exec::exec_supports_pod_created_before_host_upgrade"
+                    | "codex::compatibility::codex_host_supports_previous_pod_daemon"
+            )
+    }) {
         Command::new("python3")
             .arg(".devcontainer/prewarm-releases.py")
             .current_dir(tools::repo_root()?)

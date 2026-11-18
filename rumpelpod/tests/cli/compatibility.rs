@@ -12,23 +12,39 @@ use rumpelpod::CommandExt;
 use crate::common::{pod_command, write_test_devcontainer, TestDaemon, TestHome, TestRepo};
 use crate::executor::ExecutorResources;
 
-fn fixtures() -> impl Iterator<Item = (&'static str, PathBuf)> {
+fn fixtures() -> impl Iterator<Item = (&'static str, &'static str, PathBuf)> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     include_str!("../../../.devcontainer/compatibility-releases")
         .lines()
         .filter(|line| !line.trim().is_empty() && !line.starts_with('#'))
         .map(move |line| {
             let fields: Vec<_> = line.split_whitespace().collect();
-            let [_, tag, digest] = fields.as_slice() else {
+            let [contract, tag, digest] = fields.as_slice() else {
                 panic!("invalid compatibility fixture: {line}");
             };
             (
+                *contract,
                 *tag,
                 root.join("target/compatibility/releases")
                     .join(tag)
                     .join(digest),
             )
         })
+}
+
+pub(super) fn legacy_fixture(contract: &str) -> PathBuf {
+    fixtures().find(|(name, _, _)| *name == contract).unwrap().2
+}
+
+fn api_fixtures() -> impl Iterator<Item = (&'static str, PathBuf)> {
+    fixtures().filter_map(|(contract, tag, path)| match contract {
+        "pre-exec" | "pre-native-codex" => None,
+        api => {
+            api.parse::<u32>()
+                .expect("invalid API version in release fixtures");
+            Some((tag, path))
+        }
+    })
 }
 
 fn native_name() -> &'static str {
@@ -42,7 +58,7 @@ fn native_name() -> &'static str {
 
 #[test]
 fn current_host_reconnects_to_released_pod() {
-    for (tag, fixture) in fixtures() {
+    for (tag, fixture) in api_fixtures() {
         let repo = TestRepo::new();
         let home = TestHome::new();
         let executor = ExecutorResources::setup(&home);
@@ -99,7 +115,7 @@ fn current_host_reconnects_to_released_pod() {
 
 #[test]
 fn released_host_operates_current_pod_server() {
-    for (tag, fixture) in fixtures() {
+    for (tag, fixture) in api_fixtures() {
         let repo = TestRepo::new();
         let home = TestHome::new();
         let executor = ExecutorResources::setup(&home);

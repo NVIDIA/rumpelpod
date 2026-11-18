@@ -59,6 +59,14 @@ cargo pipeline enter_smoke_test
 
 #### Pod API compatibility
 
+With the pod bearer token, request `GET /compat`. The response includes
+`build` (for diagnostics) and `apis` (a list of supported integers).
+Select the highest common integer from the two lists. An empty intersection
+fails the connection. Store the selected base URL on the pod proxy so exec,
+file transfer, and streaming clients use the same contract. A 404 on
+discovery requires identifying a known legacy runtime before using its
+unversioned routes.
+
 The daemon and pod can come from different releases. Advertise the API
 numbers each implements in `pod/compatibility.rs` and dispatch requests to
 the highest number both support. Keep the discovery response readable before
@@ -74,7 +82,7 @@ list throughout their lifetime.
 
 | API | Routes | First released successor |
 | --- | --- | --- |
-| 0 | Original unversioned routes, including v0.16.0 | Pending |
+| 0 | Unversioned routes as shipped in v0.16.0 | Pending |
 | 1 | `/api/v1`, discovered through authenticated `GET /compat` | In development |
 
 Pin representative published releases in
@@ -83,8 +91,13 @@ tag, and SHA-256. The devcontainer prewarms
 `target/compatibility/releases/<tag>/<sha256>/`. On another checkout run
 `python3 .devcontainer/prewarm-releases.py` from the repository root, or run
 `cargo pipeline --retries 0 compatibility::` to prepare and exercise the
-fixtures. Each direction runs a matching local CLI and daemon with a pod server
-from the other release. Missing pinned assets fail the run. Changing GitHub's
+fixtures. Numeric entries exercise both directions using a matching CLI and
+daemon on each host. Named legacy fixtures exercise narrower, one-way
+support. The current host uses the v0.13.0 exec fallback and connects to
+the manual Codex app-server in a v0.12.0 pod. Run the legacy exec
+test with filter `exec_supports_pod_created_before_host_upgrade` and the
+Codex test with `codex_host_supports_previous_pod_daemon`. Missing pinned
+assets fail the run. Changing GitHub's
 Latest release selection preserves tag-specific downloads.
 
 #### Signing Your Work

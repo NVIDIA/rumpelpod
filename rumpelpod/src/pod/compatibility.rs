@@ -66,7 +66,7 @@ pub(crate) async fn negotiated_url(
         if out.exit_code == 0
             && matches!(
                 version.split_whitespace().nth(1),
-                Some("v0.13.0" | "v0.14.0" | "v0.15.0" | "v0.16.0")
+                Some("v0.12.0" | "v0.13.0" | "v0.14.0" | "v0.15.0" | "v0.16.0")
             )
         {
             return Ok(base.to_owned());

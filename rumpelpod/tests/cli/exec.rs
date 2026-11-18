@@ -33,7 +33,7 @@ use crate::common::{
     create_commit, pod_command, write_test_devcontainer, TestDaemon, TestHome, TestRepo,
     TEST_REPO_PATH, TEST_USER,
 };
-use crate::executor::{executor_supports_stop, skip_test, ExecutorResources};
+use crate::executor::{executor_supports_stop, ExecutorResources};
 
 fn wait_connected(repo: &TestRepo, daemon: &TestDaemon) {
     let client = DaemonClient::new_unix(&daemon.socket_path);
@@ -108,18 +108,14 @@ fn exec_response_proxy(daemon: &TestDaemon, status: StatusCode) -> (PathBuf, Run
 
 #[test]
 fn exec_supports_pod_created_before_host_upgrade() {
-    // Use an extracted v0.13.0 release so ordinary tests need no download.
-    let Some(release) = std::env::var_os("RUMPELPOD_TEST_PRE_EXEC_RELEASE") else {
-        skip_test();
-        return;
-    };
+    let release = crate::compatibility::legacy_fixture("pre-exec");
     let binary = match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => "rumpel-linux-amd64",
         ("linux", "aarch64") => "rumpel-linux-arm64",
         ("macos", "aarch64") => "rumpel-darwin-arm64",
         platform => panic!("unsupported release platform: {platform:?}"),
     };
-    let previous = PathBuf::from(release).join(binary).canonicalize().unwrap();
+    let previous = release.join(binary).canonicalize().unwrap();
     let repo = TestRepo::new();
     let home = TestHome::new();
     let executor = ExecutorResources::setup(&home);
