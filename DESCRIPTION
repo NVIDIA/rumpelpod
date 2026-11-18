@@ -5,6 +5,6 @@ released contracts in both directions and reject mismatched local
 daemon builds before dispatch. Reconnect with saved configuration and
 read the source workspace before replacing a running pod.
 
-Let xtest cache verified release binaries for compatibility tests and
-prewarm the same cache when building the development image.
+Prepare verified release binaries as a test dependency so compiling the
+tests also warms the development image for offline compatibility runs.
 Keep the overlap policy and fixture retirement rules in docs/pod-api.md.

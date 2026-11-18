@@ -51,10 +51,6 @@ path = "src/bin/provision_mac_scaleway.rs"
 test = false
 
 [dependencies]
-flate2 = ">= 0"
-hex = ">= 0"
-sha2 = ">= 0"
-tar = ">= 0"
 anyhow = ">= 0"
 log = ">= 0"
 clap = { version = ">= 0", features = ["derive"] }

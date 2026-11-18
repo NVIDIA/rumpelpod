@@ -3,46 +3,30 @@
 
 use std::fs;
 use std::os::unix::fs::symlink;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
 use indoc::indoc;
 use rumpelpod::CommandExt;
+use rumpelpod_release_fixtures::releases;
 
 use crate::common::{pod_command, write_test_devcontainer, TestDaemon, TestHome, TestRepo};
 use crate::executor::ExecutorResources;
 
-fn fixtures() -> impl Iterator<Item = (&'static str, &'static str, PathBuf)> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    include_str!("../fixtures/compatibility/releases")
-        .lines()
-        .filter(|line| !line.trim().is_empty() && !line.starts_with('#'))
-        .map(move |line| {
-            let fields: Vec<_> = line.split_whitespace().collect();
-            let [contract, tag, digest] = fields.as_slice() else {
-                panic!("invalid compatibility fixture: {line}");
-            };
-            (
-                *contract,
-                *tag,
-                root.join("target/compatibility/releases")
-                    .join(tag)
-                    .join(digest),
-            )
-        })
-}
-
 pub(super) fn legacy_fixture(contract: &str) -> PathBuf {
-    fixtures().find(|(name, _, _)| *name == contract).unwrap().2
+    releases()
+        .find(|release| release.contract == contract)
+        .unwrap()
+        .directory()
 }
 
 fn api_fixtures() -> impl Iterator<Item = (&'static str, PathBuf)> {
-    fixtures().filter_map(|(contract, tag, path)| match contract {
+    releases().filter_map(|release| match release.contract {
         "pre-exec" | "pre-native-codex" => None,
         api => {
             api.parse::<u32>()
                 .expect("invalid API version in release fixtures");
-            Some((tag, path))
+            Some((release.tag, release.directory()))
         }
     })
 }

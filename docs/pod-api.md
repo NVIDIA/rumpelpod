@@ -34,12 +34,12 @@ callbacks as well as its request and response bodies.
 
 ## Integration tests
 
-The [release fixture list](../rumpelpod/tests/fixtures/compatibility/releases)
-pins each archive by tag and SHA-256. The devcontainer image prewarms the
-fixtures from its `RUMPELPOD_REF` checkout into
-`target/compatibility/releases/<tag>/<sha256>/`. To prewarm a local checkout,
-run `cargo xtest --prewarm-releases` at its root. The test runner also fills
-this cache when compatibility tests are selected.
+The [release fixture list](../tests/fixtures/compatibility/releases)
+pins each archive by tag and SHA-256. Run `cargo test --no-run` to compile the tests and fetch
+missing fixtures into `target/compatibility/releases/<tag>/<sha256>/`.
+The devcontainer image runs this command for its `RUMPELPOD_REF` checkout.
+Subsequent test builds reuse the verified binaries, including across build
+profiles.
 Missing pinned archives fail preparation. Tag-specific downloads remain
 available when GitHub's Latest selection changes.
 

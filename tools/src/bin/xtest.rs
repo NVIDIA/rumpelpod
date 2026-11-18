@@ -59,9 +59,6 @@
 //!   --executor NAME    run against podman or a k8s cluster (podman|eks|hetzner|k3d)
 //! ```
 
-#[path = "xtest/release_fixtures.rs"]
-mod release_fixtures;
-
 use std::collections::HashSet;
 use std::io::{pipe, BufRead, BufReader, Read};
 use std::os::unix::fs::symlink;
@@ -102,10 +99,6 @@ enum Executor {
 #[derive(Parser)]
 #[command(trailing_var_arg = true)]
 struct Cli {
-    /// Cache the pinned compatibility releases and exit.
-    #[arg(long, exclusive = true)]
-    prewarm_releases: bool,
-
     /// Kubernetes executor to target.
     #[arg(long)]
     executor: Option<Executor>,
@@ -1220,10 +1213,6 @@ fn default_jobs() -> usize {
 
 fn run() -> Result<ExitCode> {
     let cli = Cli::parse();
-    if cli.prewarm_releases {
-        release_fixtures::prewarm()?;
-        return Ok(ExitCode::SUCCESS);
-    }
 
     let default_jobs = default_jobs();
     let jobs = cli
@@ -1368,17 +1357,6 @@ fn run() -> Result<ExitCode> {
     if cases.is_empty() {
         eprintln!("No tests to run");
         return Ok(ExitCode::SUCCESS);
-    }
-
-    if cases.iter().any(|case| {
-        case.name.starts_with("compatibility::")
-            || matches!(
-                case.name.as_str(),
-                "exec::exec_supports_pod_created_before_host_upgrade"
-                    | "codex::compatibility::codex_host_supports_previous_pod_daemon"
-            )
-    }) {
-        release_fixtures::prewarm()?;
     }
 
     eprintln!(

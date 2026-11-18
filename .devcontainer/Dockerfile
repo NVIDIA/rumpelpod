@@ -327,11 +327,6 @@ RUN cargo build --bin rumpel --target x86_64-unknown-linux-musl \
     && cargo build --bin xtest --bin pipeline \
     && cargo test --no-run
 
-# Older RUMPELPOD_REF checkouts lack the xtest release downloader.
-RUN if [ -f tools/src/bin/xtest/release_fixtures.rs ]; then \
-        cargo xtest --prewarm-releases; \
-    fi
-
 USER root
 
 # Pre-download container images so services start without network access.
