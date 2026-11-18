@@ -5,7 +5,7 @@
 //!
 //! Used by both the in-container server (`pod::server`) and the
 //! host-side client (`pod::client`). Released contracts are shared by
-//! different builds. See the pod API policy in CONTRIBUTING.md.
+//! different builds. See `docs/pod-api.md` for the release policy.
 
 use std::path::PathBuf;
 

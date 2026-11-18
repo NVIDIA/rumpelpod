@@ -419,21 +419,6 @@ rumpel image build
 Add `--pull` to fetch a fresh base image, or `--no-cache` to discard Docker's layer cache entirely.
 The latter is useful when [baked build caches](#warm-build-caches) have gone stale.
 
-## Upgrading rumpel
-
-After installing a new rumpel build, restart the local daemon so the CLI and
-daemon use the same build. A running pod keeps the executable and agents from
-its prepared image. The daemon selects a common pod API when it opens the
-connection. If the versions have no API in common, use a compatible host
-release to access the workspace and save its work.
-
-Reconnecting uses the pod's saved devcontainer configuration and the host
-environment substitutions captured at creation. To adopt changed container
-environment variables, mounts, or images, use `rumpel recreate POD`. SSH
-forwarding uses the host's configured agent and keys. Recreation transfers the
-worktree patch and supported agent state. Back up other container-local data
-before recreating a pod.
-
 ## Installation
 
 ```sh

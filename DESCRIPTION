@@ -6,5 +6,4 @@ daemon builds before dispatch. Reconnect with saved configuration and
 read the source workspace before replacing a running pod.
 
 Exercise old and new hosts with verified, cached release binaries.
-Document the one-month overlap and fixture retirement in the contributor
-guide so unreleased protocol experiments need no permanent adapters.
+Keep the overlap policy and fixture retirement rules in docs/pod-api.md.
