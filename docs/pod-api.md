@@ -38,8 +38,8 @@ The [release fixture list](../rumpelpod/tests/fixtures/compatibility/releases)
 pins each archive by tag and SHA-256. The devcontainer image prewarms the
 fixtures from its `RUMPELPOD_REF` checkout into
 `target/compatibility/releases/<tag>/<sha256>/`. To prewarm a local checkout,
-run `python3 rumpelpod/tests/fixtures/compatibility/prewarm.py` at its root.
-The test runner uses the same script when compatibility tests are selected.
+run `cargo xtest --prewarm-releases` at its root. The test runner also fills
+this cache when compatibility tests are selected.
 Missing pinned archives fail preparation. Tag-specific downloads remain
 available when GitHub's Latest selection changes.
 

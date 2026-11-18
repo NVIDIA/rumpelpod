@@ -59,6 +59,9 @@
 //!   --executor NAME    run against podman or a k8s cluster (podman|eks|hetzner|k3d)
 //! ```
 
+#[path = "xtest/release_fixtures.rs"]
+mod release_fixtures;
+
 use std::collections::HashSet;
 use std::io::{pipe, BufRead, BufReader, Read};
 use std::os::unix::fs::symlink;
@@ -99,6 +102,10 @@ enum Executor {
 #[derive(Parser)]
 #[command(trailing_var_arg = true)]
 struct Cli {
+    /// Cache the pinned compatibility releases and exit.
+    #[arg(long, exclusive = true)]
+    prewarm_releases: bool,
+
     /// Kubernetes executor to target.
     #[arg(long)]
     executor: Option<Executor>,
@@ -1213,6 +1220,10 @@ fn default_jobs() -> usize {
 
 fn run() -> Result<ExitCode> {
     let cli = Cli::parse();
+    if cli.prewarm_releases {
+        release_fixtures::prewarm()?;
+        return Ok(ExitCode::SUCCESS);
+    }
 
     let default_jobs = default_jobs();
     let jobs = cli
@@ -1367,11 +1378,7 @@ fn run() -> Result<ExitCode> {
                     | "codex::compatibility::codex_host_supports_previous_pod_daemon"
             )
     }) {
-        Command::new("python3")
-            .arg("rumpelpod/tests/fixtures/compatibility/prewarm.py")
-            .current_dir(tools::repo_root()?)
-            .success()
-            .context("preparing published pod compatibility fixtures")?;
+        release_fixtures::prewarm()?;
     }
 
     eprintln!(

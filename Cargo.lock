@@ -3032,6 +3032,8 @@ dependencies = [
  "clap",
  "ctrlc",
  "dirs",
+ "flate2",
+ "hex",
  "indoc",
  "json5",
  "libc",
@@ -3039,6 +3041,8 @@ dependencies = [
  "nix 0.31.3",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "tar",
  "tempfile",
 ]
 

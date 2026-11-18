@@ -38,7 +38,6 @@ RUN export DEBIAN_FRONTEND=noninteractive \
         pkg-config \
         git \
         git-lfs \
-        python3 \
         ripgrep \
         curl \
         wget \
@@ -328,9 +327,9 @@ RUN cargo build --bin rumpel --target x86_64-unknown-linux-musl \
     && cargo build --bin xtest --bin pipeline \
     && cargo test --no-run
 
-# Older RUMPELPOD_REF checkouts predate the compatibility fixtures.
-RUN if [ -d rumpelpod/tests/fixtures/compatibility ]; then \
-        python3 rumpelpod/tests/fixtures/compatibility/prewarm.py; \
+# Older RUMPELPOD_REF checkouts lack the xtest release downloader.
+RUN if [ -f tools/src/bin/xtest/release_fixtures.rs ]; then \
+        cargo xtest --prewarm-releases; \
     fi
 
 USER root
