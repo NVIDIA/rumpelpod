@@ -6,3 +6,7 @@ explicit reauth command. Keep native credentials on ordinary attachment,
 and replace only auth.json atomically on reauth before restarting the
 native Codex daemon and resuming with a fresh frontend. Preserve
 configuration and conversations.
+
+Retire exhausted frontends when authentication prevents recovery so
+attached clients receive the reauth instructions and later attachments
+cannot reuse the failed session.

@@ -2,9 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::fs;
-use std::time::Duration;
+use std::os::unix::fs::PermissionsExt;
+use std::time::{Duration, Instant};
 
 use indoc::indoc;
+use nix::sys::signal::kill;
+use nix::unistd::Pid;
 use rumpelpod::CommandExt;
 
 use super::common::{setup_codex_test_repo, CodexSession};
@@ -221,4 +224,107 @@ fn codex_reauth_propagates_native_stop_failure_without_overwriting_login() {
         ])
         .success()
         .expect("a failed stop must leave credentials unchanged and shell access working");
+}
+
+#[test]
+fn codex_recovery_auth_failure_terminates_attached_frontend() {
+    recovery_auth_failure_retires_frontend(false);
+}
+
+#[test]
+fn codex_recovery_auth_failure_terminates_detached_frontend() {
+    recovery_auth_failure_retires_frontend(true);
+}
+
+fn recovery_auth_failure_retires_frontend(detached: bool) {
+    let (home, repo, _executor, daemon) = setup_codex_test_repo();
+    pod_command(&repo, &daemon)
+        .args([
+            "enter",
+            "--create",
+            "test",
+            "--",
+            "/opt/rumpelpod/bin/codex",
+            "--version",
+        ])
+        .success()
+        .expect("install native Codex before wrapping the host frontend");
+    let codex = daemon.bin_dir.join("codex");
+    fs::rename(&codex, daemon.bin_dir.join("real-codex")).unwrap();
+    // Produce the exhausted frontend's terminal state on demand, avoiding a
+    // real 120-second outage while keeping the native bootstrap/auth protocol.
+    fs::write(
+        &codex,
+        indoc! {r#"
+        #!/bin/sh
+        set -eu
+        if [ "${1-}" != --remote ]; then
+            exec "${0%/*}/real-codex" "$@"
+        fi
+        echo $$ > "$0.pid"
+        printf 'fixture frontend ready\n'
+        while [ ! -e "$0.trigger" ]; do /bin/sleep 0.05; done
+        printf '\033[2J\033[2;1HReconnect failed\033[4;1H\342\200\272 draft\033[6;1H quit\033[4;8H'
+        exec /bin/sleep 60
+    "#},
+    )
+    .unwrap();
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut session = CodexSession::spawn(&repo, &daemon, home.path(), &[]);
+    session.wait_for_with_timeout("fixture frontend ready", Duration::from_secs(30));
+    let pid: i32 = fs::read_to_string(codex.with_extension("pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    if detached {
+        session.write_raw(&[0x01, b'd']);
+        assert!(session.wait_for_exit().success());
+    }
+    pod_command(&repo, &daemon)
+        .args([
+            "enter",
+            "test",
+            "--",
+            "sh",
+            "-c",
+            indoc! {r#"
+            set -eu
+            /opt/rumpelpod/bin/codex app-server daemon stop
+            rm "$HOME/.codex/auth.json"
+        "#},
+        ])
+        .success()
+        .expect("invalidate pod login after the frontend's successful bootstrap");
+    fs::write(codex.with_extension("trigger"), "").unwrap();
+    if !detached {
+        session.wait_for_with_timeout("rumpel codex test reauth", Duration::from_secs(30));
+        assert!(!session.wait_for_exit().success());
+    }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match kill(Pid::from_raw(pid), None) {
+            Err(nix::errno::Errno::ESRCH) => break,
+            Ok(()) => {}
+            Err(error) => panic!("checking exhausted frontend: {error}"),
+        }
+        assert!(
+            Instant::now() < deadline,
+            "exhausted frontend survived auth failure"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    fs::rename(daemon.bin_dir.join("real-codex"), &codex).unwrap();
+    let mut retry = CodexSession::spawn(&repo, &daemon, home.path(), &[]);
+    retry.wait_for_with_timeout("rumpel codex test reauth", Duration::from_secs(30));
+    assert!(!retry.wait_for_exit().success());
+    let mut recovered = CodexSession::spawn_named_with_rumpel_args(
+        &repo,
+        &daemon,
+        home.path(),
+        "test",
+        &["reauth"],
+        &[],
+    );
+    recovered.wait_for_ready();
 }

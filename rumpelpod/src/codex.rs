@@ -336,6 +336,16 @@ struct FrontendRecovery {
 
 impl FrontendRecovery {
     async fn monitor(self, mut watch: SessionWatch) -> Result<()> {
+        match self.recover(&mut watch).await {
+            Err(error) if error.downcast_ref::<CodexAuthenticationError>().is_some() => {
+                let error = bootstrap_error(&self.pod_name, error);
+                watch.fail(format!("{error:#}")).await
+            }
+            result => result,
+        }
+    }
+
+    async fn recover(&self, watch: &mut SessionWatch) -> Result<()> {
         // A live frontend is explicit demand even while idle or while its
         // upstream WebSocket is down. Drop that demand when this session ends.
         let _demand = self
@@ -390,7 +400,7 @@ impl FrontendRecovery {
                         }
                     }
                     Err(error) if error.downcast_ref::<CodexAuthenticationError>().is_some() => {
-                        return Err(bootstrap_error(&self.pod_name, error));
+                        return Err(error);
                     }
                     Err(error) => trace!("codex: waiting for app-server recovery: {error:#}"),
                 }

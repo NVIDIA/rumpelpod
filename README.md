@@ -47,7 +47,11 @@ refreshes and logout, as well as its configuration and conversations. A new
 frontend checks the app-server bootstrap protocol before opening the TUI. Codex
 account authentication failures report the affected pod and retain the original
 error details; an unrelated service's HTTP 401 is not classified as a Codex login
-failure. `codex login status` is not a check for revoked credentials.
+failure. If authentication prevents recovery after a frontend exhausts its
+reconnect budget, rumpel terminates that frontend and reports the error to
+attached clients. Detached failed frontends are also removed so the next
+attachment checks authentication again. `codex login status` is not a check
+for revoked credentials.
 
 To explicitly replace a pod's login with the current host's `~/.codex/auth.json`,
 run `rumpel codex <pod> reauth`. Missing, malformed, or unsupported host credentials
