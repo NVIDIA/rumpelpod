@@ -4,9 +4,8 @@
 //! Shared request/response types for the pod HTTP protocol.
 //!
 //! Used by both the in-container server (`pod::server`) and the
-//! host-side client (`pod::client`).  Both sides are always the same
-//! rumpel binary, so these types do not need serde defaults or any
-//! other backwards-compatibility machinery.
+//! host-side client (`pod::client`). Released contracts are shared by
+//! different builds. See the pod API policy in CONTRIBUTING.md.
 
 use std::path::PathBuf;
 

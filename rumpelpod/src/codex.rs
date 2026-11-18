@@ -68,7 +68,11 @@ pub fn codex(cmd: &CodexCommand) -> Result<()> {
         },
     );
     let query = query.finish();
-    let path = format!("/pod/codex/{}?{query}", cmd.name);
+    let path = format!(
+        "{}/pod/codex/{}?{query}",
+        crate::daemon::protocol::RPC_PREFIX,
+        cmd.name
+    );
 
     match attach_codex(&socket_path, &path, cmd.args.clone()) {
         Ok(outcome) => return finish_codex_attachment(outcome),
@@ -666,7 +670,7 @@ fn build_pod_ws_request(
     ws_url
         .set_scheme(scheme)
         .expect("ws/wss are always valid schemes");
-    ws_url.set_path("/codex");
+    ws_url.set_path(&format!("{}/codex", ws_url.path().trim_end_matches('/')));
     ws_url
         .query_pairs_mut()
         .append_pair("bypass", if bypass { "true" } else { "false" });

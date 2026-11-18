@@ -162,8 +162,9 @@ fn register_reconnect_context(
     })
     .expect("serialize reconnect request");
     let body_len = body.len();
+    let prefix = rumpelpod::daemon::protocol::RPC_PREFIX;
     let headers = format!(
-        "POST /pod/reconnect-events HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {body_len}\r\n\r\n"
+        "POST {prefix}/pod/reconnect-events HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {body_len}\r\n\r\n"
     );
     let mut stream = UnixStream::connect(&daemon.socket_path).expect("connect to restarted daemon");
     stream
@@ -189,7 +190,8 @@ fn register_codex_attach_context(daemon: &TestDaemon, repo: &TestRepo, socket_pa
         .append_pair("repo_path", &repo_path)
         .append_pair("no_dangerously_bypass_approvals_and_sandbox", "false")
         .finish();
-    let url = format!("ws://localhost/pod/codex/missing?{query}");
+    let prefix = rumpelpod::daemon::protocol::RPC_PREFIX;
+    let url = format!("ws://localhost{prefix}/pod/codex/missing?{query}");
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

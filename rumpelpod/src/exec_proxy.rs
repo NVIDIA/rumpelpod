@@ -56,29 +56,44 @@ impl ExecProxyHandle {
 ///
 /// Works on both backends: the `Executor` picks between docker and
 /// kubectl subprocesses.
+pub struct PodHttpProxy {
+    pub handle: ExecProxyHandle,
+    pub url: String,
+}
+
 pub async fn start_pod_http_proxy(
     executor: Executor,
     pod_id: PodId,
     container_port: u16,
-) -> Result<ExecProxyHandle> {
-    start_pod_http_proxy_in_container(executor, pod_id.as_str().to_string(), container_port).await
+    token: &str,
+) -> Result<PodHttpProxy> {
+    start_pod_http_proxy_in_container(executor, pod_id.as_str().to_string(), container_port, token)
+        .await
 }
 
 pub async fn start_pod_http_proxy_in_container(
     executor: Executor,
     container: String,
     container_port: u16,
-) -> Result<ExecProxyHandle> {
+    token: &str,
+) -> Result<PodHttpProxy> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .context("binding exec proxy listener")?;
-    start_proxy(
+    let handle = start_proxy(
         listener,
-        executor,
-        container,
+        executor.clone(),
+        container.clone(),
         container_port,
         ConnectionKind::PodHttp,
+    )?;
+    let base = format!("http://127.0.0.1:{}", handle.port);
+    let url = crate::control::bounded(
+        "pod API negotiation",
+        crate::pod::compatibility::negotiated_url(&base, token, &executor, &container),
     )
+    .await?;
+    Ok(PodHttpProxy { handle, url })
 }
 
 /// Proxy a forwarded TCP service on a caller-supplied listener.

@@ -55,7 +55,7 @@ fn wait_for_listener(process: &mut TestProcess, socket: &Path) {
                     .unwrap();
                 let mut response = String::new();
                 match BufReader::new(stream).read_line(&mut response) {
-                    Ok(_) if response.starts_with("HTTP/1.1 404") => return,
+                    Ok(_) if response.starts_with("HTTP/1.1 426") => return,
                     Ok(_) => panic!("unexpected daemon response: {response:?}"),
                     Err(error)
                         if matches!(

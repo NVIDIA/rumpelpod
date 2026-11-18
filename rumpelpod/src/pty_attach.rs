@@ -329,7 +329,7 @@ fn build_ws_request(
             ws_url
                 .set_scheme(scheme)
                 .expect("ws/wss are always valid schemes");
-            ws_url.set_path(path);
+            ws_url.set_path(&format!("{}{path}", ws_url.path().trim_end_matches('/')));
 
             let host = match ws_url.port() {
                 Some(port) => format!("{}:{port}", ws_url.host_str().unwrap_or("localhost")),

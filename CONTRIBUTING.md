@@ -57,6 +57,36 @@ For a faster iteration loop on a subset of tests, pass a substring filter:
 cargo pipeline enter_smoke_test
 ```
 
+#### Pod API compatibility
+
+The daemon and pod can come from different releases. Advertise the API
+numbers each implements in `pod/compatibility.rs` and dispatch requests to
+the highest number both support. Keep the discovery response readable before
+workspace setup completes. Include streaming requests, WebSockets, and any
+callbacks when assessing a change to a released contract.
+
+An incompatible change on main can use a new integer. Preserve every API that
+shipped until a month after its successor first ships. Numbers that existed
+only between releases may be skipped. Record the successor and release date
+here when cutting that release, then retire the old adapter and fixtures in
+a later change. This is a code review rule. Binaries use their compiled API
+list throughout their lifetime.
+
+| API | Routes | First released successor |
+| --- | --- | --- |
+| 0 | Original unversioned routes, including v0.16.0 | Pending |
+| 1 | `/api/v1`, discovered through authenticated `GET /compat` | In development |
+
+Pin representative published releases in
+[`compatibility-releases`](.devcontainer/compatibility-releases) by API,
+tag, and SHA-256. The devcontainer prewarms
+`target/compatibility/releases/<tag>/<sha256>/`. On another checkout run
+`python3 .devcontainer/prewarm-releases.py` from the repository root, or run
+`cargo pipeline --retries 0 compatibility::` to prepare and exercise the
+fixtures. Each direction runs a matching local CLI and daemon with a pod server
+from the other release. Missing pinned assets fail the run. Changing GitHub's
+Latest release selection preserves tag-specific downloads.
+
 #### Signing Your Work
 
 * We require that all contributors "sign-off" on their commits. This certifies that the contribution is your original work, or you have rights to submit it under the same license, or a compatible license.

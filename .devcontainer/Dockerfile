@@ -321,6 +321,10 @@ WORKDIR /workspaces/rumpelpod
 
 COPY --chown=${USER}:${USER} --chmod=755 commit-msg /workspaces/rumpelpod/.git/hooks/commit-msg
 
+# Keep fixtures with the build cache so compatibility tests also run offline.
+COPY --chown=${USER}:${USER} compatibility-releases prewarm-releases.py /tmp/compat-fixtures/
+RUN python3 /tmp/compat-fixtures/prewarm-releases.py
+
 # Populate target/ so incremental builds are fast.
 RUN cargo build --bin rumpel --target x86_64-unknown-linux-musl \
     && cargo build --bin rumpel --target aarch64-unknown-linux-musl \

@@ -1,14 +1,10 @@
-Bound pod upgrades to preserve shared work
+Keep released pods usable across host upgrades
 
-Separate local build checks, pod API epochs, runtime layouts, applied
-configuration, and agent capabilities so clients can use persistent pods
-without silently changing their environment or credentials.
+Negotiate the pod API before publishing its connection. Preserve
+released contracts in both directions and reject mismatched local
+daemon builds before dispatch. Reconnect with saved configuration and
+read the source workspace before replacing a running pod.
 
-Propose explicit reconciliation, cross-client maintenance ownership, and
-recoverable recreation before optional in-place runtime replacement.
-Retain APIs for one month after supersession as a maintainer rule,
-without runtime expiry or a fixed version count. Account for the
-multi-client work.
-
-This branch contains only design documentation. Runtime behavior is
-unchanged.
+Exercise old and new hosts with verified, cached release binaries.
+Document the one-month overlap and fixture retirement in the contributor
+guide so unreleased protocol experiments need no permanent adapters.

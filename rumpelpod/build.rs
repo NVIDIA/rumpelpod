@@ -70,5 +70,6 @@ fn main() {
         String::new()
     };
 
+    println!("cargo:rustc-env=RUMPELPOD_RPC_PREFIX=/rpc/{commit}{dirty_suffix}");
     println!("cargo:rustc-env=RUMPELPOD_VERSION_INFO={version} {date} {commit}{dirty_suffix}");
 }

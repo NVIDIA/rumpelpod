@@ -9,6 +9,8 @@ mod claude;
 mod codex;
 #[path = "cli/common.rs"]
 mod common;
+#[path = "cli/compatibility.rs"]
+mod compatibility;
 #[path = "cli/completions.rs"]
 mod completions;
 #[path = "cli/connect.rs"]

@@ -245,7 +245,17 @@ pub fn run_container_server(
         .route("/pi", any(super::pty::pi_session_handler))
         .route("/grok", any(super::pty::grok_session_handler))
         .route("/codex", any(super::codex::codex_ws_handler))
-        .with_state(state.clone())
+        .with_state(state.clone());
+    let authenticated_routes = Router::new()
+        .nest(
+            super::compatibility::V1_PREFIX,
+            authenticated_routes.clone(),
+        )
+        .merge(authenticated_routes)
+        .route(
+            "/compat",
+            get(|| async { Json(super::compatibility::Compatibility::current()) }),
+        )
         .layer(axum::middleware::from_fn_with_state(
             token.clone(),
             require_bearer_token,

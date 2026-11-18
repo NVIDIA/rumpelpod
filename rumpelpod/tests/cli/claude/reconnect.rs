@@ -53,15 +53,19 @@ fn check_stale_connection(stall: bool) {
     let daemon = thread::spawn(move || {
         let responses = [
             (
-                "POST /pod/claude-connection ",
+                concat!(
+                    "POST ",
+                    env!("RUMPELPOD_RPC_PREFIX"),
+                    "/pod/claude-connection "
+                ),
                 serde_json::to_string(&connection).unwrap(),
             ),
             (
-                "GET /pod ",
+                concat!("GET ", env!("RUMPELPOD_RPC_PREFIX"), "/pod "),
                 "event: result\ndata: {\"pods\":[]}\n\n".to_string(),
             ),
             (
-                "PUT /pod ",
+                concat!("PUT ", env!("RUMPELPOD_RPC_PREFIX"), "/pod "),
                 "event: error\ndata: {\"error\":\"fallback-launch-reached\"}\n\n".to_string(),
             ),
         ];

@@ -197,7 +197,11 @@ fn streaming_exec(command: &ExecCommand, repo_path: &Path) -> Result<ExecOutcome
         tx.send(Ok(initial)).await.context("sending exec request")?;
 
         let response = client
-            .post("http://localhost/pod/exec")
+            .post(concat!(
+                "http://localhost",
+                env!("RUMPELPOD_RPC_PREFIX"),
+                "/pod/exec"
+            ))
             .header("content-type", CONTENT_TYPE)
             .body(reqwest::Body::wrap_stream(ReceiverStream::new(rx)))
             .send()
@@ -253,7 +257,11 @@ fn streaming_exec(command: &ExecCommand, repo_path: &Path) -> Result<ExecOutcome
                     _ = hangup.recv() => ExecSignal::Hangup,
                 };
                 let response = client
-                    .post("http://localhost/pod/exec/signal")
+                    .post(concat!(
+                        "http://localhost",
+                        env!("RUMPELPOD_RPC_PREFIX"),
+                        "/pod/exec/signal"
+                    ))
                     .query(&ExecSignalRequest {
                         repo_path: request.connection.repo_path.clone(),
                         pod_name: request.connection.pod_name.clone(),
@@ -282,7 +290,11 @@ fn streaming_exec(command: &ExecCommand, repo_path: &Path) -> Result<ExecOutcome
                 // Resizes must bypass a full input stream, including after
                 // stdin EOF, so a paused TUI can still redraw at the new size.
                 let response = client
-                    .post("http://localhost/pod/exec/resize")
+                    .post(concat!(
+                        "http://localhost",
+                        env!("RUMPELPOD_RPC_PREFIX"),
+                        "/pod/exec/resize"
+                    ))
                     .query(&ExecResizeRequest {
                         repo_path: request.connection.repo_path.clone(),
                         pod_name: request.connection.pod_name.clone(),

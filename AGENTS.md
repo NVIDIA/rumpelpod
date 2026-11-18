@@ -39,7 +39,7 @@ This is a rust project implementing an isolated LLM agent runner (rumpelpod).
   Non-default deadlines live in `tools/xtest-timeouts.json5` as integer
   multiples of that default.  The suite starts highest-timeout tests first.
 - Unless prompted otherwise, don't try to remain backwards compatible.
-  Assume all containers/files/databases were created with the current version.
+  The released pod API follows the overlap policy in CONTRIBUTING.md.
 - No unicode (e.g. emojis, em dashes) in comments, code, commit messages etc.
   Only if needed to test unicode support etc.
 - Most features should have tests.

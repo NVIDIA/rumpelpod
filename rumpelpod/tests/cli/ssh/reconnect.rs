@@ -1024,7 +1024,7 @@ fn mux_stalled_inspection_releases_lifecycle_lock_after_recovery() {
                     "Content-Type: application/json",
                     "--data-binary",
                     &body,
-                    "http://localhost/pod",
+                    concat!("http://localhost", env!("RUMPELPOD_RPC_PREFIX"), "/pod"),
                 ]);
             command
         };

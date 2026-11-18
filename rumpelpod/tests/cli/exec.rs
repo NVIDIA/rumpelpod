@@ -69,7 +69,7 @@ fn exec_response_proxy(daemon: &TestDaemon, status: StatusCode) -> (PathBuf, Run
             .unwrap();
         let app = Router::new()
             .route(
-                "/pod/exec",
+                concat!(env!("RUMPELPOD_RPC_PREFIX"), "/pod/exec"),
                 post(move |request: Request| async move {
                     let mut body = request.into_body().into_data_stream();
                     body.next().await.unwrap().unwrap();
@@ -155,14 +155,9 @@ fn exec_supports_pod_created_before_host_upgrade() {
     let pod_version_text = String::from_utf8_lossy(&pod_version);
     eprintln!("previous host: {previous_version_text}pod before upgrade: {pod_version_text}");
     assert_eq!(pod_version, previous_version);
-    wait_connected(&repo, &daemon);
-    let original_connection = DaemonClient::new_unix(&daemon.socket_path)
-        .prepared_pod_connection(ConnectPodRequest {
-            pod_name: "test".into(),
-            repo_path: repo.path().to_path_buf(),
-            client_context: ClientContext::default(),
-        })
-        .unwrap()
+    let original_hostname = pod_command(&repo, &daemon)
+        .args(["enter", "test", "--", "cat", "/etc/hostname"])
+        .success()
         .unwrap();
 
     // Drop before restarting so its cleanup cannot delete the upgraded daemon's pod.
@@ -191,10 +186,11 @@ fn exec_supports_pod_created_before_host_upgrade() {
         })
         .unwrap()
         .unwrap();
-    assert_eq!(
-        connection.container_id.0,
-        original_connection.container_id.0
-    );
+    let hostname = pod_command(&repo, &daemon)
+        .args(["enter", "test", "--", "cat", "/etc/hostname"])
+        .success()
+        .unwrap();
+    assert_eq!(original_hostname, hostname);
     let container_id = &connection.container_id.0;
     eprintln!("preserved container: {container_id}");
 
@@ -1328,7 +1324,7 @@ fn exec_reuses_connected_transport_for_first_and_concurrent_commands() {
         .unwrap();
     assert_eq!(
         requests_rx.try_iter().collect::<Vec<_>>(),
-        ["/pod/exec"],
+        [concat!(env!("RUMPELPOD_RPC_PREFIX"), "/pod/exec")],
         "a connected exec must not need a separate preparation roundtrip"
     );
     let started = Instant::now();

@@ -1359,6 +1359,17 @@ fn run() -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
 
+    if cases
+        .iter()
+        .any(|case| case.name.starts_with("compatibility::"))
+    {
+        Command::new("python3")
+            .arg(".devcontainer/prewarm-releases.py")
+            .current_dir(tools::repo_root()?)
+            .success()
+            .context("preparing published pod compatibility fixtures")?;
+    }
+
     eprintln!(
         "Running {} tests ({} jobs, {}s timeout, {} retries, {} total retry budget)",
         cases.len(),
