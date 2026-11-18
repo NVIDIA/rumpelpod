@@ -14,7 +14,7 @@ use crate::executor::ExecutorResources;
 
 fn fixtures() -> impl Iterator<Item = (&'static str, &'static str, PathBuf)> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    include_str!("../../../.devcontainer/compatibility-releases")
+    include_str!("../fixtures/compatibility/releases")
         .lines()
         .filter(|line| !line.trim().is_empty() && !line.starts_with('#'))
         .map(move |line| {

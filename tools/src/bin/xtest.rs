@@ -1368,7 +1368,7 @@ fn run() -> Result<ExitCode> {
             )
     }) {
         Command::new("python3")
-            .arg(".devcontainer/prewarm-releases.py")
+            .arg("rumpelpod/tests/fixtures/compatibility/prewarm.py")
             .current_dir(tools::repo_root()?)
             .success()
             .context("preparing published pod compatibility fixtures")?;

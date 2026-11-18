@@ -45,7 +45,7 @@ def prewarm(tag, digest):
             staged.rename(destination)
 
 
-for line in Path(__file__).with_name("compatibility-releases").read_text().splitlines():
+for line in Path(__file__).with_name("releases").read_text().splitlines():
     fields = line.partition("#")[0].split()
     if fields:
         api, tag, digest = fields

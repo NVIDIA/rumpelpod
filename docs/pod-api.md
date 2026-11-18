@@ -34,13 +34,14 @@ callbacks as well as its request and response bodies.
 
 ## Integration tests
 
-The [release fixture list](../.devcontainer/compatibility-releases) pins
-each archive by tag and SHA-256. The devcontainer prewarms
-`target/compatibility/releases/<tag>/<sha256>/`. To populate another
-checkout, run `python3 .devcontainer/prewarm-releases.py` from the repository
-root. Filtered pipeline runs prepare the fixtures they use. A missing pinned
-archive fails preparation. Changing GitHub's Latest selection preserves the
-tag-specific download.
+The [release fixture list](../rumpelpod/tests/fixtures/compatibility/releases)
+pins each archive by tag and SHA-256. The devcontainer image prewarms the
+fixtures from its `RUMPELPOD_REF` checkout into
+`target/compatibility/releases/<tag>/<sha256>/`. To prewarm a local checkout,
+run `python3 rumpelpod/tests/fixtures/compatibility/prewarm.py` at its root.
+The test runner uses the same script when compatibility tests are selected.
+Missing pinned archives fail preparation. Tag-specific downloads remain
+available when GitHub's Latest selection changes.
 
 Numeric entries exercise both directions, pairing the current host with the
 released pod server and the released host with the current pod server. Each
