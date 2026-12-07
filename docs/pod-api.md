@@ -64,3 +64,6 @@ To adopt changed container environment variables, mounts, or images, use `rumpel
 SSH forwarding uses the host's configured agent and keys.
 Recreation transfers the worktree patch and supported agent state.
 Back up other container-local data before recreating a pod.
+
+Recreation currently needs a compatible source pod to read the worktree and agent state.
+Consider recommending `rumpel recreate POD` for older pods once it can recover that state across an API mismatch and preserve it if replacement fails.
