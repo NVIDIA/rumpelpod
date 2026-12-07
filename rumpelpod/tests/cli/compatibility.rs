@@ -208,7 +208,9 @@ fn incompatible_server_survives_connect_and_recreate() {
         let error = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "{action} unexpectedly succeeded");
         assert!(
-            error.contains("Install rumpel v9.8.7 on the host to match this pod."),
+            error.contains(
+                "To connect to this pod, use rumpelpod v9.8.7 2026-01-01 abcdef0 on the host."
+            ),
             "{action}: {error}"
         );
     }

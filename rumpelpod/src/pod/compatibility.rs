@@ -11,29 +11,20 @@ pub(super) const V1_PREFIX: &str = "/api/v1";
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Compatibility {
-    build: String,
+    build: Option<String>,
     apis: Vec<u32>,
 }
 
 impl Compatibility {
-    pub(super) fn current() -> Self {
-        Self {
-            build: env!("RUMPELPOD_VERSION_INFO").to_string(),
-            apis: SUPPORTED.to_vec(),
-        }
+    fn build(&self) -> &str {
+        self.build.as_deref().unwrap_or("v0.16.0")
     }
 
-    fn incompatible_host(&self) -> Incompatible {
-        let build = self.build.trim();
-        // Untagged and dirty builds cannot be reproduced from a release tag.
-        let message = match build.split_whitespace().next() {
-            Some(tag) if tag.starts_with('v') && tag != "v0.0.0" && !build.contains('+') => {
-                format!("Install rumpel {tag} on the host to match this pod.")
-            }
-            Some(_) => format!("Use the pod's rumpel build ({build}) on the host to connect."),
-            None => "Use the same rumpel build on the host as in this pod.".to_owned(),
-        };
-        Incompatible(message)
+    pub(super) fn current() -> Self {
+        Self {
+            build: Some(env!("RUMPELPOD_VERSION_INFO").to_string()),
+            apis: SUPPORTED.to_vec(),
+        }
     }
 }
 
@@ -68,7 +59,11 @@ pub(crate) async fn negotiated_url(base: &str, token: &str) -> Result<String> {
         Some(1) => Ok(format!("{base}{V1_PREFIX}")),
         Some(0) => Ok(base.to_owned()),
         Some(unknown) => Err(anyhow::anyhow!("no adapter for pod API {unknown}")),
-        None => Err(info.incompatible_host().into()),
+        None => Err(Incompatible(format!(
+            "To connect to this pod, use rumpelpod {} on the host.",
+            info.build()
+        ))
+        .into()),
     }
 }
 
@@ -77,19 +72,8 @@ mod tests {
     use super::Compatibility;
 
     #[test]
-    fn incompatible_development_build_identifies_the_exact_build() {
-        for build in [
-            "v0.0.0 2026-01-01 abcdef0",
-            "v9.8.7 2026-01-01 abcdef0+0123456",
-        ] {
-            let pod = Compatibility {
-                build: build.to_owned(),
-                apis: vec![99],
-            };
-            assert_eq!(
-                pod.incompatible_host().to_string(),
-                format!("Use the pod's rumpel build ({build}) on the host to connect.")
-            );
-        }
+    fn discovery_without_build_uses_the_unversioned_release() {
+        let pod: Compatibility = serde_json::from_str(r#"{"apis":[99]}"#).unwrap();
+        assert_eq!(pod.build(), "v0.16.0");
     }
 }
