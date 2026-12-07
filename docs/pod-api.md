@@ -9,7 +9,7 @@ When the daemon opens a pod connection, it selects the highest API number both s
 The daemon sends `GET /compat` with the pod bearer token.
 Discovery is available before workspace setup completes.
 The response contains `build` for diagnostics and `apis`, an explicit list of supported integers.
-If there is no common API, the connection fails.
+If there is no common API, the connection fails and the daemon recommends the pod's rumpel release or build for the host.
 If discovery returns HTTP 404, the daemon uses the unversioned routes.
 The supported unversioned contract is v0.16.0.
 Earlier builds use those routes on a best-effort basis.

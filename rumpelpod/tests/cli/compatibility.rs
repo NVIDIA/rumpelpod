@@ -183,7 +183,7 @@ fn incompatible_server_survives_connect_and_recreate() {
             while IFS= read -r line; do
                 test "$line" != "$(printf '\r')" || break
             done
-            printf 'HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{"apis":[99],"build":"future"}'
+            printf 'HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{"apis":[99],"build":"v9.8.7 2026-01-01 abcdef0"}'
             SERVER
             chmod +x /tmp/future-api
             nohup socat TCP-LISTEN:32941,bind=127.0.0.1,reuseaddr,fork EXEC:/tmp/future-api >/tmp/future-api.log 2>&1 </dev/null &
@@ -208,7 +208,7 @@ fn incompatible_server_survives_connect_and_recreate() {
         let error = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "{action} unexpectedly succeeded");
         assert!(
-            error.contains("incompatible pod API") && error.contains("[99]"),
+            error.contains("Install rumpel v9.8.7 on the host to match this pod."),
             "{action}: {error}"
         );
     }
