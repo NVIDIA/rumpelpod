@@ -55,6 +55,10 @@ pub(crate) async fn negotiated_url(base: &str, token: &str) -> Result<String> {
         Some(1) => Ok(format!("{base}{V1_PREFIX}")),
         Some(0) => Ok(base.to_owned()),
         Some(unknown) => Err(anyhow::anyhow!("no adapter for pod API {unknown}")),
-        None => Err(Incompatible(format!("incompatible pod API: client supports {SUPPORTED:?}, pod {} supports {:?}; use a compatible rumpel release", info.build, info.apis)).into()),
+        None => Err(Incompatible(format!(
+            "incompatible pod API: client supports {SUPPORTED:?}, pod {} supports {:?}. Use a compatible rumpel release.",
+            info.build, info.apis
+        ))
+        .into()),
     }
 }

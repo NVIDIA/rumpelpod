@@ -1,32 +1,31 @@
 # Pod API compatibility
 
-The local CLI and daemon must run the same build. The pod server can run a
-different release. When the daemon opens a pod connection, it selects the
-highest API number both sides support.
+The local CLI and daemon must run the same build.
+The pod server can run a different release.
+When the daemon opens a pod connection, it selects the highest API number both sides support.
 
 ## Negotiation
 
-The daemon sends `GET /compat` with the pod bearer token. Discovery is
-available before workspace setup completes. The response contains `build`
-for diagnostics and `apis`, an explicit list of supported integers. If there
-is no common API, the connection fails. If discovery returns HTTP 404, the
-daemon uses the unversioned routes. The supported unversioned contract is
-v0.16.0. Earlier builds use those routes on a best-effort basis.
-The pod proxy stores the selected base URL for exec, file transfers, event
-streams, and WebSockets.
+The daemon sends `GET /compat` with the pod bearer token.
+Discovery is available before workspace setup completes.
+The response contains `build` for diagnostics and `apis`, an explicit list of supported integers.
+If there is no common API, the connection fails.
+If discovery returns HTTP 404, the daemon uses the unversioned routes.
+The supported unversioned contract is v0.16.0.
+Earlier builds use those routes on a best-effort basis.
+The pod proxy stores the selected base URL for exec, file transfers, event streams, and WebSockets.
 
 ## Release policy
 
-Keep supporting each released API for one month after its successor first
-ships. Record the successor release and its date below. Once the month has
-passed, maintainers can remove the old adapter and its fixtures. Installed
-binaries use their compiled list throughout their lifetime.
+Keep supporting each released API for one month after its successor first ships.
+Record the successor release and its date below.
+Once the month has passed, maintainers can remove the old adapter and its fixtures.
+Installed binaries use their compiled list throughout their lifetime.
 
-API numbers can have gaps. For example, if one release ships API 3 and the
-next ships API 5, that next release supports 5 and 3 during the overlap.
-API 4 can be skipped if it existed only on main. When reviewing a change
-to a released contract, check its streaming requests, WebSockets, and any
-callbacks as well as its request and response bodies.
+API numbers can have gaps.
+For example, if one release ships API 3 and the next ships API 5, that next release supports 5 and 3 during the overlap.
+API 4 can be skipped if it existed only on main.
+When reviewing a change to a released contract, check its streaming requests, WebSockets, and any callbacks as well as its request and response bodies.
 
 | API | Routes | First released successor and date |
 | --- | --- | --- |
@@ -35,20 +34,17 @@ callbacks as well as its request and response bodies.
 
 ## Integration tests
 
-The [release fixture list](../tests/fixtures/compatibility/releases)
-pins each archive by tag and SHA-256. Run `cargo test --no-run` to compile the tests and fetch
-missing fixtures into `target/compatibility/releases/<tag>/<sha256>/`.
+The [release fixture list](../tests/fixtures/compatibility/releases) pins each archive by tag and SHA-256.
+Run `cargo test --no-run` to compile the tests and fetch missing fixtures into `target/compatibility/releases/<tag>/<sha256>/`.
 The devcontainer image runs this command for its `RUMPELPOD_REF` checkout.
-Subsequent test builds reuse the verified binaries, including across build
-profiles.
-Missing pinned archives fail preparation. Tag-specific downloads remain
-available when GitHub's Latest selection changes.
+Subsequent test builds reuse the verified binaries, including across build profiles.
+Missing pinned archives fail preparation.
+Tag-specific downloads remain available when GitHub's Latest selection changes.
 
-Numeric entries exercise both directions, pairing the current host with the
-released pod server and the released host with the current pod server. Each
-host uses a matching CLI and daemon. Run these tests with
-`cargo pipeline --retries 0 compatibility::`. Named legacy fixtures cover
-specific operations from a current host:
+Numeric entries exercise both directions, pairing the current host with the released pod server and the released host with the current pod server.
+Each host uses a matching CLI and daemon.
+Run these tests with `cargo pipeline --retries 0 compatibility::`.
+Named legacy fixtures cover the following operations from a current host.
 
 | Release | Operation | Pipeline filter |
 | --- | --- | --- |
@@ -57,15 +53,13 @@ specific operations from a current host:
 
 ## Upgrading rumpel
 
-After installing a new rumpel build, restart the local daemon so the CLI and
-daemon use the same build. A running pod keeps the executable and agents from
-its prepared image. The daemon selects a common pod API when it opens the
-connection. If the versions have no API in common, use a compatible host
-release to access the workspace and save its work.
+After installing a new rumpel build, run `rumpel system-install` to restart the installed daemon with the same build as the CLI.
+A running pod keeps the executable and agents from its prepared image.
+The daemon selects a common pod API when it opens the connection.
+If the versions have no API in common, use a compatible host release to access the workspace and save its work.
 
-Reconnecting uses the pod's saved devcontainer configuration and the host
-environment substitutions captured at creation. To adopt changed container
-environment variables, mounts, or images, use `rumpel recreate POD`. SSH
-forwarding uses the host's configured agent and keys. Recreation transfers the
-worktree patch and supported agent state. Back up other container-local data
-before recreating a pod.
+Reconnecting uses the pod's saved devcontainer configuration and the host environment substitutions captured at creation.
+To adopt changed container environment variables, mounts, or images, use `rumpel recreate POD`.
+SSH forwarding uses the host's configured agent and keys.
+Recreation transfers the worktree patch and supported agent state.
+Back up other container-local data before recreating a pod.

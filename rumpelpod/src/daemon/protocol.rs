@@ -679,6 +679,8 @@ pub trait Daemon: Send + Sync + 'static {
 /// Encoding the local build in the route also protects a new client talking
 /// to a daemon which predates the build check: its router rejects the request.
 pub const RPC_PREFIX: &str = env!("RUMPELPOD_RPC_PREFIX");
+const RESTART_DAEMON_HINT: &str =
+    "Restart the daemon with this CLI build. For an installed service, run `rumpel system-install`.";
 
 pub struct DaemonClient {
     client: reqwest::blocking::Client,
@@ -858,7 +860,7 @@ fn send_rpc(request: reqwest::blocking::RequestBuilder) -> Result<reqwest::block
     match response.status() {
         StatusCode::UPGRADE_REQUIRED => Err(anyhow::anyhow!("{}", response.text()?)),
         StatusCode::NOT_FOUND => Err(anyhow::anyhow!(
-            "local daemon does not support this CLI build ({}). Restart the rumpel daemon",
+            "local daemon does not support this CLI build ({}). {RESTART_DAEMON_HINT}",
             env!("RUMPELPOD_VERSION_INFO")
         )),
         _ => Ok(response),
@@ -1996,9 +1998,7 @@ async fn local_build_mismatch(uri: axum::http::Uri) -> (StatusCode, String) {
     let daemon = env!("RUMPELPOD_VERSION_INFO");
     (
         StatusCode::UPGRADE_REQUIRED,
-        format!(
-            "local CLI build {client} does not match daemon {daemon}. Restart the rumpel daemon"
-        ),
+        format!("local CLI build {client} does not match daemon {daemon}. {RESTART_DAEMON_HINT}"),
     )
 }
 
