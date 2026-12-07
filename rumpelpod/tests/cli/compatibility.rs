@@ -75,7 +75,12 @@ fn current_host_reconnects_to_released_pod() {
             .unwrap();
         assert!(!mismatch.status.success());
         let error = String::from_utf8_lossy(&mismatch.stderr);
-        assert!(error.contains("Run `rumpel system-install`."), "{error}");
+        assert!(
+            error.contains(
+                "Run `rumpel system-install` to replace the system daemon with this version."
+            ),
+            "{error}"
+        );
         daemon.kill();
         drop(daemon);
 

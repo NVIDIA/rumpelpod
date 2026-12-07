@@ -679,7 +679,8 @@ pub trait Daemon: Send + Sync + 'static {
 /// Encoding the local build in the route also protects a new client talking
 /// to a daemon which predates the build check: its router rejects the request.
 pub const RPC_PREFIX: &str = env!("RUMPELPOD_RPC_PREFIX");
-const RESTART_DAEMON_HINT: &str = "Run `rumpel system-install`.";
+const RESTART_DAEMON_HINT: &str =
+    "Run `rumpel system-install` to replace the system daemon with this version.";
 
 pub struct DaemonClient {
     client: reqwest::blocking::Client,
