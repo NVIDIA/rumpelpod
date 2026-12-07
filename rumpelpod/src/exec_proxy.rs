@@ -82,15 +82,15 @@ pub async fn start_pod_http_proxy_in_container(
         .context("binding exec proxy listener")?;
     let handle = start_proxy(
         listener,
-        executor.clone(),
-        container.clone(),
+        executor,
+        container,
         container_port,
         ConnectionKind::PodHttp,
     )?;
     let base = format!("http://127.0.0.1:{}", handle.port);
     let url = crate::control::bounded(
         "pod API negotiation",
-        crate::pod::compatibility::negotiated_url(&base, token, &executor, &container),
+        crate::pod::compatibility::negotiated_url(&base, token),
     )
     .await?;
     Ok(PodHttpProxy { handle, url })

@@ -6,8 +6,6 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::executor::{ExecRequest, Executor};
-
 const SUPPORTED: &[u32] = &[1, 0];
 pub(super) const V1_PREFIX: &str = "/api/v1";
 
@@ -30,12 +28,7 @@ impl Compatibility {
 #[error("{0}")]
 pub(crate) struct Incompatible(pub String);
 
-pub(crate) async fn negotiated_url(
-    base: &str,
-    token: &str,
-    executor: &Executor,
-    container: &str,
-) -> Result<String> {
+pub(crate) async fn negotiated_url(base: &str, token: &str) -> Result<String> {
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -46,32 +39,7 @@ pub(crate) async fn negotiated_url(
         .send()
         .await?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
-        // The missing endpoint alone cannot identify which unversioned API
-        // the container implements. Its installed release identifies the adapter.
-        let out = executor
-            .exec_async(
-                container,
-                ExecRequest {
-                    cmd: vec![
-                        crate::daemon::RUMPEL_CONTAINER_BIN.into(),
-                        "--version".into(),
-                    ],
-                    env: vec![],
-                    workdir: None,
-                    stdin: None,
-                },
-            )
-            .await?;
-        let version = std::str::from_utf8(&out.stdout)?.trim();
-        if out.exit_code == 0
-            && matches!(
-                version.split_whitespace().nth(1),
-                Some("v0.12.0" | "v0.13.0" | "v0.14.0" | "v0.15.0" | "v0.16.0")
-            )
-        {
-            return Ok(base.to_owned());
-        }
-        return Err(Incompatible(format!("pod has an unrecognized unversioned runtime ({version:?}); use its original client to export the workspace")).into());
+        return Ok(base.to_owned());
     }
     let info: Compatibility = response
         .error_for_status()?
