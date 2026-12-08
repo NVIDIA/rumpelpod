@@ -12,14 +12,14 @@ use axum::Router;
 use indoc::indoc;
 use nix::pty::openpty;
 use reqwest::StatusCode;
-use rumpelpod::daemon::protocol::{
-    ClientContext, ConnectPodRequest, Daemon, DaemonClient, BUILD_HEADER, BUILD_ID,
-};
+use rumpelpod::daemon::protocol::{BUILD_HEADER, BUILD_ID};
 use rumpelpod::daemon::SOCKET_PATH_ENV;
 use rumpelpod::CommandExt;
 use rumpelpod_release_fixtures::releases;
 
-use crate::common::{pod_command, write_test_devcontainer, TestDaemon, TestHome, TestRepo};
+use crate::common::{
+    launch_pod_via_daemon, pod_command, write_test_devcontainer, TestDaemon, TestHome, TestRepo,
+};
 use crate::executor::{executor_supports_stop, ExecutorResources};
 
 pub(super) fn legacy_fixture(contract: &str) -> PathBuf {
@@ -260,18 +260,7 @@ fn released_host_operates_current_pod_server() {
         fs::remove_file(&bin).unwrap();
         symlink(&current, &bin).unwrap();
         let daemon = TestDaemon::start(&home);
-        pod_command(&repo, &daemon)
-            .args(["connect", "test"])
-            .success()
-            .unwrap();
-        let prepared = DaemonClient::new_unix(&daemon.socket_path)
-            .prepared_pod_connection(ConnectPodRequest {
-                repo_path: repo.path().to_path_buf(),
-                pod_name: "test".into(),
-                client_context: ClientContext::default(),
-            })
-            .unwrap()
-            .expect("reconnected single-client pod");
+        let prepared = launch_pod_via_daemon(&repo, &daemon, "test");
         let endpoint = url::Url::parse(&prepared.container_url).unwrap();
         assert_eq!(endpoint.path(), "/api/v1");
         let client = reqwest::blocking::Client::builder()
