@@ -115,9 +115,8 @@ fn claude_detach_restores_terminal() {
     }
 }
 
-/// When Claude exits inside the pod (via Ctrl-D), the client must
-/// detect it and exit cleanly instead of hanging.  Restarting must
-/// launch a fresh session, not try to reattach to the dead one.
+/// Verify that the client exits when Claude ends and can launch a fresh
+/// session in the same pod.
 #[test]
 fn claude_session_exit() {
     let (home, repo, _executor, daemon) = setup_claude_test_repo();
@@ -126,12 +125,8 @@ fn claude_session_exit() {
 
     session.wait_for("~/workspace");
 
-    // Ctrl-D (0x04) at an empty prompt causes Claude Code to exit.
-    // Send it twice: the first triggers the exit intent, the second
-    // confirms in case the TUI consumed the first one.
-    session.write_raw(&[0x04]);
-    std::thread::sleep(std::time::Duration::from_millis(500));
-    session.write_raw(&[0x04]);
+    // Claude's Ctrl-D confirmation window can expire under CI load.
+    session.send("/exit");
 
     // The rumpel process must exit, not hang.  wait_for_exit panics
     // after 10s if the child is still alive.

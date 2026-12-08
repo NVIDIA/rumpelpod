@@ -1,0 +1,6 @@
+Submit /exit in the Claude session exit test
+
+Ctrl-D depends on Claude's double-press confirmation window, so a
+delayed or missed keystroke can keep Claude alive while the test waits
+for rumpel to close. Submit /exit after Claude echoes the command so
+the test exercises exit propagation without timing two keystrokes.
