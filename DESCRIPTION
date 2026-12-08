@@ -9,6 +9,7 @@ pod.
 Use the unversioned routes when discovery returns 404. The v0.16.0
 contract also lets older builds use the operations they implement.
 Name the pod's rumpel build when the host needs a compatible version.
+Refresh the build identity when the checked-out Git revision changes.
 Allow the restarted pod server time to bind its saved port.
 Point users to `rumpel system-install` when the local builds differ.
 
