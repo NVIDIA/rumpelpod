@@ -1,0 +1,16 @@
+Discover shared pods without blocking list
+
+A checkout should be able to find pods from its repository namespace
+without
+waiting on Docker or SSH. Refresh bindings in the background after list
+takes
+its local snapshot, and keep explicit sync available for live status
+and Git
+delivery.
+
+Use a single formatted Docker inventory and read creation metadata only
+for
+background candidates that need it. Serialize scans on the same
+checkout and
+host, and keep explicitly forgotten instances out of automatic
+discovery.

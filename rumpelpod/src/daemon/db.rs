@@ -224,6 +224,17 @@ const SCHEMA_SQL: &str = indoc! {"
 
 "};
 
+const FORGOTTEN_PODS_SQL: &str = indoc! {"
+    CREATE TABLE IF NOT EXISTS forgotten_pods (
+        repo_path TEXT NOT NULL,
+        host TEXT NOT NULL,
+        name TEXT NOT NULL,
+        creation TEXT NOT NULL,
+        PRIMARY KEY (repo_path, host, name)
+    );
+"};
+
+const PRE_DISCOVERY: &str = "ac13c55dd0d02d8719656bf782b7f1cc101bcdd37090a930054f1c8d61274ed8";
 const PRE_COMPOSE: &str = "ec97b2b08dddd29a2db5e026fb8bdaf2f2458743a797d713dcf72ad98b40d80e";
 const PRE_ACTIVITY: &str = "6a7f9bd88d8806b6478f319de1854599504a3df0b02349ed5d10faab621ac337";
 const V016: &str = "83531e13ac28b99284d005317280abaeb828a7b1ec6cde42ee4887883d5f0b64";
@@ -233,6 +244,7 @@ const MULTICLIENT_PREVIEW: &str =
 fn get_schema_hash() -> String {
     let mut hasher = Sha256::new();
     hasher.update(SCHEMA_SQL);
+    hasher.update(FORGOTTEN_PODS_SQL);
     hex::encode(hasher.finalize())
 }
 
@@ -270,6 +282,12 @@ pub fn open_db(path: &Path) -> Result<Connection> {
     match stored_hash {
         Ok(hash) => {
             if hash != current_hash {
+                if hash == PRE_DISCOVERY {
+                    let tx = conn.transaction().context("starting database upgrade")?;
+                    upgrade_discovery(&tx, &current_hash)?;
+                    tx.commit().context("committing database upgrade")?;
+                    return Ok(conn);
+                }
                 if matches!(
                     hash.as_str(),
                     PRE_COMPOSE | PRE_ACTIVITY | V016 | MULTICLIENT_PREVIEW
@@ -301,10 +319,7 @@ pub fn open_db(path: &Path) -> Result<Connection> {
                             UPDATE pods SET protocol = 'legacy';
                         "})?;
                     }
-                    tx.execute(
-                        "UPDATE db_meta SET value = ? WHERE key = 'schema_version'",
-                        [&current_hash],
-                    )?;
+                    upgrade_discovery(&tx, &current_hash)?;
                     tx.commit().context("committing database upgrade")?;
                     return Ok(conn);
                 }
@@ -338,6 +353,15 @@ pub fn open_db(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
+fn upgrade_discovery(conn: &Connection, schema_hash: &str) -> Result<()> {
+    conn.execute_batch(FORGOTTEN_PODS_SQL)?;
+    conn.execute(
+        "UPDATE db_meta SET value = ? WHERE key = 'schema_version'",
+        [schema_hash],
+    )?;
+    Ok(())
+}
+
 fn create_and_init_db(path: &Path) -> Result<Connection> {
     let mut conn = Connection::open(path).with_context(|| {
         let path = path.display();
@@ -352,6 +376,7 @@ fn create_and_init_db(path: &Path) -> Result<Connection> {
 
     tx.execute_batch(SCHEMA_SQL)
         .context("failed to initialize database schema")?;
+    tx.execute_batch(FORGOTTEN_PODS_SQL)?;
 
     let hash = get_schema_hash();
     tx.execute(
@@ -660,6 +685,44 @@ pub fn delete_pod(conn: &Connection, repo_path: &Path, name: &str) -> Result<boo
         )
         .context("failed to delete pod")?;
     Ok(count > 0)
+}
+
+pub(super) fn forget_pod(conn: &mut Connection, repo: &Path, name: &str) -> Result<()> {
+    let tx = conn.transaction()?;
+    if let Some(pod) = get_pod(&tx, repo, name)? {
+        if pod.protocol == PodProtocol::MultiClient {
+            // Retain the instance identity so a later list cannot undo --forget.
+            tx.execute(
+                "INSERT OR REPLACE INTO forgotten_pods (repo_path, host, name, creation)
+                 VALUES (?, ?, ?, ?)",
+                rusqlite::params![
+                    pod.repo_path,
+                    pod.host,
+                    pod.name,
+                    super::creation::id(&pod.token)
+                ],
+            )?;
+        }
+        delete_pod(&tx, repo, name)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub(super) fn is_forgotten(
+    conn: &Connection,
+    repo: &Path,
+    host: &str,
+    name: &str,
+    creation: &str,
+) -> Result<bool> {
+    let repo = repo.to_string_lossy();
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM forgotten_pods
+         WHERE repo_path = ? AND host = ? AND name = ? AND creation = ?)",
+        rusqlite::params![repo, host, name, creation],
+        |row| row.get(0),
+    )?)
 }
 
 /// Check whether Claude Code config files have been copied into this pod.

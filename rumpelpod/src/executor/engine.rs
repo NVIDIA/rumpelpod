@@ -15,18 +15,18 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use k8s_openapi::api::core::v1::Pod;
+use kube::api::{Api, ListParams};
 use serde::Deserialize;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command as TokioCommand;
 
 use crate::async_command::{AsyncCommandExt, ProcessGroup};
-use crate::async_runtime::block_on;
 use crate::config::{ContainerEngine, Host};
 use crate::daemon::default_docker_socket;
 use crate::daemon::host_connection::HostConnection;
 use crate::daemon::protocol::PodStatus;
 use crate::k8s::K8sClient;
-use crate::CommandExt;
 
 use super::spec::MountType;
 use super::{
@@ -614,10 +614,19 @@ impl Executor {
     /// name (from the `rumpelpod-name` label) with the pod's status
     /// and backend identifier.  Pods without the name label are
     /// skipped rather than reported as unnamed.
-    pub fn list_by_repo(&self, repo_path: &Path) -> Result<HashMap<String, PodBackendInfo>> {
+    pub async fn list_by_repo(&self, repo_path: &Path) -> Result<HashMap<String, PodBackendInfo>> {
         match &self.inner {
-            Inner::Docker(d) => docker_list_by_repo(d, repo_path),
-            Inner::Kubernetes(k) => k8s_list_by_repo(k, repo_path),
+            Inner::Docker(backend) => {
+                let repo_name = crate::pod_metadata::repo_name(repo_path)?;
+                let label = crate::pod_metadata::LABEL_REPO;
+                let filter = format!("label={label}={repo_name}");
+                match backend.engine {
+                    ContainerEngine::Docker => docker_list_by_repo(backend, &filter).await,
+                    ContainerEngine::Podman => podman_list_by_repo(backend, &filter).await,
+                    ContainerEngine::Auto => unreachable!("executor engine must be resolved"),
+                }
+            }
+            Inner::Kubernetes(k) => k8s_list_by_repo(k, repo_path).await,
         }
     }
 }
@@ -629,6 +638,7 @@ pub struct PodBackendInfo {
     /// Backend's identifier for the pod: docker container id on docker,
     /// pod name on kubernetes.
     pub container_id: String,
+    pub(crate) creation: String,
 }
 
 /// Options for [`Executor::exec_interactive`].
@@ -1389,24 +1399,80 @@ async fn docker_image_present(backend: &DockerBackend, image: &str) -> Result<bo
     }
 }
 
-fn docker_list_by_repo(
+async fn docker_list_by_repo(
     backend: &DockerBackend,
-    repo_path: &Path,
+    filter: &str,
 ) -> Result<HashMap<String, PodBackendInfo>> {
-    let repo_name = crate::pod_metadata::repo_name(repo_path)?;
-    let label_filter = format!("{}={repo_name}", crate::pod_metadata::LABEL_REPO);
-    docker_list_by_label(backend, &label_filter)
+    #[derive(Deserialize)]
+    struct Row {
+        id: String,
+        name: String,
+        state: String,
+        creation: String,
+    }
+
+    let name = LABEL_DOCKER_POD_NAME;
+    let creation = super::LABEL_CREATION;
+    let fields = format!(
+        r#"{{"id":{{{{json .ID}}}},"name":{{{{json (.Label "{name}")}}}},"state":{{{{json .State}}}},"creation":{{{{json (.Label "{creation}")}}}}}}"#
+    );
+    // Full IDs let imports address the listed instance even if the name is reused.
+    let stdout = backend
+        .command()
+        .args([
+            "container",
+            "ls",
+            "--all",
+            "--no-trunc",
+            "--filter",
+            filter,
+            "--format",
+            &fields,
+        ])
+        .success_async()
+        .await
+        .context("listing Docker containers")?;
+    let mut out = HashMap::new();
+    for line in std::str::from_utf8(&stdout)?.lines() {
+        let row: Row = serde_json::from_str(line).context("parsing Docker container list")?;
+        if row.name.is_empty() {
+            continue;
+        }
+        let status = match row.state.as_str() {
+            "running" | "paused" | "restarting" => PodStatus::Running,
+            "created" | "exited" | "removing" | "dead" => PodStatus::Stopped,
+            state => return Err(anyhow::anyhow!("unknown Docker container state {state:?}")),
+        };
+        if out
+            .insert(
+                row.name.clone(),
+                PodBackendInfo {
+                    status,
+                    container_id: row.id,
+                    creation: row.creation,
+                },
+            )
+            .is_some()
+        {
+            return Err(anyhow::anyhow!(
+                "multiple containers for pod '{}'",
+                row.name
+            ));
+        }
+    }
+    Ok(out)
 }
 
-fn docker_list_by_label(
+async fn podman_list_by_repo(
     backend: &DockerBackend,
-    label_filter: &str,
+    filter: &str,
 ) -> Result<HashMap<String, PodBackendInfo>> {
     let mut list = backend.command();
     let stdout = list
         .args(["container", "ls", "--all", "--quiet", "--filter"])
-        .arg(format!("label={label_filter}"))
-        .success()
+        .arg(filter)
+        .success_async()
+        .await
         .context("listing containers")?;
 
     let ids: Vec<String> = String::from_utf8_lossy(&stdout)
@@ -1422,7 +1488,8 @@ fn docker_list_by_label(
     let stdout = inspect
         .args(["container", "inspect"])
         .args(&ids)
-        .success()
+        .success_async()
+        .await
         .context("inspecting listed containers")?;
     let containers: Vec<DockerContainerInspect> =
         serde_json::from_slice(&stdout).context("parsing docker container inspect")?;
@@ -1453,24 +1520,27 @@ fn docker_list_by_label(
             PodBackendInfo {
                 status,
                 container_id,
+                creation: labels
+                    .get(super::LABEL_CREATION)
+                    .cloned()
+                    .unwrap_or_default(),
             },
         );
     }
     Ok(out)
 }
 
-fn k8s_list_by_repo(
+async fn k8s_list_by_repo(
     backend: &K8sBackend,
     repo_path: &Path,
 ) -> Result<HashMap<String, PodBackendInfo>> {
-    use k8s_openapi::api::core::v1::Pod;
-    use kube::api::{Api, ListParams};
-
     let hash = crate::k8s::repo_path_hash(repo_path);
     let selector = format!("{LABEL_K8S_REPO_HASH}={hash}");
     let pods: Api<Pod> =
         Api::namespaced(backend.client.client().clone(), backend.client.namespace());
-    let list = block_on(pods.list(&ListParams::default().labels(&selector)))
+    let list = pods
+        .list(&ListParams::default().labels(&selector))
+        .await
         .context("listing k8s pods by repo-hash label")?;
     let mut out = HashMap::new();
     for pod in list.items {
@@ -1496,6 +1566,7 @@ fn k8s_list_by_repo(
             PodBackendInfo {
                 status,
                 container_id,
+                creation: String::new(),
             },
         );
     }

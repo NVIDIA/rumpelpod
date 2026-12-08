@@ -393,6 +393,7 @@ pub struct DaemonServer {
     socket_dir: Arc<socket_dir::DaemonSocketDir>,
     /// Backend container ids served by plain `list` (no --sync).
     container_ids: Mutex<ContainerIdCache>,
+    inventory_scans: inventory::InventoryScans,
     /// Invalidation stream consumed by editor integrations.
     events_tx: tokio::sync::broadcast::Sender<DaemonEvent>,
     /// Serializes lifecycle decisions for each logical pod.
@@ -4951,7 +4952,13 @@ impl DaemonServer {
                     creation::forget(&repo_path, &pod_name.0)?;
                 }
                 let imported = self
-                    .import_pod(&repo_path, &docker_host, exec_pod_id.as_str(), &pod_name.0)
+                    .import_pod(
+                        &executor,
+                        &repo_path,
+                        &docker_host,
+                        exec_pod_id.as_str(),
+                        &pod_name.0,
+                    )
                     .await;
                 let error = match imported {
                     Ok(()) => anyhow::anyhow!(
@@ -5988,9 +5995,7 @@ impl Daemon for DaemonServer {
                     "Local Git refs and ownership for pod '{pod_name}' may remain: {error:#}"
                 ));
             }
-            let conn = self.db.lock().unwrap();
-            db::delete_pod(&conn, &repo_path, &pod_name.0)?;
-            drop(conn);
+            db::forget_pod(&mut self.db.lock().unwrap(), &repo_path, &pod_name.0)?;
             self.emit_status_changed(&repo_path, &pod_name.0);
             return Ok(warnings);
         }
@@ -6243,6 +6248,10 @@ impl Daemon for DaemonServer {
                 claude_state: None,
                 codex_state: None,
             });
+        }
+        drop(locks);
+        if matches!(mode, PodListMode::Cached) {
+            self.discover_in_background(repo_path, filter_host);
         }
         Ok(pods)
     }
@@ -6801,6 +6810,7 @@ pub fn run_daemon() -> Result<()> {
         pty_sessions: crate::pty_session::PtySessions::new(),
         socket_dir: socket_dir.clone(),
         container_ids: Mutex::new(ContainerIdCache::default()),
+        inventory_scans: inventory::InventoryScans::default(),
         events_tx,
         lifecycle_locks: PodLifecycleLocks::default(),
         ambient_ssh_agents,

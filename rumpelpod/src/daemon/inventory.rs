@@ -2,16 +2,39 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use log::debug;
+use tokio::sync::Mutex as AsyncMutex;
 
 use super::host_connection::HostKey;
 use super::{db, DaemonServer};
 use crate::config::{ContainerEngine, Host};
-use crate::daemon::protocol::PodName;
-use crate::executor::PodBackendInfo;
+use crate::daemon::protocol::{PodName, PodStatus};
+use crate::executor::{Executor, PodBackendInfo};
 use crate::pod_metadata::Manifest;
+
+const DISCOVERY_INTERVAL: Duration = Duration::from_secs(5);
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(20);
+
+type Scan = Arc<AsyncMutex<Option<Instant>>>;
+
+#[derive(Default)]
+pub(super) struct InventoryScans(Mutex<HashMap<(PathBuf, HostKey), Scan>>);
+
+impl InventoryScans {
+    fn for_checkout(&self, repo: &Path, host: &Host) -> Scan {
+        self.0
+            .lock()
+            .unwrap()
+            .entry((repo.to_path_buf(), HostKey::from_host(host)))
+            .or_default()
+            .clone()
+    }
+}
 
 pub(super) fn matches_host(selected: &Host, stored: &Host) -> bool {
     let selected = if let (Some(ContainerEngine::Auto), Some(engine)) =
@@ -175,11 +198,13 @@ impl DaemonServer {
 
     pub(super) async fn import_pod(
         &self,
+        executor: &Executor,
         repo: &Path,
         host: &Host,
         container: &str,
         expected_name: &str,
     ) -> Result<()> {
+        let name = PodName::new(expected_name.to_string()).map_err(anyhow::Error::msg)?;
         if db::get_pod(&self.db.lock().unwrap(), repo, expected_name)?.is_some_and(|record| {
             matches!(
                 record.status,
@@ -189,10 +214,8 @@ impl DaemonServer {
             return Ok(());
         }
         let owner = crate::pod_metadata::ref_owner_snapshot(repo, expected_name)?;
-        let executor = self.host_executor_async(host).await?;
         let (manifest, container_id) = executor.read_manifest(container).await?;
         let repo_name = crate::pod_metadata::repo_name(repo)?;
-        let name = PodName::new(manifest.pod_name.clone()).map_err(anyhow::Error::msg)?;
         manifest.validate(&repo_name, expected_name)?;
         let daemon = self.handle();
         let checkout = repo.to_path_buf();
@@ -237,7 +260,9 @@ impl DaemonServer {
                     ));
                 }
                 if existing.token == manifest.token && existing.container_id == container_id {
-                    if existing.status == db::PodStatus::Initializing && manifest.initialized {
+                    let initialized =
+                        existing.status == db::PodStatus::Initializing && manifest.initialized;
+                    if initialized {
                         db::update_pod_status(&tx, existing.id, db::PodStatus::Ready)?;
                         tx.execute(
                             "UPDATE pods SET manifest = ? WHERE id = ?",
@@ -248,6 +273,10 @@ impl DaemonServer {
                         )?;
                     }
                     tx.commit()?;
+                    drop(conn);
+                    if initialized {
+                        self.emit_status_changed(repo, &name.0);
+                    }
                     return Ok(());
                 }
             }
@@ -324,13 +353,132 @@ impl DaemonServer {
         Ok(())
     }
 
+    pub(super) fn discover_in_background(&self, repo: PathBuf, override_host: Option<Host>) {
+        let host = match crate::enter::determine_host(&repo, override_host)
+            .and_then(Host::resolve_docker_engine)
+        {
+            Ok(host) => host,
+            Err(error) => {
+                debug!("Selecting a host for pod discovery: {error:#}");
+                return;
+            }
+        };
+        if matches!(host, Host::Kubernetes { .. }) {
+            return;
+        }
+        let Ok(mut last_scan) = self
+            .inventory_scans
+            .for_checkout(&repo, &host)
+            .try_lock_owned()
+        else {
+            return;
+        };
+        if last_scan.is_some_and(|last| last.elapsed() < DISCOVERY_INTERVAL) {
+            return;
+        }
+        let daemon = self.handle();
+        crate::async_runtime::RUNTIME.spawn(async move {
+            let result = tokio::time::timeout(DISCOVERY_TIMEOUT, daemon.discover(&repo, &host))
+                .await
+                .context("pod discovery timed out")
+                .and_then(|result| result);
+            *last_scan = Some(Instant::now());
+            if let Err(error) = result {
+                debug!(
+                    "Discovering pods on {host} for {}: {error:#}",
+                    repo.display()
+                );
+            }
+        });
+    }
+
+    async fn discover(&self, repo: &Path, host: &Host) -> Result<()> {
+        // The listing doubles as a connectivity check. Registering a Docker
+        // host here would also start liveness probes for hosts with no pods.
+        let executor = match host {
+            Host::Localhost {
+                engine: ContainerEngine::Docker,
+            } => Executor::docker(&super::default_docker_socket(), ContainerEngine::Docker)?,
+            Host::Ssh {
+                ssh_destination,
+                engine: ContainerEngine::Docker,
+            } => Executor::docker_ssh(ssh_destination)?,
+            Host::Localhost {
+                engine: ContainerEngine::Podman,
+            }
+            | Host::Ssh {
+                engine: ContainerEngine::Podman,
+                ..
+            } => self.host_executor_async(host).await?,
+            Host::Localhost {
+                engine: ContainerEngine::Auto,
+            }
+            | Host::Ssh {
+                engine: ContainerEngine::Auto,
+                ..
+            }
+            | Host::Kubernetes { .. } => unreachable!("expected a resolved container host"),
+        };
+        let inventory = executor.list_by_repo(repo).await?;
+        let records: HashMap<_, _> = db::list_pods(&self.db.lock().unwrap(), repo)?
+            .into_iter()
+            .map(|record| (record.name.clone(), record))
+            .collect();
+        let stored_host = serde_json::to_string(host)?;
+        for (name, info) in inventory {
+            if info.creation.is_empty()
+                || !can_discover(records.get(&name), host, &info.container_id)?
+            {
+                continue;
+            }
+            let lifecycle = self.lifecycle_locks.for_pod(repo, &name);
+            let Ok(_lease) = lifecycle.lease.clone().try_lock_owned() else {
+                continue;
+            };
+            // A named operation may have changed the binding since the scan.
+            let current = {
+                let conn = self.db.lock().unwrap();
+                let current = db::get_pod(&conn, repo, &name)?;
+                if current.is_none()
+                    && db::is_forgotten(&conn, repo, &stored_host, &name, &info.creation)?
+                {
+                    continue;
+                }
+                current
+            };
+            if can_discover(current.as_ref(), host, &info.container_id)? {
+                if let Err(error) = self
+                    .import_pod(&executor, repo, host, &info.container_id, &name)
+                    .await
+                {
+                    debug!("Discovering pod '{name}' on {host}: {error:#}");
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn sync_inventory(
         &self,
         repo: &Path,
         host: &Host,
     ) -> Result<HashMap<String, PodBackendInfo>> {
-        let executor = self.host_executor(host)?;
-        let mut inventory = executor.list_by_repo(repo)?;
+        crate::async_runtime::block_on(async {
+            let scan = self.inventory_scans.for_checkout(repo, host);
+            let mut last_scan = scan.lock().await;
+            let result = self.sync_inventory_inner(repo, host).await;
+            *last_scan = Some(Instant::now());
+            result
+        })
+    }
+
+    async fn sync_inventory_inner(
+        &self,
+        repo: &Path,
+        host: &Host,
+    ) -> Result<HashMap<String, PodBackendInfo>> {
+        let executor = self.host_executor_async(host).await?;
+        let mut inventory = executor.list_by_repo(repo).await?;
         let legacy = db::list_pods(&self.db.lock().unwrap(), repo)?
             .into_iter()
             .filter(|pod| pod.protocol == db::PodProtocol::Legacy)
@@ -347,14 +495,12 @@ impl DaemonServer {
             let Ok(_lease) = lifecycle.lease.clone().try_lock_owned() else {
                 continue;
             };
-            if let Err(error) = crate::async_runtime::block_on(self.import_pod(
-                repo,
-                host,
-                &info.container_id,
-                name,
-            )) {
+            if let Err(error) = self
+                .import_pod(&executor, repo, host, &info.container_id, name)
+                .await
+            {
                 failures.push(format!("Pod '{name}': {error:#}"));
-                info.status = crate::daemon::protocol::PodStatus::Broken;
+                info.status = PodStatus::Broken;
                 continue;
             }
         }
@@ -366,13 +512,14 @@ impl DaemonServer {
             let Ok(_lease) = lifecycle.lease.clone().try_lock_owned() else {
                 continue;
             };
-            match crate::async_runtime::block_on(self.resolve_legacy_record(&record)) {
+            match self.resolve_legacy_record(&record).await {
                 Ok(bound) => {
                     inventory.insert(
                         record.name,
                         PodBackendInfo {
-                            status: executor.status(&bound.container_id)?,
+                            status: executor.status_async(&bound.container_id).await?,
                             container_id: bound.container_id,
+                            creation: String::new(),
                         },
                     );
                 }
@@ -391,4 +538,16 @@ impl DaemonServer {
         }
         Ok(inventory)
     }
+}
+
+// An explicit sync can revalidate or replace an existing binding. Discovery
+// only adds bindings and picks up initialization that finished in place.
+fn can_discover(record: Option<&db::PodRecord>, host: &Host, container: &str) -> Result<bool> {
+    let Some(record) = record else {
+        return Ok(true);
+    };
+    Ok(record.protocol == db::PodProtocol::MultiClient
+        && record.status == db::PodStatus::Initializing
+        && record.container_id == container
+        && serde_json::from_str::<Host>(&record.host)? == *host)
 }

@@ -344,7 +344,7 @@ struct DeleteAllPodsResponse {
 /// Whether listing may contact pod hosts.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub enum PodListMode {
-    /// Use local state without contacting the backend.
+    /// Return local state and schedule background discovery.
     Cached,
     /// Discover pods and refresh status on the selected host.
     Sync,

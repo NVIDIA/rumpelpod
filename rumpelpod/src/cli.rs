@@ -121,7 +121,7 @@ pub struct Cli {
 
 #[derive(Args, Debug)]
 pub struct ListCommand {
-    /// Select the container host. With --sync, connect when needed.
+    /// Select the container host for listing and discovery.
     #[arg(long)]
     pub host: Option<String>,
     /// Refresh live pod state before printing.

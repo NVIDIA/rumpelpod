@@ -7,13 +7,110 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use indoc::{formatdoc, indoc};
-use rumpelpod::daemon::protocol::{ClientContext, ConnectPodRequest, Daemon, DaemonClient};
+use rumpelpod::daemon::protocol::{
+    ClientContext, ConnectPodRequest, Daemon, DaemonClient, PodListMode,
+};
 use rumpelpod::CommandExt;
 
 use crate::common::{
     pod_command, wait_for_pid, write_test_devcontainer, TestDaemon, TestHome, TestProcess, TestRepo,
 };
 use crate::executor::{executor_mode, executor_supports_stop, ExecutorMode, ExecutorResources};
+
+#[test]
+fn async_pod_discovery_returns_cache_while_docker_is_blocked() {
+    match executor_mode() {
+        ExecutorMode::Docker => {}
+        ExecutorMode::Podman | ExecutorMode::Ssh | ExecutorMode::K8s => {
+            crate::executor::skip_test();
+            return;
+        }
+    }
+    let owner = TestRepo::new();
+    let reader = TestRepo::new();
+    let owner_home = TestHome::new();
+    let reader_home = TestHome::new();
+    let _executor = ExecutorResources::setup(&owner_home);
+    reader_home.link_local_bins(&["docker", "sleep"]);
+    let docker = reader_home.bin_dir().join("docker");
+    let real_docker = fs::canonicalize(&docker).unwrap();
+    let scans = reader_home.path().join("scans");
+    let copies = reader_home.path().join("copies");
+    let release = reader_home.path().join("release");
+    fs::remove_file(&docker).unwrap();
+    fs::write(
+        &docker,
+        formatdoc! {r#"
+            #!/bin/sh
+            set -eu
+            case " $* " in
+                *" container ls "*)
+                    echo scan >> '{scans}'
+                    while [ ! -f '{release}' ]; do sleep 0.05; done
+                    ;;
+                *" cp "*"/opt/rumpelpod/manifest.json "*)
+                    echo copy >> '{copies}'
+                    ;;
+            esac
+            exec '{real_docker}' "$@"
+        "#, scans=scans.display(), release=release.display(), copies=copies.display(),
+        real_docker=real_docker.display()},
+    )
+    .unwrap();
+    fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
+    let owner_daemon = TestDaemon::start(&owner_home);
+    let reader_daemon = TestDaemon::start(&reader_home);
+    write_test_devcontainer(&owner, "", "");
+    fs::write(
+        reader.path().join(".rumpelpod.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "repoName": owner.path().file_name().unwrap().to_str().unwrap()
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    pod_command(&owner, &owner_daemon)
+        .args(["enter", "--create", "shared", "--", "true"])
+        .success()
+        .unwrap();
+
+    let client = DaemonClient::new_unix(&reader_daemon.socket_path);
+    assert!(client
+        .list_pods(reader.path().to_path_buf(), PodListMode::Offline, false)
+        .unwrap()
+        .is_empty());
+    assert!(!scans.exists());
+
+    let list = || {
+        TestProcess::spawn(pod_command(&reader, &reader_daemon).arg("list"))
+            .success(Duration::from_secs(3), "list waited for Docker")
+    };
+    let cold = list();
+    assert!(cold.contains("NAME") && !cold.contains("shared"), "{cold}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !scans.exists() {
+        assert!(Instant::now() < deadline, "discovery never called Docker");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    for _ in 0..3 {
+        assert!(!list().contains("shared"));
+    }
+    assert_eq!(fs::read_to_string(&scans).unwrap(), "scan\n");
+    assert!(!copies.exists());
+
+    fs::write(&release, "").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !list().contains("shared") {
+        assert!(Instant::now() < deadline, "shared pod was never cached");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(fs::read_to_string(&scans).unwrap(), "scan\n");
+    assert_eq!(fs::read_to_string(&copies).unwrap(), "copy\n");
+    pod_command(&reader, &reader_daemon)
+        .args(["inspect", "shared"])
+        .success()
+        .unwrap();
+}
 
 #[test]
 fn multi_client_same_hostname_receives_without_exporting_branches() {
