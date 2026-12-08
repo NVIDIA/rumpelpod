@@ -69,7 +69,7 @@ fn exec_response_proxy(daemon: &TestDaemon, status: StatusCode) -> (PathBuf, Run
             .unwrap();
         let app = Router::new()
             .route(
-                concat!(env!("RUMPELPOD_RPC_PREFIX"), "/pod/exec"),
+                "/pod/exec",
                 post(move |request: Request| async move {
                     let mut body = request.into_body().into_data_stream();
                     body.next().await.unwrap().unwrap();
@@ -1320,7 +1320,7 @@ fn exec_reuses_connected_transport_for_first_and_concurrent_commands() {
         .unwrap();
     assert_eq!(
         requests_rx.try_iter().collect::<Vec<_>>(),
-        [concat!(env!("RUMPELPOD_RPC_PREFIX"), "/pod/exec")],
+        ["/pod/exec"],
         "a connected exec must not need a separate preparation roundtrip"
     );
     let started = Instant::now();

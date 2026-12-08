@@ -68,11 +68,7 @@ pub fn codex(cmd: &CodexCommand) -> Result<()> {
         },
     );
     let query = query.finish();
-    let path = format!(
-        "{}/pod/codex/{}?{query}",
-        crate::daemon::protocol::RPC_PREFIX,
-        cmd.name
-    );
+    let path = format!("/pod/codex/{}?{query}", cmd.name);
 
     match attach_codex(&socket_path, &path, cmd.args.clone()) {
         Ok(outcome) => return finish_codex_attachment(outcome),

@@ -1,9 +1,10 @@
 Keep released pods usable across host upgrades
 
 Negotiate the pod API before publishing its connection. Preserve
-released contracts in both directions and reject mismatched local
-daemon builds before dispatch. Reconnect with saved configuration and
-read the source workspace before replacing a running pod.
+released contracts in both directions and check a build header on
+local daemon requests before dispatch. Reconnect with saved
+configuration and read the source workspace before replacing a running
+pod.
 
 Use the unversioned routes when discovery returns 404. The v0.16.0
 contract also lets older builds use the operations they implement.

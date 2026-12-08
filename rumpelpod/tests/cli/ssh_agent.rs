@@ -13,10 +13,10 @@ use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use indoc::{formatdoc, indoc};
-use rumpelpod::daemon::protocol::{ClientContext, PodReconnectRequest};
+use rumpelpod::daemon::protocol::{ClientContext, PodReconnectRequest, BUILD_HEADER, BUILD_ID};
 use rumpelpod::CommandExt;
 use serde_json::Value;
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
 
 use crate::common::{
     pod_command, write_test_devcontainer, TestDaemon, TestHome, TestRepo, TEST_REPO_PATH, TEST_USER,
@@ -162,9 +162,8 @@ fn register_reconnect_context(
     })
     .expect("serialize reconnect request");
     let body_len = body.len();
-    let prefix = rumpelpod::daemon::protocol::RPC_PREFIX;
     let headers = format!(
-        "POST {prefix}/pod/reconnect-events HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {body_len}\r\n\r\n"
+        "POST /pod/reconnect-events HTTP/1.1\r\n{BUILD_HEADER}: {BUILD_ID}\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {body_len}\r\n\r\n"
     );
     let mut stream = UnixStream::connect(&daemon.socket_path).expect("connect to restarted daemon");
     stream
@@ -190,8 +189,7 @@ fn register_codex_attach_context(daemon: &TestDaemon, repo: &TestRepo, socket_pa
         .append_pair("repo_path", &repo_path)
         .append_pair("no_dangerously_bypass_approvals_and_sandbox", "false")
         .finish();
-    let prefix = rumpelpod::daemon::protocol::RPC_PREFIX;
-    let url = format!("ws://localhost{prefix}/pod/codex/missing?{query}");
+    let url = format!("ws://localhost/pod/codex/missing?{query}");
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -200,7 +198,13 @@ fn register_codex_attach_context(daemon: &TestDaemon, repo: &TestRepo, socket_pa
         let stream = tokio::net::UnixStream::connect(&daemon.socket_path)
             .await
             .expect("connect Codex WebSocket to daemon");
-        let (mut websocket, _) = tokio_tungstenite::client_async(url, stream)
+        let mut request = url
+            .into_client_request()
+            .expect("build Codex WebSocket request");
+        request
+            .headers_mut()
+            .insert(BUILD_HEADER, BUILD_ID.parse().unwrap());
+        let (mut websocket, _) = tokio_tungstenite::client_async(request, stream)
             .await
             .expect("open Codex WebSocket");
         let attach = serde_json::json!({

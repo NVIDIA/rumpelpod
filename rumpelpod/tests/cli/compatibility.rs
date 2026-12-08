@@ -6,7 +6,14 @@ use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 use std::process::Command;
 
+use axum::http::HeaderMap;
+use axum::routing::get;
+use axum::Router;
 use indoc::indoc;
+use nix::pty::openpty;
+use reqwest::StatusCode;
+use rumpelpod::daemon::protocol::{BUILD_HEADER, BUILD_ID};
+use rumpelpod::daemon::SOCKET_PATH_ENV;
 use rumpelpod::CommandExt;
 use rumpelpod_release_fixtures::releases;
 
@@ -41,6 +48,59 @@ fn native_name() -> &'static str {
 }
 
 #[test]
+fn daemon_rejects_missing_and_mismatched_build_before_dispatch() {
+    let home = TestHome::new();
+    let daemon = TestDaemon::start(&home);
+    let client = reqwest::blocking::Client::builder()
+        .unix_socket(daemon.socket_path.as_path())
+        .build()
+        .unwrap();
+    for build in [None, Some("other-build")] {
+        let mut request = client.delete("http://localhost/pods/delete-all");
+        if let Some(build) = build {
+            request = request.header(BUILD_HEADER, build);
+        }
+        let response = request.send().unwrap();
+        assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED);
+        assert!(response
+            .text()
+            .unwrap()
+            .contains("Run `rumpel system-install`"));
+    }
+}
+
+#[test]
+fn codex_shows_how_to_replace_a_mismatched_daemon() {
+    let home = TestHome::new();
+    let repo = TestRepo::new();
+    let socket = home.path().join("daemon.sock");
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let app = Router::new().route(
+            "/pod/codex/test",
+            get(|headers: HeaderMap| async move {
+                assert_eq!(headers[BUILD_HEADER], BUILD_ID);
+                StatusCode::UPGRADE_REQUIRED
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    });
+    let pty = openpty(None, None).unwrap();
+    let output = Command::new(home.bin_dir().join("rumpel"))
+        .current_dir(repo.path())
+        .env("HOME", home.path())
+        .env(SOCKET_PATH_ENV, &socket)
+        .args(["codex", "test"])
+        .stdin(pty.slave)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("Run `rumpel system-install`"), "{error}");
+}
+
+#[test]
 fn current_host_reconnects_to_released_pod() {
     for (tag, fixture) in api_fixtures() {
         let repo = TestRepo::new();
@@ -68,19 +128,6 @@ fn current_host_reconnects_to_released_pod() {
         assert!(String::from_utf8_lossy(&original).contains(tag));
         fs::remove_file(&bin).unwrap();
         symlink(current, &bin).unwrap();
-        // A mismatched local client must fail before the deletion is admitted.
-        let mismatch = pod_command(&repo, &daemon)
-            .args(["delete", "--force", "--wait", "test"])
-            .output()
-            .unwrap();
-        assert!(!mismatch.status.success());
-        let error = String::from_utf8_lossy(&mismatch.stderr);
-        assert!(
-            error.contains(
-                "Run `rumpel system-install` to replace the system daemon with this version."
-            ),
-            "{error}"
-        );
         daemon.kill();
         drop(daemon);
 

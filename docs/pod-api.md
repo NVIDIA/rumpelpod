@@ -1,6 +1,8 @@
 # Pod API compatibility
 
-The local CLI and daemon must run the same build.
+The local CLI sends its build ID in the `X-Rumpel-Build` header on each daemon request.
+The daemon checks the header before dispatch and requires its own build ID.
+Daemons released before this check ignore the header.
 The pod server can run a different release.
 When the daemon opens a pod connection, it selects the highest API number both sides support.
 

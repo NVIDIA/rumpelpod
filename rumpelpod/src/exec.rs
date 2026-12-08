@@ -26,7 +26,9 @@ use tokio_util::task::AbortOnDropHandle;
 
 use crate::async_runtime::block_on;
 use crate::cli::ExecCommand;
-use crate::daemon::protocol::{ClientContext, ConnectPodRequest, Daemon, DaemonClient};
+use crate::daemon::protocol::{
+    local_rpc_headers, ClientContext, ConnectPodRequest, Daemon, DaemonClient,
+};
 use crate::daemon::reconnect::ReconnectEvent;
 use crate::daemon::{self, DaemonServer, ExecConnection};
 use crate::enter::{confirm_pod_creation, launch_pod_with_progress};
@@ -192,16 +194,13 @@ fn streaming_exec(command: &ExecCommand, repo_path: &Path) -> Result<ExecOutcome
         let initial = exec_stream::encode_request(&request)?;
         let client = exec_stream::client_builder()
             .unix_socket(socket.as_path())
+            .default_headers(local_rpc_headers())
             .build()?;
         let (tx, rx) = mpsc::channel::<io::Result<Vec<u8>>>(4);
         tx.send(Ok(initial)).await.context("sending exec request")?;
 
         let response = client
-            .post(concat!(
-                "http://localhost",
-                env!("RUMPELPOD_RPC_PREFIX"),
-                "/pod/exec"
-            ))
+            .post("http://localhost/pod/exec")
             .header("content-type", CONTENT_TYPE)
             .body(reqwest::Body::wrap_stream(ReceiverStream::new(rx)))
             .send()
@@ -257,11 +256,7 @@ fn streaming_exec(command: &ExecCommand, repo_path: &Path) -> Result<ExecOutcome
                     _ = hangup.recv() => ExecSignal::Hangup,
                 };
                 let response = client
-                    .post(concat!(
-                        "http://localhost",
-                        env!("RUMPELPOD_RPC_PREFIX"),
-                        "/pod/exec/signal"
-                    ))
+                    .post("http://localhost/pod/exec/signal")
                     .query(&ExecSignalRequest {
                         repo_path: request.connection.repo_path.clone(),
                         pod_name: request.connection.pod_name.clone(),
@@ -290,11 +285,7 @@ fn streaming_exec(command: &ExecCommand, repo_path: &Path) -> Result<ExecOutcome
                 // Resizes must bypass a full input stream, including after
                 // stdin EOF, so a paused TUI can still redraw at the new size.
                 let response = client
-                    .post(concat!(
-                        "http://localhost",
-                        env!("RUMPELPOD_RPC_PREFIX"),
-                        "/pod/exec/resize"
-                    ))
+                    .post("http://localhost/pod/exec/resize")
                     .query(&ExecResizeRequest {
                         repo_path: request.connection.repo_path.clone(),
                         pod_name: request.connection.pod_name.clone(),
