@@ -49,3 +49,8 @@ primary-branch warning without branch synchronization.
 Keep old Compose cleanup scoped to creation labels. Retain deletion
 intent for unattributable named volumes, and reject recreation before
 removing a container when those volumes would prevent restoration.
+
+Negotiate pod HTTP routes before publishing the connection. Keep the
+released single-client contract for existing pods and select API 2 for
+shared workspaces. Refuse incompatible servers before repair or
+replacement. Keep the CLI and its local daemon on the same build.

@@ -4,6 +4,7 @@
 mod claude;
 pub mod client;
 pub mod codex;
+pub(crate) mod compatibility;
 mod exec;
 pub mod git_setup;
 pub mod lifecycle;

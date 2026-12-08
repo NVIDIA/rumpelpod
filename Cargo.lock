@@ -2340,6 +2340,7 @@ dependencies = [
  "regex",
  "reqwest",
  "retry",
+ "rumpelpod-release-fixtures",
  "rusqlite",
  "serde",
  "serde_json",
@@ -2360,6 +2361,18 @@ dependencies = [
  "url",
  "vt100",
  "walkdir",
+]
+
+[[package]]
+name = "rumpelpod-release-fixtures"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "flate2",
+ "hex",
+ "sha2 0.10.9",
+ "tar",
+ "tempfile",
 ]
 
 [[package]]

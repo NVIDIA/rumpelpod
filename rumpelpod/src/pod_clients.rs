@@ -10,9 +10,50 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use nix::fcntl::{Flock, FlockArg};
 
+use crate::daemon::db::PodProtocol;
 use crate::pod::types::RegisterClientRequest;
 
 pub const WORKSPACE_FILE: &str = "/opt/rumpelpod/workspace.json";
+
+const PROTOCOL_FILE: &str = "/opt/rumpelpod/tunnel-protocol";
+
+pub(crate) fn tunnel_protocol() -> Result<PodProtocol> {
+    match fs::read_to_string(PROTOCOL_FILE)?.as_str() {
+        "single" => Ok(PodProtocol::Legacy),
+        "multi" => Ok(PodProtocol::MultiClient),
+        other => Err(anyhow::anyhow!("unknown tunnel protocol '{other}'")),
+    }
+}
+
+/// A single-client tunnel owns the shared gateway port. It must never replace a
+/// multiclient pod's primary route, including while the server is restarting.
+pub(crate) fn bind_tunnel_protocol(protocol: PodProtocol) -> Result<()> {
+    let path = Path::new(PROTOCOL_FILE);
+    if !path.try_exists()? {
+        if protocol == PodProtocol::Legacy
+            && (Path::new(crate::pod_metadata::MANIFEST_PATH).try_exists()?
+                || !registrations()?.is_empty())
+        {
+            return Err(anyhow::anyhow!("This pod requires a multiclient tunnel."));
+        }
+        let mut file = tempfile::NamedTempFile::new_in("/opt/rumpelpod")?;
+        file.write_all(match protocol {
+            PodProtocol::Legacy => b"single",
+            PodProtocol::MultiClient => b"multi",
+        })?;
+        if let Err(error) = file.persist_noclobber(path) {
+            if error.error.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(error.into());
+            }
+        }
+    }
+    if tunnel_protocol()? != protocol {
+        return Err(anyhow::anyhow!(
+            "This pod was created with a different tunnel protocol."
+        ));
+    }
+    Ok(())
+}
 
 pub fn record_workspace(repo: &Path) -> Result<()> {
     write_json(Path::new(WORKSPACE_FILE), &repo.to_path_buf())
@@ -344,6 +385,17 @@ pub fn sync(repo: &Path, pod: &str, client_id: Option<&str>) -> Result<()> {
     let repo = repository
         .workdir()
         .context("pod repository has no worktree")?;
+    if tunnel_protocol()? == PodProtocol::Legacy {
+        return push_snapshot(
+            repo,
+            pod,
+            "single-client",
+            "rumpelpod",
+            &[],
+            "refs/remotes/rumpelpod/",
+            true,
+        );
+    }
     let workspace: PathBuf = serde_json::from_slice(&fs::read(WORKSPACE_FILE)?)?;
     let relative = repo
         .strip_prefix(&workspace)
@@ -398,21 +450,6 @@ fn sync_target(
         None => &request.client.store_id,
     };
     let repository = git2::Repository::open(repo)?;
-    let git_dir = fs::canonicalize(repository.commondir())?;
-    let hash = hex::encode(Sha256::digest(format!("{}:{store}", git_dir.display())));
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(format!("/opt/rumpelpod/delivery-{hash}.lock"))?;
-    // Busy recipients fail explicitly; they cannot block registration or let
-    // an older captured snapshot overwrite a newer delivery to the same store.
-    let _guard = Flock::lock(file, FlockArg::LockExclusiveNonblock).map_err(|(_, error)| {
-        anyhow::anyhow!(
-            "Delivery to checkout {} is busy. Retry sync. ({error})",
-            request.client.id
-        )
-    })?;
     let remote = format!("rumpelpod-delivery-{store}");
     let url = crate::git_http::repository_url(&request.base_url, submodule, Some(store))?;
     let acknowledgments = format!("refs/rumpelpod-ack/{store}/");
@@ -432,6 +469,31 @@ fn sync_target(
     let source = is_primary(&request.client)?
         && optional_config(&repository.config()?, "rumpelpod.source-store")?.as_ref()
             == Some(store);
+    push_snapshot(repo, pod, store, &remote, &config, &acknowledgments, source)
+}
+
+fn push_snapshot(
+    repo: &Path,
+    pod: &str,
+    store: &str,
+    remote: &str,
+    config: &[(String, String)],
+    acknowledgments: &str,
+    source: bool,
+) -> Result<()> {
+    let repository = git2::Repository::open(repo)?;
+    let git_dir = fs::canonicalize(repository.commondir())?;
+    let hash = hex::encode(Sha256::digest(format!("{}:{store}", git_dir.display())));
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(format!("/opt/rumpelpod/delivery-{hash}.lock"))?;
+    // Busy recipients fail explicitly; they cannot block registration or let
+    // an older captured snapshot overwrite a newer delivery to the same store.
+    let _guard = Flock::lock(file, FlockArg::LockExclusiveNonblock).map_err(|(_, error)| {
+        anyhow::anyhow!("Delivery to Git store {store} is busy. Retry sync. ({error})")
+    })?;
     let heads: BTreeMap<_, _> = refs(repo, "refs/heads/")?
         .into_iter()
         .map(|(name, oid)| (name.trim_start_matches("refs/heads/").to_string(), oid))
@@ -452,16 +514,16 @@ fn sync_target(
     }
     let skip_lfs = crate::git::prepare_lfs_for_rumpelpod_push(
         repo,
-        &remote,
+        remote,
         &heads,
-        &config,
-        &acknowledgments,
+        config,
+        acknowledgments,
         source,
     )?;
     let refspec = format!("+{prefix}*:refs/rumpelpod/*@{pod}");
-    let output = crate::git::configured_git(repo, &config)
+    let output = crate::git::configured_git(repo, config)
         .env("GIT_LFS_SKIP_PUSH", if skip_lfs { "1" } else { "0" })
-        .args(["push", "--force", "--prune", "--quiet", &remote, &refspec])
+        .args(["push", "--force", "--prune", "--quiet", remote, &refspec])
         .env("GIT_HTTP_LOW_SPEED_LIMIT", "1")
         .env("GIT_HTTP_LOW_SPEED_TIME", "5")
         .current_dir(repo)
@@ -481,10 +543,10 @@ fn sync_target(
     };
     // A recipient can share refs with another worktree, so absence of our
     // tracking ref does not prove that its shortcut is already gone.
-    let output = crate::git::configured_git(repo, &config)
+    let output = crate::git::configured_git(repo, config)
         .env("GIT_LFS_SKIP_PUSH", if skip_lfs { "1" } else { "0" })
         .env("LC_ALL", "C")
-        .args(["push", "--quiet", &remote, &shortcut])
+        .args(["push", "--quiet", remote, &shortcut])
         .env("GIT_HTTP_LOW_SPEED_LIMIT", "1")
         .env("GIT_HTTP_LOW_SPEED_TIME", "5")
         .current_dir(repo)

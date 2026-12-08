@@ -344,7 +344,7 @@ pub enum Command {
     #[command(hide = true)]
     TunnelServer {
         #[arg(long)]
-        client: String,
+        client: Option<String>,
     },
 
     /// Bridge stdin/stdout to a TCP connection (internal, started by daemon via exec)

@@ -224,6 +224,12 @@ const SCHEMA_SQL: &str = indoc! {"
 
 "};
 
+const PRE_COMPOSE: &str = "ec97b2b08dddd29a2db5e026fb8bdaf2f2458743a797d713dcf72ad98b40d80e";
+const PRE_ACTIVITY: &str = "6a7f9bd88d8806b6478f319de1854599504a3df0b02349ed5d10faab621ac337";
+const V016: &str = "83531e13ac28b99284d005317280abaeb828a7b1ec6cde42ee4887883d5f0b64";
+const MULTICLIENT_PREVIEW: &str =
+    "6e54db07a0af00a21a5a33ffb704af6c8cfdcff2480480d7f35111a471cace68";
+
 fn get_schema_hash() -> String {
     let mut hasher = Sha256::new();
     hasher.update(SCHEMA_SQL);
@@ -264,13 +270,23 @@ pub fn open_db(path: &Path) -> Result<Connection> {
     match stored_hash {
         Ok(hash) => {
             if hash != current_hash {
-                if hash == "83531e13ac28b99284d005317280abaeb828a7b1ec6cde42ee4887883d5f0b64"
-                    || hash == "6e54db07a0af00a21a5a33ffb704af6c8cfdcff2480480d7f35111a471cace68"
-                {
+                if matches!(
+                    hash.as_str(),
+                    PRE_COMPOSE | PRE_ACTIVITY | V016 | MULTICLIENT_PREVIEW
+                ) {
                     let tx = conn.transaction().context("starting database upgrade")?;
                     tx.execute_batch("ALTER TABLE pods ADD COLUMN protocol TEXT NOT NULL DEFAULT 'multi-client';")?;
-                    // 0.16 pods retain their installed runtime and path-scoped identity.
-                    if hash == "83531e13ac28b99284d005317280abaeb828a7b1ec6cde42ee4887883d5f0b64" {
+                    if hash == PRE_COMPOSE {
+                        tx.execute_batch(indoc! {"
+                            ALTER TABLE pods ADD COLUMN agent_service TEXT NOT NULL DEFAULT '';
+                            ALTER TABLE pods ADD COLUMN compose_config TEXT NOT NULL DEFAULT '';
+                            ALTER TABLE forwarded_ports ADD COLUMN service TEXT NOT NULL DEFAULT '';
+                        "})?;
+                    }
+                    if matches!(hash.as_str(), PRE_COMPOSE | PRE_ACTIVITY) {
+                        tx.execute_batch("ALTER TABLE pods ADD COLUMN agent_processing INTEGER NOT NULL DEFAULT 0;")?;
+                    }
+                    if hash != MULTICLIENT_PREVIEW {
                         tx.execute_batch(indoc! {"
                             ALTER TABLE pods ADD COLUMN git_token TEXT NOT NULL DEFAULT '';
                             ALTER TABLE pods ADD COLUMN delivery_token TEXT NOT NULL DEFAULT '';

@@ -1,0 +1,4 @@
+# Contract  tag      SHA-256 of rumpel-<tag>.tar.gz
+0      v0.16.0  625bb4906a530da540b4300e2528dc8d357ab2c16699e36239dfd0fd33c96753
+pre-exec  v0.13.0  b1aefad62e336b2322bd74b06f582d7e109b9e09410c242ad9981019fb2dbf3d
+pre-native-codex  v0.12.0  63fbaabdfaad14b6dda38040c9ec7c53e862737618db17d6ed58c1f8938eec46

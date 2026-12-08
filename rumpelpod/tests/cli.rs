@@ -13,6 +13,8 @@ mod client_registration;
 mod codex;
 #[path = "cli/common.rs"]
 mod common;
+#[path = "cli/compatibility.rs"]
+mod compatibility;
 #[path = "cli/completions.rs"]
 mod completions;
 #[path = "cli/connect.rs"]
@@ -21,6 +23,8 @@ mod connect;
 mod container_name;
 #[path = "cli/cp.rs"]
 mod cp;
+#[path = "cli/daemon_sockets.rs"]
+mod daemon_sockets;
 #[path = "cli/db_migration.rs"]
 mod db_migration;
 #[path = "cli/delete.rs"]

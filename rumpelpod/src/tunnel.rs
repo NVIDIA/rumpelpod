@@ -32,8 +32,11 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, Mutex};
 
+use crate::daemon::db::PodProtocol;
 use crate::executor::{ExecStreams, Executor};
 use crate::jitter;
+use crate::pod::compatibility::{negotiated_url, Discovery};
+use crate::pod::types::{RefreshGatewayRequest, RegisterClientRequest};
 
 pub(crate) enum TunnelConfiguration {
     Legacy,
@@ -123,7 +126,7 @@ fn reject_setup(error: anyhow::Error) -> ! {
 /// Run the in-pod tunnel server.  Binds a TCP listener on loopback,
 /// multiplexes accepted connections over stdout, and demultiplexes
 /// host replies from stdin.  Never returns under normal operation.
-pub fn run_tunnel_server(client: crate::pod_metadata::ClientRoute) -> ! {
+pub fn run_tunnel_server(client: Option<crate::pod_metadata::ClientRoute>) -> ! {
     if let Err(error) = crate::switch_user::switch_user() {
         reject_setup(error);
     }
@@ -132,14 +135,24 @@ pub fn run_tunnel_server(client: crate::pod_metadata::ClientRoute) -> ! {
     std::process::exit(0);
 }
 
-async fn run_tunnel_server_async(client: crate::pod_metadata::ClientRoute) {
+async fn run_tunnel_server_async(client: Option<crate::pod_metadata::ClientRoute>) {
     let (progress, progress_rx) = tokio::sync::watch::channel(());
     tokio::spawn(async move {
         wait_for_stalled_host(progress_rx, std::time::Duration::from_secs(60)).await;
         eprintln!("tunnel-server: no host input progress; releasing tunnel port");
         std::process::exit(0);
     });
-    let client_path = format!("/opt/rumpelpod/tunnel-{}", client.id);
+    let (protocol, client_path) = match &client {
+        Some(client) => (
+            PodProtocol::MultiClient,
+            format!("/opt/rumpelpod/tunnel-{}", client.id),
+        ),
+        None => (
+            PodProtocol::Legacy,
+            crate::port_file::TUNNEL_PORT_FILE.to_owned(),
+        ),
+    };
+    crate::pod_clients::bind_tunnel_protocol(protocol).unwrap_or_else(|error| reject_setup(error));
     let path = std::path::Path::new(&client_path);
 
     // Reuse the recorded port so existing gateway URLs survive recovery.
@@ -168,20 +181,27 @@ async fn run_tunnel_server_async(client: crate::pod_metadata::ClientRoute) {
     if let Err(e) = crate::port_file::write_atomic(path, actual_port) {
         panic!("writing tunnel port file: {e:#}");
     }
-    let registration = crate::pod::types::RegisterClientRequest {
-        client,
-        base_url: format!("http://127.0.0.1:{actual_port}"),
-    };
-    let server_available = match notify_container_server_gateway_port(&registration).await {
-        Ok(available) => available,
-        Err(error) => reject_setup(error.context("registering pod client")),
-    };
-    if !server_available {
-        if let Err(error) = crate::pod_clients::store_bootstrap_route(&registration) {
-            reject_setup(error);
+    let base_url = format!("http://127.0.0.1:{actual_port}");
+    if let Some(client) = client {
+        let registration = RegisterClientRequest { client, base_url };
+        let server_available = notify_container_server(protocol, "/clients", &registration)
+            .await
+            .unwrap_or_else(|error| reject_setup(error.context("registering pod client")));
+        if !server_available {
+            crate::pod_clients::store_bootstrap_route(&registration)
+                .unwrap_or_else(|error| reject_setup(error));
         }
+        eprintln!("tunnel listening on port {actual_port} server_available={server_available} protocol={MULTI_CLIENT_PROTOCOL}");
+    } else {
+        notify_container_server(
+            protocol,
+            "/gateway/refresh",
+            &RefreshGatewayRequest { base_url },
+        )
+        .await
+        .unwrap_or_else(|error| reject_setup(error.context("refreshing pod gateway")));
+        eprintln!("tunnel listening on port {actual_port}");
     }
-    eprintln!("tunnel listening on port {actual_port} server_available={server_available} protocol={MULTI_CLIENT_PROTOCOL}");
 
     let stdout = Arc::new(Mutex::new(tokio::io::stdout()));
 
@@ -321,8 +341,10 @@ async fn wait_for_stalled_host(
     while let Ok(Ok(())) = tokio::time::timeout(idle_timeout, progress.changed()).await {}
 }
 
-async fn notify_container_server_gateway_port(
-    registration: &crate::pod::types::RegisterClientRequest,
+async fn notify_container_server(
+    protocol: PodProtocol,
+    route: &str,
+    request: &impl serde::Serialize,
 ) -> Result<bool> {
     let server_port_path = std::path::Path::new(crate::port_file::SERVER_PORT_FILE);
     let Some(server_port) = crate::port_file::read_preferred(server_port_path)? else {
@@ -343,7 +365,19 @@ async fn notify_container_server_gateway_port(
         return Err(anyhow::anyhow!("token file {path} is empty"));
     }
 
-    let server_url = format!("http://127.0.0.1:{server_port}/clients");
+    let origin = format!("http://127.0.0.1:{server_port}");
+    let base = match negotiated_url(&origin, token, Discovery::ProbeOnce, protocol).await {
+        Ok(base) => base,
+        Err(error)
+            if error
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_connect) =>
+        {
+            return Ok(false)
+        }
+        Err(error) => return Err(error),
+    };
+    let server_url = format!("{base}{route}");
     let client = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_millis(500))
         .timeout(std::time::Duration::from_secs(5))
@@ -352,7 +386,7 @@ async fn notify_container_server_gateway_port(
     let response = match client
         .post(&server_url)
         .bearer_auth(token)
-        .json(registration)
+        .json(request)
         .send()
         .await
     {

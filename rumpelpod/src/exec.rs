@@ -26,7 +26,9 @@ use tokio_util::task::AbortOnDropHandle;
 
 use crate::async_runtime::block_on;
 use crate::cli::ExecCommand;
-use crate::daemon::protocol::{ClientContext, ConnectPodRequest, Daemon, DaemonClient};
+use crate::daemon::protocol::{
+    local_rpc_headers, ClientContext, ConnectPodRequest, Daemon, DaemonClient,
+};
 use crate::daemon::reconnect::ReconnectEvent;
 use crate::daemon::{self, DaemonServer, ExecConnection};
 use crate::enter::{confirm_pod_creation, launch_pod_with_progress};
@@ -192,6 +194,7 @@ fn streaming_exec(command: &ExecCommand, repo_path: &Path) -> Result<ExecOutcome
         let initial = exec_stream::encode_request(&request)?;
         let client = exec_stream::client_builder()
             .unix_socket(socket.as_path())
+            .default_headers(local_rpc_headers())
             .build()?;
         let (tx, rx) = mpsc::channel::<io::Result<Vec<u8>>>(4);
         tx.send(Ok(initial)).await.context("sending exec request")?;

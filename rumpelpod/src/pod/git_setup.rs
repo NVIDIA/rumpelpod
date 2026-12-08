@@ -800,6 +800,24 @@ fn submodule_parent_dir(container_repo_path: &Path, sub: &SubmoduleEntry) -> Pat
     container_repo_path.join(parent_displaypath)
 }
 
+fn submodule_url(base: &str, displaypath: &str) -> Result<String> {
+    let url = crate::git_http::repository_url(base, Some(displaypath), None)?;
+    if crate::pod_clients::tunnel_protocol()? == crate::daemon::db::PodProtocol::Legacy {
+        // 0.16 matches the raw URI up to the first /rumpelpod.git. A mismatch
+        // serves the main repository, which could send submodule refs there.
+        if displaypath
+            .split('/')
+            .any(|part| part.starts_with("rumpelpod.git"))
+            || !url.ends_with(&format!("/submodules/{displaypath}/rumpelpod.git"))
+        {
+            return Err(anyhow::anyhow!(
+                "The single-client gateway cannot address submodule '{displaypath}' unambiguously."
+            ));
+        }
+    }
+    Ok(url)
+}
+
 fn refresh_submodule_gateway_urls(
     container_repo_path: &Path,
     base_url: &str,
@@ -820,7 +838,7 @@ fn refresh_submodule_gateway_url(
 ) -> Result<()> {
     let sub_path = container_repo_path.join(&sub.displaypath);
     let displaypath = &sub.displaypath;
-    let sub_url = crate::git_http::repository_url(base_url, Some(displaypath), None)?;
+    let sub_url = submodule_url(base_url, displaypath)?;
 
     let parent_dir = submodule_parent_dir(container_repo_path, sub);
     let submodule_url_key = format!("submodule.{}.url", sub.name);
@@ -860,7 +878,7 @@ pub fn setup_submodules_impl(req: &GitSetupSubmodulesRequest) -> Result<()> {
             let mut all = Vec::new();
             for sub in &subs {
                 let displaypath = &sub.displaypath;
-                let sub_url = crate::git_http::repository_url(base_url, Some(displaypath), None)?;
+                let sub_url = submodule_url(base_url, displaypath)?;
 
                 Command::new("git")
                     .args(["submodule", "init", &sub.path])
@@ -957,7 +975,7 @@ fn configure_submodule(
         .args(["config", "rumpelpod.pod-name", pod_name])
         .current_dir(&sub_path)
         .success()?;
-    let sub_url = crate::git_http::repository_url(base_url, Some(displaypath), None)?;
+    let sub_url = submodule_url(base_url, displaypath)?;
     let push_refspec = format!("+refs/heads/*:refs/rumpelpod/*@{pod_name}");
 
     // Resolve the git dir (submodules use gitlink files)

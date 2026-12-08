@@ -18,6 +18,7 @@ use crate::common::{
     pod_command, write_test_devcontainer, TestDaemon, TestHome, TestRepo, TEST_REPO_PATH,
     TEST_USER, TEST_USER_UID,
 };
+use crate::compatibility::{legacy_fixture, native_name};
 use crate::executor::{executor_mode, skip_test, ExecutorMode, ExecutorResources};
 
 fn require_docker() -> bool {
@@ -31,14 +32,7 @@ fn require_docker() -> bool {
 }
 
 fn legacy_binary() -> PathBuf {
-    let directory = std::env::var_os("RUMPELPOD_TEST_LEGACY_BIN_DIR")
-        .expect("cargo pipeline must supply the 0.16 runtime fixture");
-    let binary = PathBuf::from(directory).join("rumpel");
-    let version = Command::new(&binary).arg("--version").success().unwrap();
-    let revision = std::env::var("RUMPELPOD_TEST_LEGACY_REVISION").unwrap();
-    assert!(!revision.is_empty());
-    assert!(String::from_utf8(version).unwrap().contains(&revision));
-    binary
+    legacy_fixture("0").join(native_name())
 }
 
 fn use_binary(home: &TestHome, binary: &Path) {
@@ -180,8 +174,7 @@ fn legacy_docker_running_and_stopped_pods_survive_host_upgrade() {
             .unwrap();
         containers.push(legacy_container(&repo, name));
         let runtime = runtime_fingerprint(&repo, &old_daemon, name);
-        let revision = std::env::var("RUMPELPOD_TEST_LEGACY_REVISION").unwrap();
-        assert!(String::from_utf8_lossy(&runtime).contains(&revision));
+        assert!(String::from_utf8_lossy(&runtime).contains("v0.16.0"));
         runtimes.push(runtime);
     }
     pod_command(&repo, &old_daemon)
@@ -455,8 +448,7 @@ fn legacy_compose_keeps_project_and_container_through_host_upgrade() {
     let project = docker_field(&container, project_template);
     assert!(!project.is_empty());
     let runtime = runtime_fingerprint(&repo, &old_daemon, "legacy-compose");
-    let revision = std::env::var("RUMPELPOD_TEST_LEGACY_REVISION").unwrap();
-    assert!(String::from_utf8_lossy(&runtime).contains(&revision));
+    assert!(String::from_utf8_lossy(&runtime).contains("v0.16.0"));
     old_daemon.kill();
     drop(old_daemon);
     use_binary(&home, &current_binary);

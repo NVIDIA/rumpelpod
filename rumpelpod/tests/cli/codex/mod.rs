@@ -16,5 +16,6 @@ mod permissions;
 mod resume;
 mod session_isolation;
 mod smoke;
+mod socket;
 mod system_prompt;
 mod workdir;

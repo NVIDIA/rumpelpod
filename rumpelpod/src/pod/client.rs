@@ -374,26 +374,27 @@ impl PodClient {
             .await
             .with_context(|| format!("sending request to {url}"))?;
 
-        if !response.status().is_success() {
-            let error: ErrorResponse = response.json().await.unwrap_or_else(|_| ErrorResponse {
-                error: "unknown error".to_string(),
-            });
-            let err = &error.error;
-            return Err(anyhow::anyhow!("GET /state: {err}"));
-        }
-
+        let response = response.error_for_status().context("reading pod state")?;
         response.json().await.context("parsing /state response")
-    }
-
-    pub fn git_push(&self, capabilities: &crate::pod_metadata::ClientCapabilities) -> Result<()> {
-        crate::async_runtime::block_on(self.git_push_async(capabilities))
     }
 
     pub async fn git_push_async(
         &self,
-        capabilities: &crate::pod_metadata::ClientCapabilities,
+        capabilities: Option<&crate::pod_metadata::ClientCapabilities>,
     ) -> Result<()> {
-        let _: serde_json::Value = self.post("/git/push", capabilities).await?;
+        let mut request = self
+            .client
+            .post(format!("{}/git/push", self.url))
+            .bearer_auth(&self.token);
+        if let Some(capabilities) = capabilities {
+            request = request.json(capabilities);
+        }
+        let response = request.send().await.context("syncing pod branches")?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let message = response.text().await?;
+            return Err(anyhow::anyhow!("pod Git sync returned {status}: {message}"));
+        }
         Ok(())
     }
 

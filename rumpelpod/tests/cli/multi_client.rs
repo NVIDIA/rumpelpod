@@ -935,6 +935,30 @@ fn multi_client_submodule_lfs_and_deleted_branches_catch_up() {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(20));
     };
+    let base = binding
+        .container_url
+        .strip_suffix("/api/v2")
+        .expect("the secondary client must negotiate the multiclient API");
+    let http = reqwest::blocking::Client::new();
+    let discovery: serde_json::Value = http
+        .get(format!("{base}/compat"))
+        .bearer_auth(&binding.container_token)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(discovery["apis"], serde_json::json!([2]));
+    assert_eq!(
+        http.post(format!("{base}/api/v1/clients"))
+            .bearer_auth(&binding.container_token)
+            .json(&old_registration)
+            .send()
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::NOT_FOUND
+    );
     // A transport registration completing after this sync must retain the
     // newer capability snapshot rather than reject or undo it.
     reqwest::blocking::Client::new()

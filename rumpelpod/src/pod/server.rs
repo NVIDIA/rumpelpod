@@ -36,6 +36,7 @@ use super::git_setup::{self, GitSetupRequest, GitSetupSubmodulesRequest};
 use super::types::*;
 use crate::async_runtime::block_on;
 use crate::command_ext::CommandExt;
+use crate::daemon::db::PodProtocol;
 use crate::devcontainer::{
     resolve_container_env_in_process, resolve_local_env_from_map, DevContainer,
     SubstitutionContext, UserEnvProbe,
@@ -89,6 +90,7 @@ type SetupDone = bool;
 /// Shared state for the in-container HTTP server.
 #[derive(Clone)]
 pub struct PodServerState {
+    protocol: PodProtocol,
     pub(crate) executions: super::exec::Executions,
     pub pty_sessions: super::pty::PtySessions,
     pub primary_gateway: std::sync::Arc<tokio::sync::Mutex<Option<GatewayRoute>>>,
@@ -114,7 +116,7 @@ pub struct PodServerState {
     /// resolved remoteEnv.  Used for lifecycle commands, Claude, and Codex.
     pub resolved_env: std::sync::Arc<std::sync::Mutex<HashMap<String, String>>>,
     /// If a foreground lifecycle command failed during startup, the
-    /// error remains visible to every client attaching to this instance.
+    /// error is retained for each client of a shared pod.
     pub lifecycle_error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     /// Progress messages from the startup setup task (env probe, git,
     /// lifecycle).  The /events handler subscribes and forwards these
@@ -123,10 +125,10 @@ pub struct PodServerState {
     pub setup_progress: tokio::sync::broadcast::Sender<String>,
     /// Signals when the setup task has completed.
     pub setup_done: tokio::sync::watch::Receiver<SetupDone>,
+    pub setup_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Gates test-only conveniences (the RUMPELPOD_SERVER_PORT env var
     /// export and the /write-home-files `${containerEnv:...}`
     /// substitution).  Not a public contract.
-    pub setup_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub test_mode: bool,
 }
 
@@ -204,7 +206,9 @@ pub fn run_container_server(
 
     let (claude_state_tx, _) = tokio::sync::watch::channel(None);
     let (codex_state_tx, _) = tokio::sync::watch::channel(None);
+    let protocol = crate::pod_clients::tunnel_protocol().expect("reading pod tunnel protocol");
     let state = PodServerState {
+        protocol,
         executions: Default::default(),
         pty_sessions: super::pty::PtySessions::new(),
         primary_gateway: std::sync::Arc::new(tokio::sync::Mutex::new(Some(primary_gateway_config))),
@@ -245,9 +249,6 @@ pub fn run_container_server(
             "/git/patch",
             get(git_patch_get_handler).post(git_patch_post_handler),
         )
-        .route("/git/push", post(git_push_handler))
-        .route("/clients", post(register_client_handler))
-        .route("/creation/complete", post(complete_creation_handler))
         .route("/state", get(state_handler))
         .route(
             "/agent-files/{agent}",
@@ -266,8 +267,34 @@ pub fn run_container_server(
         .route("/claude", any(super::pty::claude_session_handler))
         .route("/pi", any(super::pty::pi_session_handler))
         .route("/grok", any(super::pty::grok_session_handler))
-        .route("/codex", any(super::codex::codex_ws_handler))
+        .route("/codex", any(super::codex::codex_ws_handler));
+    let (prefix, routes) = match protocol {
+        PodProtocol::Legacy => (
+            super::compatibility::V1_PREFIX,
+            authenticated_routes
+                .route("/git/push", post(single_client_push_handler))
+                .route("/gateway/refresh", post(gateway_refresh_handler)),
+        ),
+        PodProtocol::MultiClient => (
+            super::compatibility::V2_PREFIX,
+            authenticated_routes
+                .route("/git/push", post(git_push_handler))
+                .route("/clients", post(register_client_handler))
+                .route("/creation/complete", post(complete_creation_handler)),
+        ),
+    };
+    // Releases and early multiclient previews both used unprefixed URLs. The
+    // tunnel that created this pod determines which of those contracts it serves.
+    let authenticated_routes = Router::new()
+        .nest(prefix, routes.clone())
+        .merge(routes)
         .with_state(state.clone())
+        .route(
+            "/compat",
+            get(
+                move || async move { Json(super::compatibility::Compatibility::current(protocol)) },
+            ),
+        )
         .layer(axum::middleware::from_fn_with_state(
             token.clone(),
             require_bearer_token,
@@ -644,6 +671,68 @@ async fn complete_creation_handler(
     ok_json(serde_json::json!({}))
 }
 
+async fn refresh_gateway_base_url(state: &PodServerState, base_url: String) -> Result<()> {
+    let token = {
+        let relay = state.primary_gateway.lock().await;
+        relay
+            .as_ref()
+            .map(|config| config.token.clone())
+            .ok_or_else(|| anyhow::anyhow!("ssh relay not configured"))?
+    };
+    let repo_path = state
+        .repo_path
+        .lock()
+        .await
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("repo_path not set yet"))?;
+
+    let git_base_url = base_url.clone();
+    tokio::task::spawn_blocking(move || {
+        git_setup::refresh_gateway_urls_impl(&git_setup::GitGatewayRefreshRequest {
+            repo_path,
+            base_url: git_base_url,
+            token,
+        })
+    })
+    .await
+    .expect("gateway refresh task panicked")?;
+
+    let mut relay = state.primary_gateway.lock().await;
+    let config = relay
+        .as_mut()
+        .ok_or_else(|| anyhow::anyhow!("ssh relay not configured"))?;
+    config.url = base_url;
+    Ok(())
+}
+
+async fn gateway_refresh_handler(
+    State(state): State<PodServerState>,
+    Json(req): Json<RefreshGatewayRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
+    refresh_gateway_base_url(&state, req.base_url)
+        .await
+        .map_err(err_json)?;
+    queue_recover_push(state);
+    ok_json(serde_json::json!({}))
+}
+
+async fn single_client_push_handler(
+    State(state): State<PodServerState>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
+    let repo = state
+        .repo_path
+        .lock()
+        .await
+        .clone()
+        .context("pod workspace not ready")
+        .map_err(err_json)?;
+    tokio::task::spawn_blocking(move || recover_push(&repo, &state.pod_name))
+        .await
+        .expect("Git push task panicked")
+        .map_err(err_json)?;
+    ok_json(serde_json::json!({}))
+}
+
 async fn register_client_handler(
     State(state): State<PodServerState>,
     Json(request): Json<RegisterClientRequest>,
@@ -868,8 +957,14 @@ async fn events_handler(State(state): State<PodServerState>) -> Response {
             }
         }
 
-        // Each client must observe the same setup outcome.
-        let lifecycle_error = state_for_task.lifecycle_error.lock().unwrap().clone();
+        let lifecycle_error = {
+            let mut error = state_for_task.lifecycle_error.lock().unwrap();
+            match state_for_task.protocol {
+                // The released host treats the next greeting as a fresh attachment.
+                PodProtocol::Legacy => error.take(),
+                PodProtocol::MultiClient => error.clone(),
+            }
+        };
 
         // Send state greeting.
         let current_claude = *state_for_task.claude_state.borrow();

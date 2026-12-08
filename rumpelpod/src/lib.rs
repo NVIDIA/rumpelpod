@@ -116,7 +116,7 @@ pub fn run() -> Result<u8> {
             daemon::run_daemon()?;
         }
         Command::TunnelServer { client } => {
-            tunnel::run_tunnel_server(serde_json::from_str(&client)?);
+            tunnel::run_tunnel_server(client.as_deref().map(serde_json::from_str).transpose()?);
         }
         Command::TcpProxy { port } => {
             tcp_proxy::run_tcp_proxy(port);

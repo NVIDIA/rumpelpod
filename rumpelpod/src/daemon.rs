@@ -11,6 +11,7 @@ mod inventory;
 pub mod pod_connection;
 pub mod protocol;
 pub mod reconnect;
+pub(crate) mod socket_dir;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -49,6 +50,7 @@ use protocol::{
     PreparedPodConnection,
 };
 
+use crate::pod::compatibility::Discovery;
 use crate::pod::types::{ClaudeState, CodexState, GitSetupParams};
 use crate::pod::PodClient;
 
@@ -122,6 +124,26 @@ fn make_build_output(
             log::debug!("build output channel closed");
         }
     }) as crate::image::BuildOutputFn)
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("pod server has not published its port")]
+struct MissingServerPort;
+
+fn can_restart_server(error: &anyhow::Error) -> bool {
+    if error.is::<MissingServerPort>() {
+        return true;
+    }
+    if error.is::<crate::pod::compatibility::Incompatible>() {
+        return false;
+    }
+    match error.downcast_ref::<reqwest::Error>() {
+        Some(error) => {
+            error.is_connect()
+                || error.is_request() && error.status().is_none() && !error.is_decode()
+        }
+        None => false,
+    }
 }
 
 /// Sorted list of the resolved `containerEnv` key names (after
@@ -368,6 +390,7 @@ pub struct DaemonServer {
     /// outlive any single client connection so the user can detach
     /// (Ctrl-a d) and reattach to the same TUI process.
     pty_sessions: crate::pty_session::PtySessions,
+    socket_dir: Arc<socket_dir::DaemonSocketDir>,
     /// Backend container ids served by plain `list` (no --sync).
     container_ids: Mutex<ContainerIdCache>,
     /// Invalidation stream consumed by editor integrations.
@@ -2424,8 +2447,7 @@ pub(crate) const PI_CONFIG_COPIED_SENTINEL: &str = ".pi/agent/.rumpelpod-config-
 pub(crate) const GROK_CONTAINER_BIN: &str = "/opt/rumpelpod/bin/grok";
 
 struct CodexProxyHandle {
-    port: u16,
-    token: String,
+    socket_path: PathBuf,
     bypass: Arc<AtomicBool>,
     container_url: String,
     container_token: String,
@@ -2433,8 +2455,7 @@ struct CodexProxyHandle {
 }
 
 pub(crate) struct CodexProxyEndpoint {
-    pub(crate) port: u16,
-    pub(crate) token: String,
+    pub(crate) socket_path: PathBuf,
 }
 
 /// Enables test-only paths in container-serve.  Detected via the
@@ -2469,6 +2490,7 @@ async fn read_container_server_port_async(
             i=$((i+1))
             sleep 0.1
         done
+        if [ ! -e /opt/rumpelpod/server-port ]; then exit 44; fi
         echo "timeout waiting for /opt/rumpelpod/server-port" >&2
         exit 1
     "#};
@@ -2486,6 +2508,9 @@ async fn read_container_server_port_async(
     )
     .await
     .context("waiting for server-port file in container")?;
+    if out.exit_code == 44 {
+        return Err(MissingServerPort.into());
+    }
     if out.exit_code != 0 {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(anyhow::anyhow!(
@@ -2797,10 +2822,13 @@ impl DaemonServer {
                 .as_ref()
                 .context("pod removed during connection repair")?;
             let serve_port = read_container_server_port(&executor, &backend_container)?;
-            let proxy = block_on(crate::exec_proxy::start_pod_http_proxy_in_container(
+            let proxy = block_on(crate::exec_proxy::start_pod_http_proxy(
                 executor.clone(),
                 backend_container.clone(),
                 serve_port,
+                &record.token,
+                Discovery::ProbeOnce,
+                record.protocol,
             ))?;
             let handles = if pod_connection.has_forwarded_ports() {
                 None
@@ -2899,8 +2927,9 @@ impl DaemonServer {
         &self,
         pod_connection: &Arc<PodConnection>,
         executor: &crate::executor::Executor,
-        pod_id: &crate::executor::PodId,
-        agent_container: Option<&str>,
+        backend_container: &str,
+        discovery: Discovery,
+        protocol: db::PodProtocol,
         host: &Host,
         token: &str,
         container_repo_path: &Path,
@@ -2910,37 +2939,25 @@ impl DaemonServer {
     ) -> Result<(PodEndpoint, bool)> {
         let mut route_changed = false;
         if !pod_connection.has_alive_pod_server()
-            || agent_container.is_some_and(|container| {
-                pod_connection.pod_server_targets_different_container(container)
-            })
+            || pod_connection.pod_server_targets_different_container(backend_container)
         {
             pod_connection.remove_pod_server();
             route_changed = true;
         }
 
-        let backend_container = agent_container.unwrap_or(pod_id.as_str());
-        let start_proxy = || async {
+        let start_proxy = |discovery| async move {
             let serve_port = read_container_server_port_async(executor, backend_container)
                 .await
                 .context("reading server-port file for existing pod")?;
-            let proxy = match agent_container {
-                Some(container) => {
-                    (crate::exec_proxy::start_pod_http_proxy_in_container(
-                        executor.clone(),
-                        container.to_string(),
-                        serve_port,
-                    ))
-                    .await
-                }
-                None => {
-                    (crate::exec_proxy::start_pod_http_proxy(
-                        executor.clone(),
-                        pod_id.clone(),
-                        serve_port,
-                    ))
-                    .await
-                }
-            }
+            let proxy = crate::exec_proxy::start_pod_http_proxy(
+                executor.clone(),
+                backend_container.to_owned(),
+                serve_port,
+                token,
+                discovery,
+                protocol,
+            )
+            .await
             .context("starting exec proxy for existing pod")?;
             pod_connection.set_pod_server(host.clone(), token.to_string(), proxy)
         };
@@ -2949,9 +2966,9 @@ impl DaemonServer {
             Some(endpoint) => endpoint,
             None => {
                 route_changed = true;
-                match start_proxy().await {
+                match start_proxy(discovery).await {
                     Ok(endpoint) => endpoint,
-                    Err(proxy_error) if repair_server => {
+                    Err(proxy_error) if repair_server && can_restart_server(&proxy_error) => {
                         log::debug!(
                             "starting exec proxy for existing pod failed before server repair: {proxy_error:#}"
                         );
@@ -2965,7 +2982,7 @@ impl DaemonServer {
                             None,
                         )
                         .await?;
-                        start_proxy().await?
+                        start_proxy(Discovery::WaitForStartup).await?
                     }
                     Err(proxy_error) => return Err(proxy_error),
                 }
@@ -2974,6 +2991,9 @@ impl DaemonServer {
 
         if repair_server {
             if let Err(e) = pod_connection.probe_async().await {
+                if !can_restart_server(&e) {
+                    return Err(e);
+                }
                 log::debug!("existing pod server route failed its probe: {e:#}");
                 pod_connection.remove_pod_server();
                 start_container_server_async(
@@ -2986,7 +3006,7 @@ impl DaemonServer {
                     None,
                 )
                 .await?;
-                endpoint = start_proxy().await?;
+                endpoint = start_proxy(Discovery::WaitForStartup).await?;
                 route_changed = true;
             }
         }
@@ -3363,8 +3383,9 @@ impl DaemonServer {
             .ensure_pod_server_route(
                 &pod_connection,
                 executor,
-                pod_id,
-                None,
+                pod_id.as_str(),
+                Discovery::ProbeOnce,
+                record.protocol,
                 docker_host,
                 &token,
                 container_repo_path,
@@ -3545,8 +3566,13 @@ impl DaemonServer {
             .ensure_pod_server_route(
                 &pod_connection,
                 executor,
-                &record.pod_id()?,
-                Some(agent_container),
+                agent_container,
+                if was_stopped || server_missing {
+                    Discovery::WaitForStartup
+                } else {
+                    Discovery::ProbeOnce
+                },
+                record.protocol,
                 docker_host,
                 &token,
                 container_repo_path,
@@ -3804,8 +3830,11 @@ impl DaemonServer {
             .map_err(|e| mark_error(e.context("reading server-port file from new k8s pod")))?;
         let proxy = (crate::exec_proxy::start_pod_http_proxy(
             executor.clone(),
-            exec_pod_id.clone(),
+            exec_pod_id.as_str().to_owned(),
             serve_port,
+            &token,
+            Discovery::WaitForStartup,
+            db::PodProtocol::MultiClient,
         ))
         .await
         .map_err(|e| mark_error(e.context("starting exec proxy for container-serve")))?;
@@ -4834,10 +4863,13 @@ impl DaemonServer {
             let serve_port = read_container_server_port_async(&executor, backend_container)
                 .await
                 .context("reading server-port file for new container")?;
-            let proxy = (crate::exec_proxy::start_pod_http_proxy_in_container(
+            let proxy = (crate::exec_proxy::start_pod_http_proxy(
                 executor.clone(),
                 backend_container.to_string(),
                 serve_port,
+                &token,
+                Discovery::WaitForStartup,
+                db::PodProtocol::MultiClient,
             ))
             .await
             .context("starting exec proxy for container-serve")?;
@@ -5097,7 +5129,7 @@ impl DaemonServer {
         gateway::install_host_hooks(&repo_path)?;
         let capabilities = crate::pod_metadata::ClientCapabilities::capture(&repo_path)?;
         source_pod
-            .git_push_async(&capabilities)
+            .git_push_async(Some(&capabilities))
             .await
             .context("git push on source pod")?;
 
@@ -5283,6 +5315,10 @@ impl DaemonServer {
         self.validate_pod_scope(&record, &repo_path, params.client_context.host.clone())?;
         let record = self.resolve_legacy_record(&record).await?;
         let host: Host = serde_json::from_str(&record.host)?;
+        let host = host.resolve_docker_engine()?;
+        self.configure_pod_connection_ssh_agent_async(&pod_name, &repo_path, &host, &record.token)
+            .await
+            .context("configuring SSH agent before pod recreation")?;
         let executor = self.host_executor_async(&host).await?;
         if record.protocol == db::PodProtocol::Legacy && !record.compose_config.is_empty() {
             executor.check_legacy_compose_volumes(record.pod_id()?.as_str()).await
@@ -5293,20 +5329,58 @@ impl DaemonServer {
             agents: Vec::new(),
         };
         let copied_configs = copied_agent_configs(&self.db.lock().unwrap(), record.id)?;
-        if !record.container_id.is_empty()
-            && executor.status_async(&record.container_id).await? == PodStatus::Running
-        {
-            self.connect_pod_impl_async(ConnectPodRequest {
-                pod_name: pod_name.0.clone(),
-                repo_path: repo_path.clone(),
-                client_context: params.client_context.clone(),
-            })
+        let status = if record.container_id.is_empty() {
+            PodStatus::Gone
+        } else {
+            executor.status_async(&record.container_id).await?
+        };
+        match status {
+            PodStatus::Stopped => {
+                let env = deserialize_local_env(&record.local_env)?;
+                match self
+                    .reconnect_pod_async(
+                        &pod_name,
+                        &repo_path,
+                        &host,
+                        &record.devcontainer()?,
+                        &env,
+                        &record,
+                        ReconnectOptions {
+                            repair_pod_server: false,
+                            start_stopped: true,
+                        },
+                    )
+                    .await
+                {
+                    ReconnectPodResult::Connected(_) => {}
+                    ReconnectPodResult::Gone(error) | ReconnectPodResult::Unavailable(error) => {
+                        return Err(error.context("starting source pod for recreation"))
+                    }
+                }
+            }
+            PodStatus::Running | PodStatus::Gone => {}
+            PodStatus::Starting
+            | PodStatus::Disconnected
+            | PodStatus::Stopping
+            | PodStatus::Deleting
+            | PodStatus::Broken => {
+                return Err(anyhow::anyhow!(
+                    "source pod cannot be snapshotted in state {status:?}"
+                ))
+            }
+        }
+        if status != PodStatus::Gone {
+            let port = read_container_server_port_async(&executor, &record.container_id).await?;
+            let proxy = crate::exec_proxy::start_pod_http_proxy(
+                executor.clone(),
+                record.container_id.clone(),
+                port,
+                &record.token,
+                Discovery::ProbeOnce,
+                record.protocol,
+            )
             .await?;
-            let endpoint = self
-                .connections
-                .pod_endpoint(&repo_path, &pod_name.0)
-                .context("running pod has no connection")?;
-            let pod = PodClient::new_async(&endpoint.url, &record.token).await?;
+            let pod = PodClient::new_async(&proxy.url, &record.token).await?;
             let patch = pod.git_patch_get_async().await?;
             snapshot.patch = (!patch.is_empty()).then_some(patch);
             for &agent in AGENT_NAMES {
@@ -5407,11 +5481,6 @@ impl DaemonServer {
         }
     }
 
-    /// Idempotently bind a per-pod loopback TCP listener that
-    /// proxies WebSocket traffic to the pod server's /codex endpoint.
-    /// Returns the listener port and local capability token.  The codex
-    /// TUI process gets the token in its environment and dials the port
-    /// via `--remote ws://127.0.0.1:{port}`.
     pub(crate) fn ensure_codex_proxy(
         &self,
         repo_path: &Path,
@@ -5424,7 +5493,7 @@ impl DaemonServer {
             .connections
             .pod(repo_path, pod_name)
             .with_context(|| format!("no pod connection for pod '{pod_name}'"))?;
-        connection.ensure_codex_proxy(container_url, container_token, bypass)
+        connection.ensure_codex_proxy(container_url, container_token, bypass, &self.socket_dir)
     }
 
     fn delete_pod_impl(
@@ -5601,8 +5670,13 @@ impl DaemonServer {
                 format!("creating sync client for pod '{name}'")
             })?;
             gateway::install_host_hooks(repo_path)?;
-            let capabilities = crate::pod_metadata::ClientCapabilities::capture(repo_path)?;
-            client.git_push(&capabilities).with_context(|| {
+            let capabilities = match pod.protocol {
+                db::PodProtocol::Legacy => None,
+                db::PodProtocol::MultiClient => {
+                    Some(crate::pod_metadata::ClientCapabilities::capture(repo_path)?)
+                }
+            };
+            block_on(client.git_push_async(capabilities.as_ref())).with_context(|| {
                 let name = &pod.name;
                 format!("syncing refs from pod '{name}'")
             })?;
@@ -5673,11 +5747,6 @@ impl DaemonServer {
         }));
         Ok(connection)
     }
-}
-
-pub(crate) fn generate_codex_proxy_token() -> String {
-    let bytes: [u8; 32] = rand::random();
-    hex::encode(bytes)
 }
 
 impl Daemon for DaemonServer {
@@ -6643,13 +6712,28 @@ impl Daemon for DaemonServer {
 }
 
 pub fn run_daemon() -> Result<()> {
+    let mut listenfd = ListenFd::from_env();
+    let inherited = listenfd
+        .take_unix_listener(0)
+        .context("taking inherited daemon listener")?;
+    let socket = match &inherited {
+        Some(listener) => listener
+            .local_addr()?
+            .as_pathname()
+            .context("inherited daemon listener has no filesystem path")?
+            .to_path_buf(),
+        None => socket_path()?,
+    };
+    let socket = std::path::absolute(socket)?;
+    fs::create_dir_all(socket.parent().context("daemon socket has no parent")?)?;
+    // Lock first so a second daemon cannot unlink the live control socket.
+    let socket_dir = socket_dir::DaemonSocketDir::acquire(&socket)?;
+    let _guard = crate::async_runtime::RUNTIME.enter();
+
     // Initialize database
     let db_path = db::db_path()?;
     let db_conn = db::open_db(&db_path)?;
     let db = Arc::new(Mutex::new(db_conn));
-
-    // Enter the runtime context so UnixListener::bind can register with the reactor
-    let _guard = crate::async_runtime::RUNTIME.enter();
 
     // Create shared state for the git HTTP server.  The server
     // validates tokens by querying the database directly.
@@ -6692,24 +6776,10 @@ pub fn run_daemon() -> Result<()> {
         }
     }
 
-    let mut listenfd = ListenFd::from_env();
-    let listener = if let Some(listener) = listenfd
-        .take_unix_listener(0)
-        .context("failed to take inherited unix listener")?
-    {
+    let listener = if let Some(listener) = inherited {
         listener.set_nonblocking(true)?;
         UnixListener::from_std(listener)?
     } else {
-        let socket = socket_path()?;
-
-        // The fallback socket dir (/tmp/rumpelpod-<uid>/) may not exist yet
-        if let Some(parent) = socket.parent() {
-            std::fs::create_dir_all(parent).with_context(|| {
-                let parent = parent.display();
-                format!("failed to create {parent}")
-            })?;
-        }
-
         // Remove stale socket file if it exists
         if socket.exists() {
             std::fs::remove_file(&socket)?;
@@ -6729,6 +6799,7 @@ pub fn run_daemon() -> Result<()> {
         localhost_server_port: localhost_server.port,
         connections,
         pty_sessions: crate::pty_session::PtySessions::new(),
+        socket_dir: socket_dir.clone(),
         container_ids: Mutex::new(ContainerIdCache::default()),
         events_tx,
         lifecycle_locks: PodLifecycleLocks::default(),
