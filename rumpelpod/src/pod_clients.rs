@@ -15,7 +15,7 @@ use crate::pod::types::RegisterClientRequest;
 
 pub const WORKSPACE_FILE: &str = "/opt/rumpelpod/workspace.json";
 
-const PROTOCOL_FILE: &str = "/opt/rumpelpod/tunnel-protocol";
+const PROTOCOL_FILE: &str = "/opt/rumpelpod/pod-protocol";
 
 pub(crate) fn tunnel_protocol() -> Result<PodProtocol> {
     match fs::read_to_string(PROTOCOL_FILE)?.as_str() {
