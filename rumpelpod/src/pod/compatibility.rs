@@ -3,6 +3,8 @@
 
 //! Discovery is shared by all pod API versions and must work before setup completes.
 
+use std::time::Duration;
+
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
@@ -32,16 +34,34 @@ impl Compatibility {
 #[error("{0}")]
 pub(crate) struct Incompatible(pub String);
 
-pub(crate) async fn negotiated_url(base: &str, token: &str) -> Result<String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Discovery {
+    ProbeOnce,
+    WaitForStartup,
+}
+
+pub(crate) async fn negotiated_url(
+    base: &str,
+    token: &str,
+    discovery: Discovery,
+) -> Result<String> {
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
-    let response = client
-        .get(format!("{base}/compat"))
-        .bearer_auth(token)
-        .send()
-        .await?;
+    let url = format!("{base}/compat");
+    let mut delay = Duration::from_millis(100);
+    // A stopped container keeps its port file. A detached server may still be
+    // binding that port when the first request goes through the exec proxy.
+    let response = loop {
+        match client.get(&url).bearer_auth(token).send().await {
+            Err(error) if discovery == Discovery::WaitForStartup && error.is_request() => {
+                tokio::time::sleep(crate::jitter(delay)).await;
+                delay = (delay * 2).min(Duration::from_secs(2));
+            }
+            result => break result?,
+        }
+    };
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(base.to_owned());
     }

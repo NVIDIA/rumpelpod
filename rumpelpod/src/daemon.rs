@@ -47,6 +47,7 @@ use protocol::{
     PreparedPodConnection,
 };
 
+use crate::pod::compatibility::Discovery;
 use crate::pod::types::{ClaudeState, CodexState, GitSetupParams};
 use crate::pod::PodClient;
 use crate::RetryPolicy;
@@ -2807,11 +2808,12 @@ impl DaemonServer {
                 .as_ref()
                 .context("pod removed during connection repair")?;
             let serve_port = read_container_server_port(&executor, &backend_container)?;
-            let proxy = block_on(crate::exec_proxy::start_pod_http_proxy_in_container(
+            let proxy = block_on(crate::exec_proxy::start_pod_http_proxy(
                 executor.clone(),
                 backend_container.clone(),
                 serve_port,
                 &record.token,
+                Discovery::ProbeOnce,
             ))?;
             let handles = if pod_connection.has_forwarded_ports() {
                 None
@@ -2902,8 +2904,8 @@ impl DaemonServer {
         &self,
         pod_connection: &Arc<PodConnection>,
         executor: &crate::executor::Executor,
-        pod_id: &crate::executor::PodId,
-        agent_container: Option<&str>,
+        backend_container: &str,
+        discovery: Discovery,
         host: &Host,
         token: &str,
         container_repo_path: &Path,
@@ -2913,39 +2915,24 @@ impl DaemonServer {
     ) -> Result<(PodEndpoint, bool)> {
         let mut route_changed = false;
         if !pod_connection.has_alive_pod_server()
-            || agent_container.is_some_and(|container| {
-                pod_connection.pod_server_targets_different_container(container)
-            })
+            || pod_connection.pod_server_targets_different_container(backend_container)
         {
             pod_connection.remove_pod_server();
             route_changed = true;
         }
 
-        let backend_container = agent_container.unwrap_or(pod_id.as_str());
-        let start_proxy = || async {
+        let start_proxy = |discovery| async move {
             let serve_port = read_container_server_port_async(executor, backend_container)
                 .await
                 .context("reading server-port file for existing pod")?;
-            let proxy = match agent_container {
-                Some(container) => {
-                    (crate::exec_proxy::start_pod_http_proxy_in_container(
-                        executor.clone(),
-                        container.to_string(),
-                        serve_port,
-                        token,
-                    ))
-                    .await
-                }
-                None => {
-                    (crate::exec_proxy::start_pod_http_proxy(
-                        executor.clone(),
-                        pod_id.clone(),
-                        serve_port,
-                        token,
-                    ))
-                    .await
-                }
-            }
+            let proxy = crate::exec_proxy::start_pod_http_proxy(
+                executor.clone(),
+                backend_container.to_owned(),
+                serve_port,
+                token,
+                discovery,
+            )
+            .await
             .context("starting exec proxy for existing pod")?;
             pod_connection.set_pod_server(host.clone(), token.to_string(), proxy)
         };
@@ -2954,7 +2941,7 @@ impl DaemonServer {
             Some(endpoint) => endpoint,
             None => {
                 route_changed = true;
-                match start_proxy().await {
+                match start_proxy(discovery).await {
                     Ok(endpoint) => endpoint,
                     Err(proxy_error) if repair_server && can_restart_server(&proxy_error) => {
                         log::debug!(
@@ -2970,7 +2957,7 @@ impl DaemonServer {
                             None,
                         )
                         .await?;
-                        start_proxy().await?
+                        start_proxy(Discovery::WaitForStartup).await?
                     }
                     Err(proxy_error) => return Err(proxy_error),
                 }
@@ -2994,7 +2981,7 @@ impl DaemonServer {
                     None,
                 )
                 .await?;
-                endpoint = start_proxy().await?;
+                endpoint = start_proxy(Discovery::WaitForStartup).await?;
                 route_changed = true;
             }
         }
@@ -3371,8 +3358,8 @@ impl DaemonServer {
             .ensure_pod_server_route(
                 &pod_connection,
                 executor,
-                pod_id,
-                None,
+                pod_id.as_str(),
+                Discovery::ProbeOnce,
                 docker_host,
                 &token,
                 container_repo_path,
@@ -3544,8 +3531,12 @@ impl DaemonServer {
             .ensure_pod_server_route(
                 &pod_connection,
                 executor,
-                &crate::executor::pod_id_for(pod_name, repo_path),
-                Some(agent_container),
+                agent_container,
+                if was_stopped {
+                    Discovery::WaitForStartup
+                } else {
+                    Discovery::ProbeOnce
+                },
                 docker_host,
                 &token,
                 container_repo_path,
@@ -3765,9 +3756,10 @@ impl DaemonServer {
             .map_err(|e| mark_error(e.context("reading server-port file from new k8s pod")))?;
         let proxy = (crate::exec_proxy::start_pod_http_proxy(
             executor.clone(),
-            exec_pod_id.clone(),
+            exec_pod_id.as_str().to_owned(),
             serve_port,
             &token,
+            Discovery::WaitForStartup,
         ))
         .await
         .map_err(|e| mark_error(e.context("starting exec proxy for container-serve")))?;
@@ -4710,11 +4702,12 @@ impl DaemonServer {
             let serve_port = read_container_server_port_async(&executor, backend_container)
                 .await
                 .context("reading server-port file for new container")?;
-            let proxy = (crate::exec_proxy::start_pod_http_proxy_in_container(
+            let proxy = (crate::exec_proxy::start_pod_http_proxy(
                 executor.clone(),
                 backend_container.to_string(),
                 serve_port,
                 &token,
+                Discovery::WaitForStartup,
             ))
             .await
             .context("starting exec proxy for container-serve")?;
@@ -5205,11 +5198,12 @@ impl DaemonServer {
                 PodStatus::Running | PodStatus::Stopped => {
                     let serve_port =
                         read_container_server_port_async(&executor, &container).await?;
-                    let proxy = crate::exec_proxy::start_pod_http_proxy_in_container(
+                    let proxy = crate::exec_proxy::start_pod_http_proxy(
                         executor.clone(),
                         container,
                         serve_port,
                         existing_token,
+                        Discovery::ProbeOnce,
                     )
                     .await?;
                     let pod =

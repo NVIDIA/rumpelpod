@@ -16,7 +16,8 @@ use anyhow::{Context, Result};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use crate::executor::{Executor, PodId};
+use crate::executor::Executor;
+use crate::pod::compatibility::Discovery;
 
 #[derive(Clone, Copy)]
 enum ConnectionKind {
@@ -63,19 +64,10 @@ pub struct PodHttpProxy {
 
 pub async fn start_pod_http_proxy(
     executor: Executor,
-    pod_id: PodId,
-    container_port: u16,
-    token: &str,
-) -> Result<PodHttpProxy> {
-    start_pod_http_proxy_in_container(executor, pod_id.as_str().to_string(), container_port, token)
-        .await
-}
-
-pub async fn start_pod_http_proxy_in_container(
-    executor: Executor,
     container: String,
     container_port: u16,
     token: &str,
+    discovery: Discovery,
 ) -> Result<PodHttpProxy> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -90,7 +82,7 @@ pub async fn start_pod_http_proxy_in_container(
     let base = format!("http://127.0.0.1:{}", handle.port);
     let url = crate::control::bounded(
         "pod API negotiation",
-        crate::pod::compatibility::negotiated_url(&base, token),
+        crate::pod::compatibility::negotiated_url(&base, token, discovery),
     )
     .await?;
     Ok(PodHttpProxy { handle, url })

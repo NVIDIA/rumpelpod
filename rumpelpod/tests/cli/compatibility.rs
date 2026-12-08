@@ -11,7 +11,7 @@ use rumpelpod::CommandExt;
 use rumpelpod_release_fixtures::releases;
 
 use crate::common::{pod_command, write_test_devcontainer, TestDaemon, TestHome, TestRepo};
-use crate::executor::ExecutorResources;
+use crate::executor::{executor_supports_stop, ExecutorResources};
 
 pub(super) fn legacy_fixture(contract: &str) -> PathBuf {
     releases()
@@ -164,6 +164,66 @@ fn released_host_operates_current_pod_server() {
             .success()
             .unwrap();
     }
+}
+
+#[test]
+fn enter_waits_for_discovery_when_a_stopped_pod_restarts() {
+    if !executor_supports_stop() {
+        return;
+    }
+    let repo = TestRepo::new();
+    let home = TestHome::new();
+    let executor = ExecutorResources::setup(&home);
+    fs::write(repo.path().join(".rumpelpod.json"), &executor.json).unwrap();
+    write_test_devcontainer(&repo, "", "");
+    let daemon = TestDaemon::start(&home);
+    // Keep the old port file visible until a proxy actually tries the closed port.
+    pod_command(&repo, &daemon)
+        .args([
+            "enter",
+            "--create",
+            "test",
+            "--",
+            "sh",
+            "-ec",
+            indoc! {r#"
+            cd /opt/rumpelpod/bin
+            mv rumpel rumpel-real
+            cat > rumpel <<'WRAPPER'
+            #!/bin/sh
+            real=/opt/rumpelpod/bin/rumpel-real
+            if [ "$1" = container-serve ]; then
+                for i in $(seq 1 200); do
+                    [ ! -e /tmp/closed-server-port ] || break
+                    sleep 0.05
+                done
+            elif [ "$1" = tcp-proxy ] && [ "$3" = "$(cat /opt/rumpelpod/server-port)" ]; then
+                "$real" "$@" && exit 0
+                touch /tmp/closed-server-port
+                exit 1
+            fi
+            exec "$real" "$@"
+            WRAPPER
+            chmod +x rumpel
+        "#},
+        ])
+        .success()
+        .unwrap();
+    pod_command(&repo, &daemon)
+        .args(["stop", "--wait", "test"])
+        .success()
+        .unwrap();
+    pod_command(&repo, &daemon)
+        .args([
+            "enter",
+            "test",
+            "--",
+            "test",
+            "-e",
+            "/tmp/closed-server-port",
+        ])
+        .success()
+        .expect("re-enter the same pod after its server binds the port");
 }
 
 #[test]
