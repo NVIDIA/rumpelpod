@@ -81,10 +81,10 @@ pub(crate) async fn bounded<T>(
                     .try_with(Operation::describe)
                     .unwrap_or_else(|_| name.to_string());
                 log::warn!(
-                    "{operation}: timed out after {deadline:?}; cancelled local control work"
+                    "{operation}: timed out after {deadline:?}. Cancelled local control work."
                 );
                 Err(anyhow::anyhow!(
-                    "{name} timed out after {deadline:?}; check the host connection and retry"
+                    "{name} timed out after {deadline:?}. Check the host connection and retry."
                 ))
             }
         }

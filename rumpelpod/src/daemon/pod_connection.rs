@@ -190,7 +190,7 @@ pub struct PodEndpoint {
 }
 
 struct PodConnectionResources {
-    pod_server: Option<crate::exec_proxy::ExecProxyHandle>,
+    pod_server: Option<crate::exec_proxy::PodHttpProxy>,
     git_tunnel: Option<crate::tunnel::TunnelHandle>,
     supervise_git_tunnel: bool,
     validate_pod_before_git_tunnel_repair: bool,
@@ -476,15 +476,15 @@ impl PodConnection {
     pub fn exec_endpoint(&self) -> Option<(PodEndpoint, String)> {
         let resources = self.resources.lock().unwrap();
         let handle = resources.pod_server.as_ref()?;
-        if !handle.is_alive() {
+        if !handle.handle.is_alive() {
             return None;
         }
         Some((
             PodEndpoint {
-                url: format!("http://127.0.0.1:{}", handle.port),
+                url: handle.url.clone(),
                 token: self.token.lock().unwrap().clone(),
             },
-            handle.target_container().to_string(),
+            handle.handle.target_container().to_string(),
         ))
     }
 
@@ -509,7 +509,7 @@ impl PodConnection {
             .unwrap()
             .pod_server
             .as_ref()
-            .is_some_and(|h| h.is_alive())
+            .is_some_and(|h| h.handle.is_alive())
     }
 
     pub fn pod_server_targets_different_container(&self, container: &str) -> bool {
@@ -518,7 +518,7 @@ impl PodConnection {
             .unwrap()
             .pod_server
             .as_ref()
-            .is_some_and(|handle| handle.target_container() != container)
+            .is_some_and(|handle| handle.handle.target_container() != container)
     }
 
     pub fn remove_pod_server(&self) {
@@ -530,13 +530,13 @@ impl PodConnection {
         &self,
         host: Host,
         token: String,
-        handle: crate::exec_proxy::ExecProxyHandle,
+        handle: crate::exec_proxy::PodHttpProxy,
     ) -> Result<PodEndpoint> {
         self.update_host_and_token(host, token);
         if self.resources.lock().unwrap().pod_server.is_some() {
             self.stop_event_loop();
         }
-        let url = format!("http://127.0.0.1:{}", handle.port);
+        let url = handle.url.clone();
         self.resources.lock().unwrap().pod_server = Some(handle);
         Ok(PodEndpoint {
             url,
@@ -566,7 +566,7 @@ impl PodConnection {
 
     pub(super) fn install_repaired_routes(
         &self,
-        proxy: crate::exec_proxy::ExecProxyHandle,
+        proxy: crate::exec_proxy::PodHttpProxy,
         ports: Option<Vec<crate::exec_proxy::ExecProxyHandle>>,
         epoch: u64,
     ) -> bool {
@@ -576,7 +576,7 @@ impl PodConnection {
             || resources
                 .pod_server
                 .as_ref()
-                .is_some_and(|proxy| proxy.is_alive())
+                .is_some_and(|proxy| proxy.handle.is_alive())
         {
             return false;
         }
@@ -687,7 +687,7 @@ impl PodConnection {
                 && resources
                     .pod_server
                     .as_ref()
-                    .is_some_and(|handle| handle.is_alive())
+                    .is_some_and(|handle| handle.handle.is_alive())
                 && self.has_event_loop())
         {
             return false;
@@ -947,7 +947,7 @@ impl PodConnection {
         self.set_status(PodConnectionStatus::HostDisconnected);
         let mut resources = self.resources.lock().unwrap();
         if let Some(proxy) = &resources.pod_server {
-            proxy.reset_connections();
+            proxy.handle.reset_connections();
         }
         if resources.supervise_git_tunnel {
             resources.git_tunnel = None;

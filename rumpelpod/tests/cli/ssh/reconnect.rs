@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use indoc::formatdoc;
+use rumpelpod::daemon::protocol::{BUILD_HEADER, BUILD_ID};
 
 use super::{write_ssh_config, SshRemoteHost};
 use crate::codex::common::{setup_controlled_home, CodexSession};
@@ -1024,6 +1025,8 @@ fn mux_stalled_inspection_releases_lifecycle_lock_after_recovery() {
                     "Content-Type: application/json",
                     "--data-binary",
                     &body,
+                    "-H",
+                    &format!("{BUILD_HEADER}: {BUILD_ID}"),
                     "http://localhost/pod",
                 ]);
             command

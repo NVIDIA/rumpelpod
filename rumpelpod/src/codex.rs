@@ -666,7 +666,7 @@ fn build_pod_ws_request(
     ws_url
         .set_scheme(scheme)
         .expect("ws/wss are always valid schemes");
-    ws_url.set_path("/codex");
+    ws_url.set_path(&format!("{}/codex", ws_url.path().trim_end_matches('/')));
     ws_url
         .query_pairs_mut()
         .append_pair("bypass", if bypass { "true" } else { "false" });

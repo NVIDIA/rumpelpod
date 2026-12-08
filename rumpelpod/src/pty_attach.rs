@@ -21,11 +21,13 @@ use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UnixStream};
 use tokio::signal::unix::{signal, SignalKind};
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{self, http::StatusCode, Message};
 use tokio_tungstenite::WebSocketStream;
 use url::Url;
 
-use crate::daemon::protocol::{ClientContext, DaemonClient};
+use crate::daemon::protocol::{
+    ClientContext, DaemonBuildMismatch, DaemonClient, BUILD_HEADER, BUILD_ID,
+};
 use crate::daemon::reconnect::ReconnectEvent;
 use crate::pty_session::PtyControl;
 
@@ -329,7 +331,7 @@ fn build_ws_request(
             ws_url
                 .set_scheme(scheme)
                 .expect("ws/wss are always valid schemes");
-            ws_url.set_path(path);
+            ws_url.set_path(&format!("{}{path}", ws_url.path().trim_end_matches('/')));
 
             let host = match ws_url.port() {
                 Some(port) => format!("{}:{port}", ws_url.host_str().unwrap_or("localhost")),
@@ -340,7 +342,11 @@ fn build_ws_request(
         PtyTransport::Unix { .. } => (format!("ws://localhost{path}"), "localhost".to_string()),
     };
 
-    tokio_tungstenite::tungstenite::http::Request::builder()
+    let mut request = tungstenite::http::Request::builder();
+    if matches!(transport, PtyTransport::Unix { .. }) {
+        request = request.header(BUILD_HEADER, BUILD_ID);
+    }
+    request
         .uri(uri)
         .header("Host", &host)
         .header("Authorization", format!("Bearer {token}"))
@@ -397,9 +403,15 @@ async fn connect_ws(
     let (mut ws, _response) = tokio::time::timeout(Duration::from_secs(10), async {
         let stream = open_transport(transport).await?;
         let request = build_ws_request(transport, path, token)?;
-        tokio_tungstenite::client_async(request, stream)
-            .await
-            .context("WebSocket handshake failed")
+        match tokio_tungstenite::client_async(request, stream).await {
+            Err(tungstenite::Error::Http(response))
+                if matches!(transport, PtyTransport::Unix { .. })
+                    && response.status() == StatusCode::UPGRADE_REQUIRED =>
+            {
+                Err(DaemonBuildMismatch.into())
+            }
+            result => result.context("WebSocket handshake failed"),
+        }
     })
     .await
     .context("timed out connecting to PTY session")??;
@@ -485,6 +497,7 @@ async fn attach_async(
                     eprintln!("[pod stopped]");
                     return Ok(AttachOutcome::SessionEnded);
                 }
+                Err(e) if e.is::<DaemonBuildMismatch>() => return Err(e),
                 Err(e) => {
                     eprintln!("[daemon reconnect failed: {e:#}, retrying directly]");
                     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -497,6 +510,7 @@ async fn attach_async(
 
         let ws = match connect_ws(transport, path, token, &params, false).await {
             Ok(ws) => ws,
+            Err(error) if error.is::<DaemonBuildMismatch>() => return Err(error),
             Err(_) => continue,
         };
 
@@ -536,7 +550,7 @@ async fn wait_for_pod_reconnect(config: &ReconnectConfig) -> Result<ReconnectOut
 
     let (tx, mut rx) = tokio::sync::mpsc::channel::<ReconnectEvent>(16);
 
-    tokio::task::spawn_blocking(move || -> Result<()> {
+    let subscription = tokio::task::spawn_blocking(move || -> Result<()> {
         let client = DaemonClient::new_unix(&daemon_socket);
         for event in client.pod_reconnect_events(&repo_path, &pod_name)? {
             let event = event?;
@@ -571,6 +585,9 @@ async fn wait_for_pod_reconnect(config: &ReconnectConfig) -> Result<ReconnectOut
         }
     }
 
+    subscription
+        .await
+        .context("joining daemon reconnect subscription")??;
     Err(anyhow::anyhow!(
         "reconnect stream ended without connected event"
     ))

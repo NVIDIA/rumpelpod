@@ -18,8 +18,9 @@ use std::time::Duration;
 
 use anyhow::Result;
 use axum::body::Body;
-use axum::extract::State;
-use axum::http::StatusCode;
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::serve::Listener;
@@ -676,6 +677,19 @@ pub trait Daemon: Send + Sync + 'static {
     fn notify_pod_review_changed(&self, repo_path: &Path, pod_name: &str) -> Result<()>;
 }
 
+pub const BUILD_HEADER: &str = "x-rumpel-build";
+pub const BUILD_ID: &str = env!("RUMPELPOD_BUILD_ID");
+
+#[derive(Debug, thiserror::Error)]
+#[error("The local CLI and daemon builds differ. Run `rumpel system-install` to replace the system daemon with this version.")]
+pub(crate) struct DaemonBuildMismatch;
+
+pub(crate) fn local_rpc_headers() -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(BUILD_HEADER, HeaderValue::from_static(BUILD_ID));
+    headers
+}
+
 pub struct DaemonClient {
     client: reqwest::blocking::Client,
     /// Base URL for HTTP requests. For Unix sockets, use any valid URL
@@ -693,6 +707,7 @@ impl DaemonClient {
     pub fn new_unix_with_timeout(socket_path: &Path, timeout: Option<Duration>) -> Self {
         let client = reqwest::blocking::Client::builder()
             .unix_socket(socket_path)
+            .default_headers(local_rpc_headers())
             .timeout(timeout)
             .build()
             .expect("failed to build reqwest client");
@@ -844,18 +859,21 @@ impl LaunchProgress for ClientLaunchProgress {
     }
 }
 
+fn send_rpc(request: reqwest::blocking::RequestBuilder) -> Result<reqwest::blocking::Response> {
+    let response = request.send()?;
+    if response.status() == StatusCode::UPGRADE_REQUIRED {
+        return Err(DaemonBuildMismatch.into());
+    }
+    Ok(response)
+}
+
 impl Daemon for DaemonClient {
     type Progress = ClientLaunchProgress;
 
     fn launch_pod(&self, params: PodLaunchParams) -> Result<ClientLaunchProgress> {
         let url = self.url.join("/pod")?;
 
-        let response = self
-            .client
-            .put(url)
-            .json(&params)
-            .send()
-            .map_err(|e| anyhow::anyhow!("failed to send request: {e}"))?;
+        let response = send_rpc(self.client.put(url).json(&params))?;
 
         Ok(ClientLaunchProgress::new(response))
     }
@@ -863,12 +881,7 @@ impl Daemon for DaemonClient {
     fn recreate_pod(&self, params: PodLaunchParams) -> Result<ClientLaunchProgress> {
         let url = self.url.join("/pod/recreate")?;
 
-        let response = self
-            .client
-            .post(url)
-            .json(&params)
-            .send()
-            .map_err(|e| anyhow::anyhow!("failed to send request: {e}"))?;
+        let response = send_rpc(self.client.post(url).json(&params))?;
 
         Ok(ClientLaunchProgress::new(response))
     }
@@ -876,12 +889,7 @@ impl Daemon for DaemonClient {
     fn fork_pod(&self, request: ForkPodRequest) -> Result<ClientLaunchProgress> {
         let url = self.url.join("/pod/fork")?;
 
-        let response = self
-            .client
-            .post(url)
-            .json(&request)
-            .send()
-            .map_err(|e| anyhow::anyhow!("failed to send request: {e}"))?;
+        let response = send_rpc(self.client.post(url).json(&request))?;
 
         Ok(ClientLaunchProgress::new(response))
     }
@@ -895,12 +903,7 @@ impl Daemon for DaemonClient {
             wait,
         };
 
-        let response = self
-            .client
-            .post(url)
-            .json(&request)
-            .send()
-            .map_err(|e| anyhow::anyhow!("failed to send request: {e}"))?;
+        let response = send_rpc(self.client.post(url).json(&request))?;
 
         let _: StopPodResponse = read_sse_result(response, &description)?;
         Ok(())
@@ -922,12 +925,7 @@ impl Daemon for DaemonClient {
             forget,
         };
 
-        let response = self
-            .client
-            .delete(url)
-            .json(&request)
-            .send()
-            .map_err(|e| anyhow::anyhow!("failed to send request: {e}"))?;
+        let response = send_rpc(self.client.delete(url).json(&request))?;
 
         let _: DeletePodResponse = read_sse_result(response, &description)?;
         Ok(())
@@ -946,12 +944,7 @@ impl Daemon for DaemonClient {
             sync_refs,
         };
 
-        let response = self
-            .client
-            .get(url)
-            .json(&request)
-            .send()
-            .map_err(|e| anyhow::anyhow!("failed to send request: {e}"))?;
+        let response = send_rpc(self.client.get(url).json(&request))?;
 
         let body: ListPodsResponse = read_sse_result(response, "listing pods")?;
         Ok(body.pods)
@@ -970,12 +963,7 @@ impl Daemon for DaemonClient {
             paths,
         };
 
-        let response = self
-            .client
-            .post(url)
-            .json(&request)
-            .send()
-            .map_err(|e| anyhow::anyhow!("failed to send request: {e}"))?;
+        let response = send_rpc(self.client.post(url).json(&request))?;
 
         read_sse_result(response, "preparing review")
     }
@@ -983,11 +971,7 @@ impl Daemon for DaemonClient {
     fn delete_all_pods(&self) -> Result<u32> {
         let url = self.url.join("/pods/delete-all")?;
 
-        let response = self
-            .client
-            .post(url)
-            .send()
-            .map_err(|e| anyhow::anyhow!("failed to send request: {e}"))?;
+        let response = send_rpc(self.client.post(url))?;
 
         let body: DeleteAllPodsResponse = read_sse_result(response, "deleting all pods")?;
         Ok(body.deleted)
@@ -1000,12 +984,7 @@ impl Daemon for DaemonClient {
             repo_path,
         };
 
-        let response = self
-            .client
-            .get(url)
-            .json(&request)
-            .send()
-            .map_err(|e| anyhow::anyhow!("failed to send request: {e}"))?;
+        let response = send_rpc(self.client.get(url).json(&request))?;
 
         if response.status().is_success() {
             let body: ListPortsResponse = response
@@ -1024,12 +1003,7 @@ impl Daemon for DaemonClient {
     fn add_forwarded_port(&self, request: AddForwardedPortRequest) -> Result<PortInfo> {
         let url = self.url.join("/pod/ports")?;
 
-        let response = self
-            .client
-            .post(url)
-            .json(&request)
-            .send()
-            .map_err(|e| anyhow::anyhow!("failed to send request: {e}"))?;
+        let response = send_rpc(self.client.post(url).json(&request))?;
 
         if response.status().is_success() {
             response
@@ -1046,12 +1020,7 @@ impl Daemon for DaemonClient {
     fn connect_pod(&self, request: ConnectPodRequest) -> Result<()> {
         let url = self.url.join("/pod/connect")?;
 
-        let response = self
-            .client
-            .post(url)
-            .json(&request)
-            .send()
-            .map_err(|e| anyhow::anyhow!("failed to send request: {e}"))?;
+        let response = send_rpc(self.client.post(url).json(&request))?;
 
         let _: serde_json::Value = read_sse_result(response, "connecting to pod")?;
         Ok(())
@@ -1062,7 +1031,7 @@ impl Daemon for DaemonClient {
         request: ConnectPodRequest,
     ) -> Result<Option<PreparedPodConnection>> {
         let url = self.url.join("/pod/prepared-connection")?;
-        let response = self.client.post(url).json(&request).send()?;
+        let response = send_rpc(self.client.post(url).json(&request))?;
         if response.status().is_success() {
             Ok(response.json()?)
         } else {
@@ -1074,7 +1043,7 @@ impl Daemon for DaemonClient {
 
     fn claude_connection(&self, request: ConnectPodRequest) -> Result<Option<ClaudeConnection>> {
         let url = self.url.join("/pod/claude-connection")?;
-        let response = self.client.post(url).json(&request).send()?;
+        let response = send_rpc(self.client.post(url).json(&request))?;
         if response.status().is_success() {
             Ok(response.json()?)
         } else {
@@ -1086,12 +1055,7 @@ impl Daemon for DaemonClient {
     fn ensure_claude_config(&self, request: EnsureClaudeConfigRequest) -> Result<()> {
         let url = self.url.join("/pod/claude-config")?;
 
-        let response = self
-            .client
-            .put(url)
-            .json(&request)
-            .send()
-            .map_err(|e| anyhow::anyhow!("failed to send request: {e}"))?;
+        let response = send_rpc(self.client.put(url).json(&request))?;
 
         let _: serde_json::Value = read_sse_result(response, "configuring Claude Code")?;
         Ok(())
@@ -1100,12 +1064,7 @@ impl Daemon for DaemonClient {
     fn ensure_pi_config(&self, request: EnsurePiConfigRequest) -> Result<()> {
         let url = self.url.join("/pod/pi-config")?;
 
-        let response = self
-            .client
-            .put(url)
-            .json(&request)
-            .send()
-            .map_err(|e| anyhow::anyhow!("failed to send request: {e}"))?;
+        let response = send_rpc(self.client.put(url).json(&request))?;
 
         let _: serde_json::Value = read_sse_result(response, "configuring pi")?;
         Ok(())
@@ -1118,12 +1077,7 @@ impl Daemon for DaemonClient {
             repo_path,
         };
 
-        let response = self
-            .client
-            .post(url)
-            .json(&request)
-            .send()
-            .map_err(|e| anyhow::anyhow!("failed to send request: {e}"))?;
+        let response = send_rpc(self.client.post(url).json(&request))?;
 
         if response.status().is_success() {
             let body: EnsureSshAgentResponse = response
@@ -1150,12 +1104,7 @@ impl Daemon for DaemonClient {
             repo_path: repo_path.to_path_buf(),
             pod_name: pod_name.to_string(),
         };
-        let response = self
-            .client
-            .post(url)
-            .json(&request)
-            .send()
-            .map_err(|e| anyhow::anyhow!("failed to send request: {e}"))?;
+        let response = send_rpc(self.client.post(url).json(&request))?;
         if response.status().is_success() {
             return Ok(());
         }
@@ -1174,11 +1123,7 @@ impl DaemonClient {
     /// Subscribe to daemon-wide state invalidations.
     pub fn daemon_events(&self) -> Result<DaemonEventStream> {
         let url = self.url.join("/events")?;
-        let response = self
-            .client
-            .get(url)
-            .send()
-            .map_err(|e| anyhow::anyhow!("failed to send request: {e}"))?;
+        let response = send_rpc(self.client.get(url))?;
         if !response.status().is_success() {
             let status = response.status();
             let error: ErrorResponse = response.json().unwrap_or_else(|_| ErrorResponse {
@@ -1205,12 +1150,7 @@ impl DaemonClient {
             client_context: ClientContext::current(),
         };
 
-        let response = self
-            .client
-            .post(url)
-            .json(&request)
-            .send()
-            .map_err(|e| anyhow::anyhow!("failed to send request: {e}"))?;
+        let response = send_rpc(self.client.post(url).json(&request))?;
 
         if !response.status().is_success() {
             let status = response.status();
@@ -2049,6 +1989,21 @@ where
     unreachable!("Server shut down unexpectedly")
 }
 
+async fn require_matching_build(request: Request, next: Next) -> Response {
+    if request
+        .headers()
+        .get(BUILD_HEADER)
+        .is_some_and(|id| id == BUILD_ID)
+    {
+        return next.run(request).await;
+    }
+    (
+        StatusCode::UPGRADE_REQUIRED,
+        DaemonBuildMismatch.to_string(),
+    )
+        .into_response()
+}
+
 /// Serve the daemon until the shutdown signal completes.
 fn serve_daemon_until<D, L, F>(daemon: Arc<D>, listener: L, extra: Router<()>, shutdown: F)
 where
@@ -2094,7 +2049,9 @@ where
         )
         .with_state(daemon);
 
-    let app = app.merge(extra);
+    let app = app
+        .merge(extra)
+        .layer(middleware::from_fn(require_matching_build));
 
     block_on(async move {
         axum::serve(listener, app)

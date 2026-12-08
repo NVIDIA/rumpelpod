@@ -361,14 +361,7 @@ impl PodClient {
             .await
             .with_context(|| format!("sending request to {url}"))?;
 
-        if !response.status().is_success() {
-            let error: ErrorResponse = response.json().await.unwrap_or_else(|_| ErrorResponse {
-                error: "unknown error".to_string(),
-            });
-            let err = &error.error;
-            return Err(anyhow::anyhow!("GET /state: {err}"));
-        }
-
+        let response = response.error_for_status().context("reading pod state")?;
         response.json().await.context("parsing /state response")
     }
 

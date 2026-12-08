@@ -3,7 +3,6 @@
 
 //! Exercise the current host against a real pod binary from before native mode.
 
-use std::path::PathBuf;
 use std::time::Duration;
 
 use indoc::indoc;
@@ -11,28 +10,24 @@ use rumpelpod::CommandExt;
 
 use super::common::{setup_codex_test_repo, CodexSession};
 use crate::common::pod_command;
-use crate::executor::{executor_supports_stop, skip_test};
+use crate::executor::executor_supports_stop;
 
 #[test]
 fn codex_host_supports_previous_pod_daemon() {
-    // Supply a musl binary built from 239fe48 for the executor's architecture.
-    // Keeping the fixture external avoids building historical sources or
-    // downloading a release during ordinary offline test runs.
-    let Some(binary) = std::env::var_os("RUMPELPOD_TEST_OLD_RUMPEL") else {
-        skip_test();
-        return;
-    };
     if !executor_supports_stop() {
         return;
     }
-    let binary = PathBuf::from(binary)
-        .canonicalize()
-        .expect("locate previous pod binary");
     let (home, repo, _executor, daemon) = setup_codex_test_repo();
-    pod_command(&repo, &daemon)
-        .args(["enter", "--create", "test", "--", "true"])
+    let arch = pod_command(&repo, &daemon)
+        .args(["enter", "--create", "test", "--", "uname", "-m"])
         .success()
-        .expect("create a pod before installing its previous daemon");
+        .expect("read pod architecture");
+    let name = match std::str::from_utf8(&arch).unwrap().trim() {
+        "x86_64" => "rumpel-linux-amd64",
+        "aarch64" => "rumpel-linux-arm64",
+        other => panic!("unsupported pod architecture {other}"),
+    };
+    let binary = crate::compatibility::legacy_fixture("pre-native-codex").join(name);
     pod_command(&repo, &daemon)
         .arg("cp")
         .arg(&binary)
