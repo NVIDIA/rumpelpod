@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 use crate::async_command::AsyncCommandExt;
 use crate::config::{ContainerEngine, Host};
 use crate::devcontainer::{DevContainer, MountObject, MountType, StringOrArray};
+use crate::executor::PodId;
 use crate::image::{apply_docker_host, OutputLine};
 use crate::ssh_agent::ManagedSshAgent;
 
@@ -207,6 +208,35 @@ impl Model {
     }
 
     fn label_creation(&mut self, creation: &str) -> Result<()> {
+        // Compose omits its implicit default network from --no-normalize
+        // output. It still needs an identity for cleanup after partial creation.
+        let needs_default = self.value["services"]
+            .as_object()
+            .context("missing Compose services")?
+            .values()
+            .any(|service| {
+                service.get("network_mode").is_none()
+                    && service.get("networks").is_none_or(|networks| {
+                        networks
+                            .as_object()
+                            .is_some_and(|names| names.is_empty() || names.contains_key("default"))
+                            || networks.as_array().is_some_and(|names| {
+                                names.is_empty()
+                                    || names.iter().any(|name| name.as_str() == Some("default"))
+                            })
+                    })
+            });
+        if needs_default {
+            self.value
+                .as_object_mut()
+                .context("invalid Compose model")?
+                .entry("networks")
+                .or_insert_with(|| serde_json::json!({}))
+                .as_object_mut()
+                .context("invalid Compose networks")?
+                .entry("default")
+                .or_insert_with(|| serde_json::json!({}));
+        }
         // Named volumes can outlive a launch and be adopted by another pod.
         // Only resources with immutable backend IDs are safe to sweep later.
         for kind in ["services", "networks"] {
@@ -742,6 +772,11 @@ fn hash_json_value(hasher: &mut Sha256, value: &Value) {
     }
 }
 
+pub struct WorkspaceIdentity<'a> {
+    pub name: &'a PodId,
+    pub repo_name: &'a str,
+}
+
 pub struct Project {
     name: String,
     model: Model,
@@ -752,6 +787,25 @@ pub struct Project {
 }
 
 impl Project {
+    pub fn from_manifest(
+        manifest: &crate::pod_metadata::Manifest,
+        host: &Host,
+        docker_socket: Option<&Path>,
+    ) -> Result<Self> {
+        Ok(Self {
+            name: manifest.compose_project.clone(),
+            model: Model::parse(manifest.compose_config.clone())?,
+            override_yaml: manifest.compose_override.clone(),
+            host: host.clone(),
+            docker_socket: docker_socket.map(Path::to_path_buf),
+            client_env: HashMap::new(),
+        })
+    }
+
+    pub fn override_yaml(&self) -> &str {
+        &self.override_yaml
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         name: &str,
@@ -767,6 +821,7 @@ impl Project {
         docker_socket: Option<&Path>,
         client_env: &HashMap<String, String>,
         creation: &str,
+        workspace_identity: Option<WorkspaceIdentity<'_>>,
     ) -> Result<Self> {
         model.validate_service(agent_service)?;
         model.label_creation(creation)?;
@@ -779,6 +834,7 @@ impl Project {
             container_repo_path,
             devcontainer,
             mounts,
+            workspace_identity,
         )?;
         Ok(Self {
             name: name.to_string(),
@@ -794,14 +850,29 @@ impl Project {
         &self,
         services: &[String],
         progress: &std::sync::mpsc::Sender<OutputLine>,
+        workspace_name: Option<&PodId>,
     ) -> Result<()> {
-        self.run_progress(
-            "docker compose up",
-            &["up", "--detach", "--no-build"],
-            services,
-            progress,
-        )
-        .await
+        match self
+            .run_progress(
+                "docker compose up",
+                &["up", "--detach", "--no-build"],
+                services,
+                progress,
+            )
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                if let (Some(name), Some(failure)) =
+                    (workspace_name, error.downcast_ref::<CommandFailure>())
+                {
+                    if failure.conflicts_with(name) {
+                        return Err(crate::executor::NameConflict.into());
+                    }
+                }
+                Err(error)
+            }
+        }
     }
 
     pub fn model(&self) -> &Model {
@@ -823,8 +894,13 @@ impl Project {
         Ok(())
     }
 
-    pub fn down(&self) -> Result<()> {
-        crate::async_runtime::block_on(self.down_async())
+    pub async fn delete_instance(
+        &self,
+        executor: &crate::executor::Executor,
+        instance: &str,
+    ) -> Result<()> {
+        self.down_async().await?;
+        executor.delete_creation_async(instance).await
     }
 
     pub async fn down_async(&self) -> Result<()> {
@@ -1115,12 +1191,45 @@ fn apply_project_files(command: &mut Command, project_name: &str, files: &Materi
     command.arg("--file").arg(&files.override_path);
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("{label} failed: {stderr}")]
+struct CommandFailure {
+    label: String,
+    stderr: String,
+}
+
+impl CommandFailure {
+    fn conflicts_with(&self, name: &PodId) -> bool {
+        // Only a collision on the workspace name permits importing a pod.
+        // Failures involving sidecars, networks, or images must retain their error.
+        let name = name.as_str();
+        let stderr = self.stderr.to_ascii_lowercase();
+        for quoted_name in [
+            format!("\"{name}\""),
+            format!("\"/{name}\""),
+            format!("'{name}'"),
+            format!("'/{name}'"),
+        ] {
+            for reason in ["is already in use", "is already used by"] {
+                if stderr.contains(&format!("container name {quoted_name} {reason}")) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
 fn checked_output(output: Output, label: &str) -> Result<Vec<u8>> {
     if output.status.success() {
         return Ok(output.stdout);
     }
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    Err(anyhow::anyhow!("{label} failed: {stderr}"))
+    Err(CommandFailure {
+        label: label.to_string(),
+        stderr,
+    }
+    .into())
 }
 
 async fn run_with_progress(
@@ -1152,6 +1261,7 @@ fn generate_override(
     container_repo_path: &Path,
     devcontainer: &DevContainer,
     mounts: &[MountObject],
+    workspace_identity: Option<WorkspaceIdentity<'_>>,
 ) -> Result<String> {
     let mut yaml = String::from("services:\n");
     let repo_path = repo_path.display().to_string();
@@ -1186,7 +1296,20 @@ fn generate_override(
     for service in services {
         yaml.push_str(&format!("  {}:\n", yaml_scalar(&service)));
         yaml.push_str("    ports: !reset []\n");
-        yaml.push_str("    container_name: !reset null\n");
+        let identity = if service == agent_service {
+            workspace_identity.as_ref()
+        } else {
+            None
+        };
+        match identity {
+            Some(identity) => {
+                // Docker's name constraint applies across Compose projects,
+                // including competing creations of the same logical pod.
+                let name = yaml_scalar(identity.name.as_str());
+                yaml.push_str(&format!("    container_name: {name}\n"));
+            }
+            None => yaml.push_str("    container_name: !reset null\n"),
+        }
         if service == agent_service {
             // The prepared agent image is local. A source pull policy must
             // not turn its reference into a registry pull during reconnect.
@@ -1200,6 +1323,16 @@ fn generate_override(
         ));
         if service != agent_service {
             continue;
+        }
+        if let Some(identity) = identity {
+            for (key, value) in [
+                (crate::pod_metadata::LABEL_REPO, identity.repo_name),
+                (crate::pod_metadata::LABEL_SCHEMA, "1"),
+            ] {
+                let key = yaml_scalar(key);
+                let value = yaml_scalar(value);
+                yaml.push_str(&format!("      {key}: {value}\n"));
+            }
         }
 
         yaml.push_str(&format!(

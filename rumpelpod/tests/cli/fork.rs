@@ -245,11 +245,14 @@ fn fork_preserves_secondary_branch() {
             "git",
             "for-each-ref",
             "refs/heads/feature",
-            "--format=%(upstream:short)",
+            "--format=%(upstream:remotename) %(upstream:remoteref)",
         ])
         .success()
         .expect("read feature upstream on fork failed");
-    assert_eq!(String::from_utf8_lossy(&stdout).trim(), "host/master");
+    assert_eq!(
+        String::from_utf8_lossy(&stdout).trim(),
+        "host refs/heads/master"
+    );
 }
 
 /// --env-file entries in runArgs are resolved into containerEnv at

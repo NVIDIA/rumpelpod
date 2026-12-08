@@ -9,7 +9,7 @@
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::CommandExt as UnixCommandExt;
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -19,6 +19,8 @@ use nix::sys::signal::{kill, killpg, Signal};
 use nix::unistd::Pid;
 use serde_json::Value;
 use tempfile::NamedTempFile;
+
+use rumpelpod::CommandExt;
 
 use crate::common::{
     assert_process_exited, pod_command, wait_for_pid, write_test_devcontainer, TestDaemon,
@@ -584,6 +586,18 @@ fn startup_task_delete_removes_container_created_before_cancelled_reply() {
     let daemon = TestDaemon::start(&home);
     fs::write(repo.path().join(".rumpelpod.json"), &executor.json).unwrap();
     write_test_devcontainer(&repo, "", "");
+    // This creation has not delivered refs. Cancellation must preserve work
+    // already cached under the name before the request began.
+    let cached = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(repo.path())
+        .success()
+        .unwrap();
+    Command::new("git")
+        .args(["update-ref", "refs/rumpelpod/cancel-create", "HEAD"])
+        .current_dir(repo.path())
+        .success()
+        .unwrap();
     let mut launch = TestProcess::spawn(pod_command(&repo, &daemon).args([
         "enter",
         "--create",
@@ -611,6 +625,12 @@ fn startup_task_delete_removes_container_created_before_cancelled_reply() {
     );
     launch.failure(RECOVERY_TIMEOUT, "cancelled create must fail its launch");
     assert_process_exited(parent);
+    let preserved = Command::new("git")
+        .args(["rev-parse", "refs/rumpelpod/cancel-create"])
+        .current_dir(repo.path())
+        .success()
+        .unwrap();
+    assert_eq!(preserved, cached);
     let output = TestProcess::spawn(Command::new("docker").args([
         "ps",
         "-aq",
@@ -900,7 +920,7 @@ fn delete_forget_cancels_startup_without_cleaning_late_creation() {
     );
     let container = container.trim();
     let daemon = TestDaemon::start(&home);
-    let listed = TestProcess::spawn(pod_command(&repo, &daemon).args(["list", "--sync"]))
+    let listed = TestProcess::spawn(pod_command(&repo, &daemon).arg("list"))
         .success(RECOVERY_TIMEOUT, "list after restarting the daemon");
     assert!(!listed.contains("forgotten-create"));
     let remaining = TestProcess::spawn(Command::new(&real_docker).args([

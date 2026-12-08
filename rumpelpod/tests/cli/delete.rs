@@ -14,12 +14,13 @@ use git2::Repository;
 use indoc::{formatdoc, indoc};
 use rumpelpod::config::{ContainerEngine, Host};
 use rumpelpod::daemon::db::{self, PodId, PodStatus};
+use rumpelpod::daemon::protocol::{Daemon, DaemonClient, PodListMode};
 use rumpelpod::CommandExt;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::common::{
-    pod_command, write_test_devcontainer, TestDaemon, TestHome, TestRepo, TEST_USER,
+    pod_command, write_test_devcontainer, TestDaemon, TestHome, TestProcess, TestRepo, TEST_USER,
 };
 use crate::executor::{executor_mode, skip_test, ExecutorMode, ExecutorResources};
 
@@ -38,6 +39,21 @@ fn record_disconnected_pod(repo: &TestRepo, home: &TestHome, name: &str, host: &
         "test-image",
         "{}",
         "[]",
+    )
+    .unwrap();
+    let checkout = rumpelpod::pod_metadata::client_identity(repo.path(), false).unwrap();
+    let store = rumpelpod::pod_metadata::ref_store_id(repo.path()).unwrap();
+    conn.execute(
+        "UPDATE pods SET checkout_id = ?, store_id = ? WHERE id = ?",
+        rusqlite::params![checkout.id, store, i64::from(id)],
+    )
+    .unwrap();
+    rumpelpod::pod_metadata::claim_refs(
+        repo.path(),
+        host,
+        name,
+        &rumpelpod::pod_metadata::instance_id(&token),
+        &None,
     )
     .unwrap();
     db::update_pod_status(&conn, id, PodStatus::Ready).unwrap();
@@ -87,9 +103,13 @@ fn delete_forget_k8s_without_kubeconfig() {
         stderr.contains("--forget"),
         "missing recovery hint: {stderr}"
     );
-    assert!(db::get_pod(&conn, repo.path(), "old-k8s")
-        .unwrap()
-        .is_some());
+    assert_eq!(
+        db::get_pod(&conn, repo.path(), "old-k8s")
+            .unwrap()
+            .unwrap()
+            .status,
+        PodStatus::Deleting
+    );
     assert!(git.find_reference("refs/rumpelpod/old-k8s").is_ok());
 
     let output = pod_command(&repo, &daemon)
@@ -426,10 +446,7 @@ fn delete_forget_leaves_running_container() {
     daemon.kill();
     drop(daemon);
     let daemon = TestDaemon::start(&home);
-    let listed = pod_command(&repo, &daemon)
-        .args(["list", "--sync"])
-        .output()
-        .unwrap();
+    let listed = pod_command(&repo, &daemon).arg("list").output().unwrap();
     let inspected = Command::new("docker")
         .args(["inspect", "--format", "{{.State.Running}}", &id])
         .output()
@@ -1009,5 +1026,421 @@ fn ssh_remote_pod_delete() {
         !stdout_list.contains(pod_name),
         "pod should not exist after delete in list output: {}",
         stdout_list
+    );
+}
+
+#[test]
+fn delete_cleanup_failure_retains_identity_until_explicit_retry() {
+    match executor_mode() {
+        ExecutorMode::Docker => {}
+        ExecutorMode::Podman | ExecutorMode::Ssh | ExecutorMode::K8s => {
+            skip_test();
+            return;
+        }
+    }
+    let a = TestRepo::new();
+    let b = TestRepo::new();
+    let a_home = TestHome::new();
+    let b_home = TestHome::new();
+    let _executor = ExecutorResources::setup(&a_home);
+    b_home.link_local_bin("docker");
+    let a_daemon = TestDaemon::start(&a_home);
+    let b_daemon = TestDaemon::start(&b_home);
+    write_test_devcontainer(&a, "", "");
+    write_test_devcontainer(&b, "", "");
+    fs::write(
+        b.path().join(".rumpelpod.json"),
+        serde_json::to_vec(&json!({
+            "repoName": a.path().file_name().unwrap().to_str().unwrap()
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    pod_command(&a, &a_daemon)
+        .args(["enter", "--create", "test", "--", "true"])
+        .success()
+        .unwrap();
+    let conn = db::open_db(&a_home.path().join("state/rumpelpod/db.sqlite")).unwrap();
+    let original = db::get_pod(&conn, a.path(), "test").unwrap().unwrap();
+    let ownership = rumpelpod::pod_metadata::lock_owned_refs(
+        a.path(),
+        "test",
+        &rumpelpod::pod_metadata::instance_id(&original.token),
+    )
+    .unwrap();
+    let mut delete = TestProcess::spawn(pod_command(&a, &a_daemon).args(["delete", "test"]));
+    delete.success(
+        Duration::from_secs(10),
+        "background deletion did not return",
+    );
+    // Waiting for a retry also waits for the first attempt to release its
+    // lifecycle lease. The failed cleanup must still have a binding to retry.
+    let mut retry =
+        TestProcess::spawn(pod_command(&a, &a_daemon).args(["delete", "--wait", "test"]));
+    let error = retry.failure(
+        Duration::from_secs(10),
+        "busy cleanup must fail without a retry loop",
+    );
+    assert!(error.contains("refs are busy"), "{error}");
+    assert_eq!(
+        db::get_pod(&conn, a.path(), "test")
+            .unwrap()
+            .unwrap()
+            .status,
+        PodStatus::Deleting
+    );
+    assert!(!Command::new("docker")
+        .args(["inspect", &original.container_id])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    drop(ownership);
+
+    // Another checkout can reuse the name after backend deletion. Discovery
+    // must retain our old deletion intent, not turn a retry into deletion of B.
+    pod_command(&b, &b_daemon)
+        .args([
+            "enter",
+            "--create",
+            "test",
+            "--",
+            "touch",
+            "/tmp/replacement",
+        ])
+        .success()
+        .unwrap();
+    let b_conn = db::open_db(&b_home.path().join("state/rumpelpod/db.sqlite")).unwrap();
+    let replacement = db::get_pod(&b_conn, b.path(), "test").unwrap().unwrap();
+    let listed = pod_command(&a, &a_daemon)
+        .args(["list", "--sync"])
+        .success()
+        .unwrap();
+    assert!(String::from_utf8(listed).unwrap().contains("deleting"));
+    let retained = db::get_pod(&conn, a.path(), "test").unwrap().unwrap();
+    assert_eq!(retained.token, original.token);
+    assert_eq!(retained.container_id, original.container_id);
+    let client = DaemonClient::new_unix(&a_daemon.socket_path);
+    let cached = client
+        .list_pods(a.path().to_path_buf(), PodListMode::Offline, false)
+        .unwrap();
+    assert_ne!(
+        cached[0].container_id.as_deref(),
+        Some(replacement.container_id.as_str())
+    );
+    pod_command(&a, &a_daemon)
+        .args(["delete", "--wait", "test"])
+        .success()
+        .unwrap();
+    assert!(db::get_pod(&conn, a.path(), "test").unwrap().is_none());
+    assert!(Repository::open(a.path())
+        .unwrap()
+        .find_reference("refs/rumpelpod/test")
+        .is_err());
+    pod_command(&b, &b_daemon)
+        .args(["enter", "test", "--", "test", "-f", "/tmp/replacement"])
+        .success()
+        .unwrap();
+}
+
+#[test]
+fn delete_forget_reports_cleanup_leftovers_and_forgets_anyway() {
+    match executor_mode() {
+        ExecutorMode::Docker => {}
+        ExecutorMode::Podman | ExecutorMode::Ssh | ExecutorMode::K8s => {
+            skip_test();
+            return;
+        }
+    }
+    let repo = TestRepo::new();
+    let home = TestHome::new();
+    let _executor = ExecutorResources::setup(&home);
+    let daemon = TestDaemon::start(&home);
+    write_test_devcontainer(&repo, "", "");
+    pod_command(&repo, &daemon)
+        .args(["enter", "--create", "test", "--", "true"])
+        .success()
+        .unwrap();
+    let conn = db::open_db(&home.path().join("state/rumpelpod/db.sqlite")).unwrap();
+    let record = db::get_pod(&conn, repo.path(), "test").unwrap().unwrap();
+    let ownership = rumpelpod::pod_metadata::lock_owned_refs(
+        repo.path(),
+        "test",
+        &rumpelpod::pod_metadata::instance_id(&record.token),
+    )
+    .unwrap();
+    let output = pod_command(&repo, &daemon)
+        .args(["delete", "--forget", "--force", "test"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("refs are busy"), "{stderr}");
+    assert!(stderr.contains("Local Git refs and ownership"), "{stderr}");
+    assert!(
+        stderr.contains("Remote resources") && stderr.contains("not removed"),
+        "{stderr}"
+    );
+    assert!(db::get_pod(&conn, repo.path(), "test").unwrap().is_none());
+    assert!(Repository::open(repo.path())
+        .unwrap()
+        .find_reference("refs/rumpelpod/test")
+        .is_ok());
+    drop(ownership);
+    let running = Command::new("docker")
+        .args([
+            "inspect",
+            "--format",
+            "{{.State.Running}}",
+            &record.container_id,
+        ])
+        .success()
+        .unwrap();
+    assert_eq!(String::from_utf8(running).unwrap().trim(), "true");
+    Command::new("docker")
+        .args(["rm", "-f", &record.container_id])
+        .success()
+        .unwrap();
+}
+
+#[test]
+fn delete_backend_timeout_keeps_intent_and_allows_forget() {
+    match executor_mode() {
+        ExecutorMode::Docker => {}
+        ExecutorMode::Podman | ExecutorMode::Ssh | ExecutorMode::K8s => {
+            skip_test();
+            return;
+        }
+    }
+    let repo = TestRepo::new();
+    let home = TestHome::new();
+    let _executor = ExecutorResources::setup(&home);
+    let docker = home.bin_dir().join("docker");
+    let real_docker = fs::canonicalize(&docker).unwrap();
+    let blocked = home.path().join("block-delete");
+    fs::remove_file(&docker).unwrap();
+    fs::write(
+        &docker,
+        formatdoc! {r#"
+        #!/bin/sh
+        case " $* " in
+            *" rm -f -v "*)
+                if test -e '{blocked}'; then exec sleep 600; fi
+                ;;
+        esac
+        exec '{real_docker}' "$@"
+    "#, blocked=blocked.display(), real_docker=real_docker.display()},
+    )
+    .unwrap();
+    fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut daemon = TestDaemon::start(&home);
+    write_test_devcontainer(&repo, "", "");
+    pod_command(&repo, &daemon)
+        .args(["enter", "--create", "test", "--", "true"])
+        .success()
+        .unwrap();
+    let conn = db::open_db(&home.path().join("state/rumpelpod/db.sqlite")).unwrap();
+    let record = db::get_pod(&conn, repo.path(), "test").unwrap().unwrap();
+    daemon.kill();
+    let daemon = TestDaemon::start_with_env(&home, &[("RUMPELPOD_CONTROL_TIMEOUT_MS", "2000")]);
+    fs::write(&blocked, "").unwrap();
+    let mut delete =
+        TestProcess::spawn(pod_command(&repo, &daemon).args(["delete", "--wait", "test"]));
+    let error = delete.failure(Duration::from_secs(10), "backend deletion did not time out");
+    assert!(error.contains("removing pod backend timed out"), "{error}");
+    assert_eq!(
+        db::get_pod(&conn, repo.path(), "test")
+            .unwrap()
+            .unwrap()
+            .status,
+        PodStatus::Deleting
+    );
+    let mut forget =
+        TestProcess::spawn(pod_command(&repo, &daemon).args(["delete", "--forget", "test"]));
+    let output = forget.success(
+        Duration::from_secs(5),
+        "timed-out deletion retained its lifecycle lease",
+    );
+    assert!(
+        output.contains("Remote resources") && output.contains("not removed"),
+        "{output}"
+    );
+    assert!(db::get_pod(&conn, repo.path(), "test").unwrap().is_none());
+    Command::new("docker")
+        .args(["inspect", &record.container_id])
+        .success()
+        .unwrap();
+    Command::new("docker")
+        .args(["rm", "-f", &record.container_id])
+        .success()
+        .unwrap();
+}
+
+#[test]
+fn delete_ref_cleanup_skips_user_hooks_and_preserves_other_refs() {
+    let repo = TestRepo::new();
+    let home = TestHome::new();
+    let daemon = TestDaemon::start(&home);
+    record_disconnected_pod(&repo, &home, "test", &retired_cluster());
+    let git = Repository::open(repo.path()).unwrap();
+    let head = git.head().unwrap().target().unwrap();
+    let removed = [
+        "refs/rumpelpod/test",
+        "refs/rumpelpod/main@test",
+        "refs/rumpelpod/topic/nested@test",
+        "refs/rumpelpod/symbolic@test",
+    ];
+    let retained = [
+        "refs/rumpelpod/other",
+        "refs/rumpelpod/topic@test-other",
+        "refs/heads/not-a-pod@test",
+        "refs/tags/saved@test",
+    ];
+    for name in removed.iter().chain(&retained) {
+        git.reference(name, head, false, "cached pod branch")
+            .unwrap();
+    }
+    git.reference_symbolic(
+        "refs/rumpelpod/symbolic@test",
+        "refs/heads/not-a-pod@test",
+        true,
+        "cached symbolic ref",
+    )
+    .unwrap();
+    Command::new("git")
+        .args(["pack-refs", "--all"])
+        .current_dir(repo.path())
+        .success()
+        .unwrap();
+    let hooks = repo.path().join("user-hooks");
+    fs::create_dir(&hooks).unwrap();
+    git.config()
+        .unwrap()
+        .set_str("core.hooksPath", hooks.to_str().unwrap())
+        .unwrap();
+    let marker = home.path().join("hook-ran");
+    let hook = hooks.join("reference-transaction");
+    // A hook could reenter deletion and wait on its caller's lifecycle lease.
+    // Make any invocation visible and fatal without hanging the test itself.
+    let script = formatdoc! {r#"
+        #!/bin/sh
+        echo invoked > '{marker}'
+        exit 97
+    "#, marker=marker.display()};
+    fs::write(&hook, &script).unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut forget =
+        TestProcess::spawn(pod_command(&repo, &daemon).args(["delete", "--forget", "test"]));
+    let output = forget.success(
+        Duration::from_secs(5),
+        "internal ref cleanup invoked a user hook",
+    );
+    assert!(!output.contains("Local Git refs"), "{output}");
+    assert!(!marker.exists());
+    assert_eq!(fs::read_to_string(&hook).unwrap(), script);
+    for name in removed {
+        assert_eq!(
+            git.find_reference(name)
+                .err()
+                .expect("managed ref remains")
+                .code(),
+            git2::ErrorCode::NotFound
+        );
+    }
+    for name in retained {
+        assert_eq!(git.find_reference(name).unwrap().target(), Some(head));
+    }
+    assert_eq!(git.head().unwrap().target(), Some(head));
+}
+
+#[test]
+fn delete_submodule_discovery_failure_keeps_cleanup_retryable() {
+    match executor_mode() {
+        ExecutorMode::Docker => {}
+        ExecutorMode::Podman | ExecutorMode::Ssh | ExecutorMode::K8s => {
+            skip_test();
+            return;
+        }
+    }
+    let repo = TestRepo::new();
+    let child = TestRepo::new();
+    Command::new("git")
+        .args(["-c", "protocol.file.allow=always", "submodule", "add"])
+        .arg(child.path())
+        .arg("child")
+        .current_dir(repo.path())
+        .success()
+        .unwrap();
+    Command::new("git")
+        .args(["commit", "--no-verify", "-m", "Add submodule"])
+        .current_dir(repo.path())
+        .success()
+        .unwrap();
+    let home = TestHome::new();
+    let _executor = ExecutorResources::setup(&home);
+    let daemon = TestDaemon::start(&home);
+    write_test_devcontainer(&repo, "", "");
+    pod_command(&repo, &daemon)
+        .args(["enter", "--create", "test", "--", "true"])
+        .success()
+        .unwrap();
+    let conn = db::open_db(&home.path().join("state/rumpelpod/db.sqlite")).unwrap();
+    let record = db::get_pod(&conn, repo.path(), "test").unwrap().unwrap();
+    let instance = rumpelpod::pod_metadata::instance_id(&record.token);
+    let root = Repository::open(repo.path()).unwrap();
+    let submodule = Repository::open(repo.path().join("child")).unwrap();
+    let reference = "refs/rumpelpod/test";
+    let root_tip = root.find_reference(reference).unwrap().target();
+    let child_tip = submodule.find_reference(reference).unwrap().target();
+    let modules_path = repo.path().join(".gitmodules");
+    let modules = fs::read(&modules_path).unwrap();
+    fs::write(&modules_path, "[malformed\n").unwrap();
+    let mut delete =
+        TestProcess::spawn(pod_command(&repo, &daemon).args(["delete", "--wait", "test"]));
+    let error = delete.failure(
+        Duration::from_secs(15),
+        "submodule discovery failure was ignored",
+    );
+    assert!(error.contains("listing initialized submodules"), "{error}");
+    assert_eq!(
+        db::get_pod(&conn, repo.path(), "test")
+            .unwrap()
+            .unwrap()
+            .status,
+        PodStatus::Deleting
+    );
+    assert!(!Command::new("docker")
+        .args(["inspect", &record.container_id])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(rumpelpod::pod_metadata::owns_refs(repo.path(), "test", &instance).unwrap());
+    assert_eq!(root.find_reference(reference).unwrap().target(), root_tip);
+    assert_eq!(
+        submodule.find_reference(reference).unwrap().target(),
+        child_tip
+    );
+    fs::write(modules_path, modules).unwrap();
+    pod_command(&repo, &daemon)
+        .args(["delete", "--wait", "test"])
+        .success()
+        .unwrap();
+    assert!(db::get_pod(&conn, repo.path(), "test").unwrap().is_none());
+    assert!(!rumpelpod::pod_metadata::owns_refs(repo.path(), "test", &instance).unwrap());
+    assert_eq!(
+        root.find_reference(reference)
+            .err()
+            .expect("managed ref remains")
+            .code(),
+        git2::ErrorCode::NotFound
+    );
+    assert_eq!(
+        submodule
+            .find_reference(reference)
+            .err()
+            .expect("managed ref remains")
+            .code(),
+        git2::ErrorCode::NotFound
     );
 }

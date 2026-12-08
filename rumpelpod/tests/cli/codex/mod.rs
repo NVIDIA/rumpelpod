@@ -11,6 +11,7 @@ mod host_network;
 mod install;
 mod large_catalog;
 mod lifecycle;
+mod multi_client;
 mod permissions;
 mod resume;
 mod session_isolation;

@@ -43,7 +43,12 @@ pub fn list(cmd: &ListCommand) -> Result<()> {
     } else {
         PodListMode::Cached
     };
-    let mut pods = client.list_pods(repo_path, mode, cmd.sync)?;
+    let host = cmd
+        .host
+        .as_deref()
+        .map(crate::config::Host::parse)
+        .transpose()?;
+    let mut pods = client.list_pods_on_host(repo_path, mode, cmd.sync, host)?;
     // Running pods first, then by most recent commit on the pod's primary branch.
     pods.sort_by_key(|pod| {
         (

@@ -8,8 +8,17 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-const SUPPORTED: &[u32] = &[1, 0];
+use crate::daemon::db::PodProtocol;
+
 pub(super) const V1_PREFIX: &str = "/api/v1";
+pub(crate) const V2_PREFIX: &str = "/api/v2";
+
+fn supported(protocol: PodProtocol) -> &'static [u32] {
+    match protocol {
+        PodProtocol::MultiClient => &[2],
+        PodProtocol::Legacy => &[1, 0],
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Compatibility {
@@ -22,10 +31,10 @@ impl Compatibility {
         self.build.as_deref().unwrap_or("v0.16.0")
     }
 
-    pub(super) fn current() -> Self {
+    pub(super) fn current(protocol: PodProtocol) -> Self {
         Self {
             build: Some(env!("RUMPELPOD_VERSION_INFO").to_string()),
-            apis: SUPPORTED.to_vec(),
+            apis: supported(protocol).to_vec(),
         }
     }
 }
@@ -44,6 +53,7 @@ pub(crate) async fn negotiated_url(
     base: &str,
     token: &str,
     discovery: Discovery,
+    protocol: PodProtocol,
 ) -> Result<String> {
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -62,6 +72,8 @@ pub(crate) async fn negotiated_url(
             result => break result?,
         }
     };
+    // Both 0.16 and the pre-discovery multiclient preview served root routes.
+    // The recorded creation protocol already selected the matching tunnel.
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(base.to_owned());
     }
@@ -70,12 +82,13 @@ pub(crate) async fn negotiated_url(
         .json()
         .await
         .context("decoding pod API discovery")?;
-    let api = SUPPORTED
+    let api = supported(protocol)
         .iter()
         .copied()
         .filter(|api| info.apis.contains(api))
         .max();
     match api {
+        Some(2) => Ok(format!("{base}{V2_PREFIX}")),
         Some(1) => Ok(format!("{base}{V1_PREFIX}")),
         Some(0) => Ok(base.to_owned()),
         Some(unknown) => Err(anyhow::anyhow!("no adapter for pod API {unknown}")),

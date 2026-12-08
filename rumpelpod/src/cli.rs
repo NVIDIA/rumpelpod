@@ -8,23 +8,12 @@ use clap::{Args, Parser, Subcommand, ValueEnum, ValueHint};
 
 use crate::completions::PodNameCompleter;
 use crate::config::{ContainerEngine, Host, WorkspaceCloneMode};
+use crate::daemon::protocol::PodName;
 
-/// Validate that a pod name contains only Docker/git-safe characters:
-/// ASCII alphanumeric, hyphens, underscores, and dots.
+/// CLI and protocol inputs must obey the same name restrictions before any
+/// repository or container state is changed.
 pub(crate) fn validate_pod_name(name: &str) -> Result<String, String> {
-    if name.is_empty() {
-        return Err("pod name must not be empty".to_string());
-    }
-    if let Some(bad) = name
-        .chars()
-        .find(|c| !c.is_ascii_alphanumeric() && *c != '-' && *c != '_' && *c != '.')
-    {
-        return Err(format!(
-            "invalid character '{}' in pod name, allowed: ASCII letters, digits, hyphens, underscores, dots",
-            bad
-        ));
-    }
-    Ok(name.to_string())
+    PodName::new(name).map(|name| name.0)
 }
 
 /// Shared flags for selecting the container configuration and target host.
@@ -132,6 +121,9 @@ pub struct Cli {
 
 #[derive(Args, Debug)]
 pub struct ListCommand {
+    /// Select the container host. With --sync, connect when needed.
+    #[arg(long)]
+    pub host: Option<String>,
     /// Refresh live pod state before printing.
     #[arg(long)]
     pub sync: bool,
@@ -230,6 +222,8 @@ pub enum Command {
     /// unchanged, while failed or missing connections are restored.
     #[command(verbatim_doc_comment)]
     Connect(ConnectCommand),
+    /// Show the pod's saved creation metadata from the local cache.
+    Inspect(InspectCommand),
 
     /// Spawn a new pod by cloning an existing, running one.
     #[command(verbatim_doc_comment)]
@@ -348,7 +342,10 @@ pub enum Command {
 
     /// Run the in-pod tunnel server (internal, started by daemon via kubectl exec)
     #[command(hide = true)]
-    TunnelServer,
+    TunnelServer {
+        #[arg(long)]
+        client: Option<String>,
+    },
 
     /// Bridge stdin/stdout to a TCP connection (internal, started by daemon via exec)
     #[command(hide = true)]
@@ -537,8 +534,9 @@ pub struct DeleteCommand {
     /// Forget local tracking without contacting the host
     ///
     /// Use when a host or cluster is permanently gone. Removes local pod
-    /// metadata and Git tracking refs; any remote resources are left untouched.
-    /// Unmerged commits still require confirmation or --force.
+    /// metadata and attempts Git ref cleanup. Leftover resources are reported;
+    /// remote resources are not deleted. Unmerged commits still require --force
+    /// or confirmation.
     #[arg(long, conflicts_with = "wait")]
     pub forget: bool,
 }
@@ -565,6 +563,15 @@ pub struct ConnectCommand {
     /// Name of the pod to connect
     #[arg(value_parser = validate_pod_name, add = PodNameCompleter::candidates())]
     pub name: String,
+}
+
+#[derive(Args)]
+pub struct InspectCommand {
+    #[arg(value_parser = validate_pod_name, add = PodNameCompleter::candidates())]
+    pub name: String,
+    /// Include captured configuration and environment values.
+    #[arg(long = "config")]
+    pub include_config: bool,
 }
 
 #[derive(Args)]
@@ -904,6 +911,9 @@ pub enum GitHookSubcommand {
 
     /// Handle git pre-receive hook events (host repo)
     HostPreReceive,
+
+    #[command(hide = true)]
+    HostBackend,
 
     /// Notify the daemon after host repository refs were updated
     HostPostReceive(HostPostReceiveCommand),

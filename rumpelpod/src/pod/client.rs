@@ -19,7 +19,6 @@ use tokio_util::io::StreamReader;
 use super::types::*;
 use crate::async_runtime::block_on;
 use crate::jitter;
-use crate::RetryPolicy;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct ErrorResponse {
@@ -34,20 +33,30 @@ pub struct PodClient {
 
 impl PodClient {
     /// Synchronous entry point for CLI callers waiting on a pod.
-    pub fn new(url: &str, token: &str, policy: RetryPolicy) -> Result<Self> {
-        block_on(Self::new_async(url, token, policy))
+    pub fn new(url: &str, token: &str) -> Result<Self> {
+        block_on(Self::new_async(url, token))
     }
 
-    pub async fn new_async(url: &str, token: &str, policy: RetryPolicy) -> Result<Self> {
-        Self::wait_and_connect(url, token, move |msg| match policy {
-            RetryPolicy::UserBlocking => eprintln!("{msg}"),
-            RetryPolicy::Background => {}
-        })
-        .await
+    pub async fn new_async(url: &str, token: &str) -> Result<Self> {
+        let pod = Self {
+            client: reqwest::Client::builder().gzip(true).build()?,
+            url: url.trim_end_matches('/').to_string(),
+            token: token.to_string(),
+        };
+        let progress = |msg: &str| eprintln!("{msg}");
+        pod.wait_ready_async(Some(&progress), true).await?;
+        Ok(pod)
+    }
+
+    pub async fn complete_creation(&self) -> Result<()> {
+        let _: serde_json::Value = self
+            .post("/creation/complete", &serde_json::json!({}))
+            .await?;
+        Ok(())
     }
 
     pub fn connect(url: &str, token: &str) -> Result<Self> {
-        Self::new(url, token, RetryPolicy::UserBlocking)
+        Self::new(url, token)
     }
 
     pub fn connect_prepared(url: &str, token: &str) -> Result<Self> {
@@ -67,7 +76,7 @@ impl PodClient {
                     .send()
                     .await?
                     .error_for_status()?;
-                match read_greeting(response, None).await? {
+                match read_greeting(response, None, true).await? {
                     Some(error) => Err(anyhow::anyhow!("{error}")),
                     None => Ok(()),
                 }
@@ -100,11 +109,15 @@ impl PodClient {
             url: url.trim_end_matches('/').to_string(),
             token: token.to_string(),
         };
-        pod.wait_ready_async(Some(&on_progress)).await?;
+        pod.wait_ready_async(Some(&on_progress), false).await?;
         Ok(pod)
     }
 
-    async fn wait_ready_async(&self, on_progress: Option<&(dyn Fn(&str) + Sync)>) -> Result<()> {
+    async fn wait_ready_async(
+        &self,
+        on_progress: Option<&(dyn Fn(&str) + Sync)>,
+        allow_lifecycle_error: bool,
+    ) -> Result<()> {
         let url = &self.url;
         let token = &self.token;
         // Startup heartbeats keep long lifecycle commands alive. A read
@@ -145,7 +158,7 @@ impl PodClient {
                 format!("container server at {url} did not respond within 30 seconds")
             })??;
 
-        match read_greeting(response, on_progress).await? {
+        match read_greeting(response, on_progress, allow_lifecycle_error).await? {
             Some(lifecycle_err) => Err(anyhow::anyhow!("{lifecycle_err}")),
             None => Ok(()),
         }
@@ -365,33 +378,24 @@ impl PodClient {
         response.json().await.context("parsing /state response")
     }
 
-    /// POST /git/push -- push every local branch to the rumpelpod
-    /// remote, so a fresh fork can fetch them via `host`.
-    pub fn git_push(&self) -> Result<()> {
-        crate::async_runtime::block_on(self.git_push_async())
-    }
-
-    pub async fn git_push_async(&self) -> Result<()> {
-        let base = &self.url;
-        let token = &self.token;
-        let url = format!("{base}/git/push");
-        let response = self
+    pub async fn git_push_async(
+        &self,
+        capabilities: Option<&crate::pod_metadata::ClientCapabilities>,
+    ) -> Result<()> {
+        let mut request = self
             .client
-            .post(&url)
-            .header("Authorization", format!("Bearer {token}"))
-            .send()
-            .await
-            .with_context(|| format!("sending request to {url}"))?;
-
-        if response.status().is_success() {
-            Ok(())
-        } else {
-            let error: ErrorResponse = response.json().await.unwrap_or_else(|_| ErrorResponse {
-                error: "unknown error".to_string(),
-            });
-            let err = &error.error;
-            Err(anyhow::anyhow!("POST /git/push: {err}"))
+            .post(format!("{}/git/push", self.url))
+            .bearer_auth(&self.token);
+        if let Some(capabilities) = capabilities {
+            request = request.json(capabilities);
         }
+        let response = request.send().await.context("syncing pod branches")?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let message = response.text().await?;
+            return Err(anyhow::anyhow!("pod Git sync returned {status}: {message}"));
+        }
+        Ok(())
     }
 
     /// POST /git/patch -- apply a patch produced by GET /git/patch.
@@ -612,6 +616,7 @@ impl PodClient {
 async fn read_greeting(
     resp: reqwest::Response,
     on_progress: Option<&(dyn Fn(&str) + Sync)>,
+    allow_lifecycle_error: bool,
 ) -> Result<Option<String>> {
     let stream = futures_util::stream::try_unfold(resp, |mut resp| async move {
         let chunk = resp.chunk().await.map_err(std::io::Error::other)?;
@@ -648,10 +653,19 @@ async fn read_greeting(
             let obj: serde_json::Value =
                 serde_json::from_str(json_str).context("parsing state event")?;
 
-            return Ok(obj
+            let error = obj
                 .get("lifecycle_error")
                 .and_then(|v| v.as_str())
-                .map(String::from));
+                .map(String::from);
+            if allow_lifecycle_error
+                && obj.get("setup_failed").and_then(|v| v.as_bool()) == Some(false)
+            {
+                if let Some(error) = error {
+                    eprintln!("previous lifecycle command failed: {error}");
+                }
+                return Ok(None);
+            }
+            return Ok(error);
         }
         if trimmed == "event: progress" {
             let mut data_line = String::new();

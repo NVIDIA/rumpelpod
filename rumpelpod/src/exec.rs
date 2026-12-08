@@ -89,7 +89,7 @@ pub(crate) fn exec(command: &ExecCommand) -> Result<u8> {
         .prepared_pod_connection(ConnectPodRequest {
             pod_name: command.name.clone(),
             repo_path: repo_path.clone(),
-            client_context: ClientContext::current(),
+            client_context: ClientContext::for_host(command.container_config.resolve_host()?),
         })?
         .context("pod is no longer connected for exec fallback")?;
     let status = crate::enter::enter_prepared(
@@ -182,7 +182,7 @@ fn streaming_exec(command: &ExecCommand, repo_path: &Path) -> Result<ExecOutcome
             connection: ConnectPodRequest {
                 pod_name: command.name.clone(),
                 repo_path: repo_path.to_path_buf(),
-                client_context: ClientContext::current(),
+                client_context: ClientContext::for_host(command.container_config.resolve_host()?),
             },
             spec: ExecSpec {
                 id: ExecutionId(rand::random()),

@@ -157,6 +157,7 @@ fn register_reconnect_context(
         repo_path: repo.path().to_path_buf(),
         pod_name: pod_name.to_string(),
         client_context: ClientContext {
+            host: None,
             ssh_auth_sock: Some(socket_path.to_path_buf()),
         },
     })
@@ -1117,4 +1118,190 @@ fn ssh_agent_compose_build_uses_only_configured_keys() {
         .args(["delete", "--force", "--wait", "compose-build"])
         .success()
         .expect("delete Compose SSH-build project");
+}
+
+#[test]
+fn multi_client_ssh_agent_prefers_primary_and_falls_back_without_changing_git() {
+    match crate::executor::executor_mode() {
+        ExecutorMode::Docker => {}
+        ExecutorMode::Podman | ExecutorMode::Ssh | ExecutorMode::K8s => {
+            crate::executor::skip_test();
+            return;
+        }
+    }
+    let a = TestRepo::new();
+    let b = TestRepo::new();
+    let a_home = TestHome::new();
+    let b_home = TestHome::new();
+    let executor = ExecutorResources::setup(&a_home);
+    b_home.link_local_bins(&["docker", "ssh-agent", "ssh-add"]);
+    let a_agent = TestSshAgent::start(&a_home, "primary");
+    let b_key = generate_key(&b_home, "secondary", "rumpelpod-secondary");
+    let mut a_daemon = TestDaemon::start(&a_home);
+    let b_daemon = TestDaemon::start(&b_home);
+    write_test_devcontainer(&a, "RUN apk add --no-cache python3", "");
+    write_ssh_agent_config(&a, &executor, serde_json::json!({"ambient":true}));
+    let namespace = a.path().file_name().unwrap().to_str().unwrap();
+    fs::write(
+        b.path().join(".rumpelpod.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "repoName":namespace, "sshAgent":{"keys":[b_key]}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_agent_comment(
+        &a,
+        &a_daemon,
+        "test",
+        Some(&a_agent.socket_path),
+        &a_agent.comment,
+    );
+    pod_command(&b, &b_daemon)
+        .args(["list", "--sync"])
+        .success()
+        .unwrap();
+    assert_agent_comment(&b, &b_daemon, "test", None, &a_agent.comment);
+    pod_command(&b, &b_daemon)
+        .arg("cp")
+        .arg(b_key.with_extension("pub"))
+        .arg("test:/tmp/secondary.pub")
+        .success()
+        .unwrap();
+    let script = indoc! {r#"
+        import os, _socket as socket, struct, time
+        agent = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        agent.settimeout(5)
+        agent.connect(os.environ['SSH_AUTH_SOCK'])
+        def read_exact(length):
+            data = b''
+            while len(data) < length:
+                part = agent.recv(length - len(data))
+                if not part:
+                    raise EOFError()
+                data += part
+            return data
+        def identities():
+            agent.sendall(b'\x00\x00\x00\x01\x0b')
+            length = struct.unpack('>I', read_exact(4))[0]
+            return read_exact(length)
+        assert b'rumpelpod-primary' in identities()
+        print('agent-pinned', flush=True)
+        deadline = time.monotonic() + 15
+        while not os.path.exists('/tmp/check-agent'):
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        try:
+            identities()
+        except (EOFError, BrokenPipeError, ConnectionResetError):
+            print('agent-disconnected', flush=True)
+        else:
+            raise AssertionError('the existing agent connection survived by switching hosts')
+    "#};
+    let mut pinned = crate::common::TestProcess::spawn(
+        pod_command(&b, &b_daemon).args(["exec", "test", "--", "python3", "-c", script]),
+    );
+    pinned.wait_for_output("agent-pinned");
+    a_daemon.kill();
+    assert_agent_comment(&b, &b_daemon, "test", None, "rumpelpod-secondary");
+    pod_command(&b, &b_daemon)
+        .args(["exec", "test", "--", "ssh-add", "-T", "/tmp/secondary.pub"])
+        .success()
+        .unwrap();
+    pod_command(&b, &b_daemon)
+        .args(["exec", "test", "--", "touch", "/tmp/check-agent"])
+        .success()
+        .unwrap();
+    let output = pinned.success(
+        Duration::from_secs(10),
+        "pinned agent connection did not close",
+    );
+    assert!(output.contains("agent-disconnected"));
+    pod_command(&b, &b_daemon)
+        .args(["stop", "--wait", "test"])
+        .success()
+        .unwrap();
+    assert_agent_comment(&b, &b_daemon, "test", None, "rumpelpod-secondary");
+    let git = pod_command(&b, &b_daemon)
+        .args(["exec", "test", "--", "git", "fetch", "host"])
+        .output()
+        .unwrap();
+    assert!(!git.status.success(), "SSH fallback changed the Git source");
+    let a_daemon = TestDaemon::start(&a_home);
+    assert_agent_comment(
+        &a,
+        &a_daemon,
+        "test",
+        Some(&a_agent.socket_path),
+        &a_agent.comment,
+    );
+    assert_agent_comment(&b, &b_daemon, "test", None, &a_agent.comment);
+    Command::new("ssh-add")
+        .arg("-D")
+        .env("SSH_AUTH_SOCK", &a_agent.socket_path)
+        .success()
+        .unwrap();
+    assert_agent_comment(&b, &b_daemon, "test", None, "rumpelpod-secondary");
+    pod_command(&b, &b_daemon)
+        .args(["exec", "test", "--", "ssh-add", "-T", "/tmp/secondary.pub"])
+        .success()
+        .unwrap();
+}
+
+#[test]
+fn multi_client_ambient_agents_are_scoped_to_checkouts_in_one_daemon() {
+    match crate::executor::executor_mode() {
+        ExecutorMode::Docker => {}
+        ExecutorMode::Podman | ExecutorMode::Ssh | ExecutorMode::K8s => {
+            crate::executor::skip_test();
+            return;
+        }
+    }
+    let a = TestRepo::new();
+    let b = TestRepo::new();
+    let home = TestHome::new();
+    home.link_local_bins(&["ssh-agent", "ssh-add"]);
+    let executor = ExecutorResources::setup(&home);
+    let daemon = TestDaemon::start(&home);
+    let mut primary = TestSshAgent::start(&home, "scoped-primary");
+    let secondary = TestSshAgent::start(&home, "scoped-secondary");
+    write_test_devcontainer(&a, "", "");
+    write_ssh_agent_config(&a, &executor, serde_json::json!({"ambient":true}));
+    let namespace = a.path().file_name().unwrap().to_str().unwrap();
+    fs::write(
+        b.path().join(".rumpelpod.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "repoName":namespace, "sshAgent":{"ambient":true}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_agent_comment(
+        &a,
+        &daemon,
+        "test",
+        Some(&primary.socket_path),
+        &primary.comment,
+    );
+    pod_command(&b, &daemon)
+        .args(["list", "--sync"])
+        .success()
+        .unwrap();
+    assert_agent_comment(
+        &b,
+        &daemon,
+        "test",
+        Some(&secondary.socket_path),
+        &primary.comment,
+    );
+    primary.stop();
+    assert_agent_comment(&b, &daemon, "test", None, &secondary.comment);
+    let git = pod_command(&b, &daemon)
+        .args(["exec", "test", "--", "git", "fetch", "host"])
+        .output()
+        .unwrap();
+    assert!(
+        git.status.success(),
+        "Git sync must not depend on agent availability"
+    );
 }

@@ -68,6 +68,7 @@ pub async fn start_pod_http_proxy(
     container_port: u16,
     token: &str,
     discovery: Discovery,
+    protocol: crate::daemon::db::PodProtocol,
 ) -> Result<PodHttpProxy> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -82,7 +83,7 @@ pub async fn start_pod_http_proxy(
     let base = format!("http://127.0.0.1:{}", handle.port);
     let url = crate::control::bounded(
         "pod API negotiation",
-        crate::pod::compatibility::negotiated_url(&base, token, discovery),
+        crate::pod::compatibility::negotiated_url(&base, token, discovery, protocol),
     )
     .await?;
     Ok(PodHttpProxy { handle, url })

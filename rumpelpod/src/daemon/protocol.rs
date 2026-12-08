@@ -77,12 +77,22 @@ pub struct LaunchResult {
 /// The daemon must not use its service environment for session-specific values.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ClientContext {
+    #[serde(default)]
+    pub host: Option<Host>,
     pub ssh_auth_sock: Option<PathBuf>,
 }
 
 impl ClientContext {
+    pub fn for_host(host: Option<Host>) -> Self {
+        Self {
+            host,
+            ..Self::current()
+        }
+    }
+
     pub fn current() -> Self {
         Self {
+            host: None,
             ssh_auth_sock: std::env::var_os("SSH_AUTH_SOCK")
                 .filter(|value| !value.is_empty())
                 .map(PathBuf::from),
@@ -107,7 +117,8 @@ impl PodName {
     /// that aren't DNS-1123.
     pub fn new(s: impl Into<String>) -> Result<Self, String> {
         let s = s.into();
-        validate_dns_1123_label(&s).map_err(|e| format!("invalid pod name {s:?}: {e}"))?;
+        crate::executor::validate_dns_1123_label(&s)
+            .map_err(|e| format!("invalid pod name {s:?}: {e}"))?;
         Ok(Self(s))
     }
 }
@@ -129,31 +140,6 @@ impl std::fmt::Display for PodName {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
     }
-}
-
-fn validate_dns_1123_label(s: &str) -> Result<(), &'static str> {
-    if s.is_empty() {
-        return Err("empty");
-    }
-    if s.len() > 63 {
-        return Err("too long (>63 chars)");
-    }
-    let bytes = s.as_bytes();
-    let first = bytes[0];
-    if !first.is_ascii_lowercase() && !first.is_ascii_digit() {
-        return Err("must start with [a-z0-9]");
-    }
-    let last = bytes[bytes.len() - 1];
-    if !last.is_ascii_lowercase() && !last.is_ascii_digit() {
-        return Err("must end with [a-z0-9]");
-    }
-    for &b in bytes {
-        let ok = b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
-        if !ok {
-            return Err("must match [-a-z0-9]*");
-        }
-    }
-    Ok(())
 }
 
 /// Status of a pod container.
@@ -346,6 +332,7 @@ struct DeletePodRequest {
 #[derive(Debug, Serialize, Deserialize)]
 struct DeletePodResponse {
     deleted: bool,
+    warnings: Vec<String>,
 }
 
 /// Response body for delete_all_pods endpoint.
@@ -357,9 +344,9 @@ struct DeleteAllPodsResponse {
 /// Whether listing may contact pod hosts.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub enum PodListMode {
-    /// Use cached status, querying hosts whose container IDs are not cached yet.
+    /// Use local state without contacting the backend.
     Cached,
-    /// Refresh container status from every host.
+    /// Discover pods and refresh status on the selected host.
     Sync,
     /// Use only local state, even when a host has never been queried.
     Offline,
@@ -368,6 +355,8 @@ pub enum PodListMode {
 /// Request body for list_pods endpoint.
 #[derive(Debug, Serialize, Deserialize)]
 struct ListPodsRequest {
+    #[serde(default)]
+    host: Option<Host>,
     repo_path: PathBuf,
     mode: PodListMode,
     sync_refs: bool,
@@ -512,7 +501,7 @@ struct PodReviewChangedRequest {
 }
 
 /// Request body for ensuring a daemon connection to a pod.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConnectPodRequest {
     pub pod_name: String,
     pub repo_path: PathBuf,
@@ -589,7 +578,7 @@ pub trait Daemon: Send + Sync + 'static {
         repo_path: PathBuf,
         wait: bool,
         forget: bool,
-    ) -> Result<()>;
+    ) -> Result<Vec<String>>;
 
     // GET /pod
     // Lists all pods for a given repository.
@@ -598,6 +587,14 @@ pub trait Daemon: Send + Sync + 'static {
         repo_path: PathBuf,
         mode: PodListMode,
         sync_refs: bool,
+    ) -> Result<Vec<PodInfo>>;
+
+    fn list_pods_on_host(
+        &self,
+        repo_path: PathBuf,
+        mode: PodListMode,
+        sync_refs: bool,
+        host: Option<Host>,
     ) -> Result<Vec<PodInfo>>;
 
     // POST /review
@@ -629,6 +626,7 @@ pub trait Daemon: Send + Sync + 'static {
     // POST /pod/connect
     // Probe the host and pod, restoring only failed or missing connections.
     fn connect_pod(&self, request: ConnectPodRequest) -> Result<()>;
+    fn inspect_pod(&self, request: ConnectPodRequest) -> Result<serde_json::Value>;
 
     // POST /pod/prepared-connection
     fn prepared_pod_connection(
@@ -915,7 +913,7 @@ impl Daemon for DaemonClient {
         repo_path: PathBuf,
         wait: bool,
         forget: bool,
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         let url = self.url.join("/pod")?;
         let description = format!("deleting pod '{}'", pod_name.0);
         let request = DeletePodRequest {
@@ -927,8 +925,8 @@ impl Daemon for DaemonClient {
 
         let response = send_rpc(self.client.delete(url).json(&request))?;
 
-        let _: DeletePodResponse = read_sse_result(response, &description)?;
-        Ok(())
+        let result: DeletePodResponse = read_sse_result(response, &description)?;
+        Ok(result.warnings)
     }
 
     fn list_pods(
@@ -937,8 +935,19 @@ impl Daemon for DaemonClient {
         mode: PodListMode,
         sync_refs: bool,
     ) -> Result<Vec<PodInfo>> {
+        self.list_pods_on_host(repo_path, mode, sync_refs, None)
+    }
+
+    fn list_pods_on_host(
+        &self,
+        repo_path: PathBuf,
+        mode: PodListMode,
+        sync_refs: bool,
+        host: Option<Host>,
+    ) -> Result<Vec<PodInfo>> {
         let url = self.url.join("/pod")?;
         let request = ListPodsRequest {
+            host,
             repo_path,
             mode,
             sync_refs,
@@ -1024,6 +1033,14 @@ impl Daemon for DaemonClient {
 
         let _: serde_json::Value = read_sse_result(response, "connecting to pod")?;
         Ok(())
+    }
+    fn inspect_pod(&self, request: ConnectPodRequest) -> Result<serde_json::Value> {
+        let response = send_rpc(
+            self.client
+                .get(self.url.join("/pod/metadata")?)
+                .json(&request),
+        )?;
+        read_sse_result(response, "reading pod creation metadata")
     }
 
     fn prepared_pod_connection(
@@ -1649,13 +1666,16 @@ async fn delete_pod_handler<D: Daemon>(
 ) -> Response {
     let name = request.pod_name.0.clone();
     streaming_result_response(format!("deleting pod '{name}'..."), move || {
-        daemon.delete_pod(
+        let warnings = daemon.delete_pod(
             request.pod_name,
             request.repo_path,
             request.wait,
             request.forget,
         )?;
-        Ok(DeletePodResponse { deleted: true })
+        Ok(DeletePodResponse {
+            deleted: true,
+            warnings,
+        })
     })
 }
 
@@ -1673,7 +1693,12 @@ async fn list_pods_handler<D: Daemon>(
     Json(request): Json<ListPodsRequest>,
 ) -> Response {
     streaming_result_response("listing pods...".into(), move || {
-        let pods = daemon.list_pods(request.repo_path, request.mode, request.sync_refs)?;
+        let pods = daemon.list_pods_on_host(
+            request.repo_path,
+            request.mode,
+            request.sync_refs,
+            request.host,
+        )?;
         Ok(ListPodsResponse { pods })
     })
 }
@@ -1733,6 +1758,15 @@ async fn connect_pod_handler<D: Daemon>(
     streaming_result_response(format!("connecting to pod '{name}'..."), move || {
         daemon.connect_pod(request)?;
         Ok(serde_json::Value::Null)
+    })
+}
+
+async fn inspect_pod_handler<D: Daemon>(
+    State(daemon): State<Arc<D>>,
+    Json(request): Json<ConnectPodRequest>,
+) -> Response {
+    streaming_result_response("reading pod creation metadata...".into(), move || {
+        daemon.inspect_pod(request)
     })
 }
 
@@ -2027,6 +2061,7 @@ where
             get(list_ports_handler::<D>).post(add_forwarded_port_handler::<D>),
         )
         .route("/pod/connect", post(connect_pod_handler::<D>))
+        .route("/pod/metadata", get(inspect_pod_handler::<D>))
         .route(
             "/pod/prepared-connection",
             post(prepared_pod_connection_handler::<D>),

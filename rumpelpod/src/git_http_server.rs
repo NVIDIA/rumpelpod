@@ -1,27 +1,13 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Git HTTP server for exposing host repositories to pods.
-//!
-//! Runs a single axum server that serves git repositories via
-//! git-http-backend CGI, allowing containers to fetch from and push to the host.
-//!
-//! Authentication uses bearer tokens: each pod is assigned a unique token
-//! when registered. The server maintains a mapping from tokens to pod info
-//! (git directory and pod name). When a request arrives, the server looks up
-//! the token to determine which repo to serve and which pod name to set.
-//!
-//! The server sets the `POD_NAME` environment variable when invoking git-http-backend,
-//! which is then available to git hooks for access control.
-//!
-//! The server can listen on TCP sockets (for local containers) or Unix sockets
-//! (for SSH remote port forwarding to remote containers).
-//!
-//! Additionally, the server implements a minimal Git LFS Batch API so that
-//! pods can download LFS objects from the host repo's `.git/lfs/` and
-//! upload new LFS objects.
+//! Serve checkout Git, LFS, and SSH agent endpoints over authenticated tunnels.
+//! Token lookup fixes the checkout and pod ref namespace. Delivery credentials
+//! cannot fetch host branches or download LFS objects. Server-controlled receive
+//! hooks validate updates before the repository's own hooks run.
 
 use std::collections::HashMap;
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -32,10 +18,10 @@ use rusqlite::Connection;
 use anyhow::{Context, Result};
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket};
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::State;
 use axum::http::{header, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::get;
 use axum::Router;
 use cgi_service::{CgiConfig, CgiService};
 use log::{debug, error, warn};
@@ -49,6 +35,7 @@ use tower_service::Service;
 
 use crate::async_runtime::RUNTIME;
 use crate::config::load_json_config;
+use crate::git_http::{RepositoryEndpoint, RepositoryOperation, RepositoryTarget};
 
 /// Locate git-http-backend by querying `git --exec-path`.
 fn git_http_backend_path() -> &'static str {
@@ -77,6 +64,7 @@ pub const POD_NAME_ENV: &str = "POD_NAME";
 /// Information about a registered pod.
 #[derive(Clone)]
 struct PodInfo {
+    protocol: crate::daemon::db::PodProtocol,
     /// Repository root used for configuration that applies to the pod.
     repo_path: PathBuf,
     /// Path to the host repository's `.git` directory.
@@ -85,6 +73,11 @@ struct PodInfo {
     submodule_git_dirs: Vec<(String, PathBuf)>,
     /// Name of the pod (used for access control in hooks).
     pod_name: String,
+    instance: String,
+    source_access: bool,
+    binding_id: crate::daemon::db::PodId,
+    checkout_id: String,
+    store_id: String,
 }
 
 enum SshAgentBackend {
@@ -108,19 +101,20 @@ struct AmbientSshAgentState {
     candidates: Vec<AmbientSshAgentCandidate>,
 }
 
-/// Daemon-lifetime, per-user candidates supplied by clients.
+/// Daemon-lifetime candidates scoped to the checkout that supplied them.
 ///
 /// Registration does not touch the socket. The first agent request from a pod
 /// probes candidates from newest to oldest and discards ones that no longer
 /// answer the SSH agent protocol.
 #[derive(Clone, Default)]
 pub struct AmbientSshAgents {
-    state: Arc<Mutex<AmbientSshAgentState>>,
+    state: Arc<Mutex<HashMap<PathBuf, AmbientSshAgentState>>>,
 }
 
 impl AmbientSshAgents {
-    pub fn remember(&self, socket_path: PathBuf) {
-        let mut state = self.state.lock().unwrap();
+    pub fn remember(&self, repo_path: &Path, socket_path: PathBuf) {
+        let mut states = self.state.lock().unwrap();
+        let state = states.entry(repo_path.to_path_buf()).or_default();
         state
             .candidates
             .retain(|candidate| candidate.socket_path != socket_path);
@@ -139,15 +133,23 @@ impl AmbientSshAgents {
         }
     }
 
-    async fn connect_latest_live(&self) -> Option<tokio::net::UnixStream> {
+    async fn connect_latest_live(&self, repo_path: &Path) -> Option<tokio::net::UnixStream> {
         loop {
-            let candidate = self.state.lock().unwrap().candidates.last().cloned()?;
+            let candidate = self
+                .state
+                .lock()
+                .unwrap()
+                .get(repo_path)?
+                .candidates
+                .last()
+                .cloned()?;
             match connect_and_probe_ssh_agent(&candidate.socket_path).await {
                 Ok(agent) => return Some(agent),
                 Err(error) => {
                     let path = candidate.socket_path.display();
                     debug!("ambient ssh-agent candidate {path} is unavailable: {error:#}");
-                    let mut state = self.state.lock().unwrap();
+                    let mut states = self.state.lock().unwrap();
+                    let state = states.get_mut(repo_path)?;
                     if state
                         .candidates
                         .last()
@@ -217,13 +219,37 @@ impl SharedGitServerState {
         drop(conn);
 
         let repo_path = PathBuf::from(&record.repo_path);
-        let git_dir = std::fs::canonicalize(repo_path.join(".git")).with_context(|| {
-            let repo_path = repo_path.display();
-            format!("resolving Git directory for {repo_path}")
-        })?;
+        if !crate::pod_metadata::checkout_matches(
+            &repo_path,
+            &record.checkout_id,
+            &record.store_id,
+        )? {
+            return Ok(None);
+        }
+        let instance = crate::pod_metadata::instance_id(&record.token);
+        if !crate::pod_metadata::owns_refs(&repo_path, &record.name, &instance)? {
+            return Ok(None);
+        }
+        let git_dir = std::fs::canonicalize(crate::gateway::resolve_git_dir(&repo_path)?)
+            .with_context(|| {
+                let repo_path = repo_path.display();
+                format!("resolving Git directory for {repo_path}")
+            })?;
         let submodule_git_dirs = crate::gateway::resolve_submodule_git_dirs(&repo_path);
 
+        let source_access = token
+            == if record.git_token.is_empty() {
+                &record.token
+            } else {
+                &record.git_token
+            };
         Ok(Some(PodInfo {
+            protocol: record.protocol,
+            binding_id: record.id,
+            checkout_id: record.checkout_id,
+            store_id: record.store_id,
+            instance,
+            source_access,
             repo_path,
             git_dir,
             submodule_git_dirs,
@@ -331,20 +357,12 @@ impl Drop for GitHttpServer {
     }
 }
 
-/// Build the axum router with LFS routes and the git-http-backend fallback.
+/// Repository endpoints share one parser before Git or LFS dispatch.
 fn build_router(
     state: SharedGitServerState,
     llm_cache_proxy: Option<crate::llm::cache_proxy::LlmCacheProxyState>,
 ) -> Router {
     let mut router = Router::new()
-        .route(
-            "/rumpelpod.git/info/lfs/objects/batch",
-            post(lfs_batch_handler),
-        )
-        .route(
-            "/rumpelpod.git/lfs/objects/{oid}",
-            get(lfs_download_handler).put(lfs_upload_handler),
-        )
         .route("/ssh-agent", get(ssh_agent_handler))
         .fallback(handle_request)
         .with_state(state);
@@ -476,14 +494,11 @@ fn lfs_json_response(status: StatusCode, body: &impl Serialize) -> Response {
 /// storage and returns a download URL.  For uploads, returns an upload URL
 /// (or omits `actions` if the object already exists).
 async fn lfs_batch_handler(
-    State(state): State<SharedGitServerState>,
+    info: PodInfo,
+    token: String,
+    lfs_base: &str,
     req: Request<Body>,
 ) -> Response {
-    let (info, token) = match authenticate(&state, &req) {
-        Ok(r) => r,
-        Err(resp) => return *resp,
-    };
-
     let host_header = req
         .headers()
         .get(header::HOST)
@@ -492,7 +507,6 @@ async fn lfs_batch_handler(
         .to_string();
 
     let auth_value = format!("Bearer {token}");
-
     let body_bytes = match axum::body::to_bytes(req.into_body(), 1024 * 1024).await {
         Ok(b) => b,
         Err(_) => return StatusCode::BAD_REQUEST.into_response(),
@@ -503,6 +517,9 @@ async fn lfs_batch_handler(
         Err(_) => return StatusCode::BAD_REQUEST.into_response(),
     };
 
+    if !info.source_access && batch_req.operation != "upload" {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let mut response_objects = Vec::new();
 
     for obj in &batch_req.objects {
@@ -521,7 +538,7 @@ async fn lfs_batch_handler(
                         "download".to_string(),
                         LfsAction {
                             href: format!(
-                                "http://{}/rumpelpod.git/lfs/objects/{}",
+                                "http://{}{lfs_base}/lfs/objects/{}",
                                 host_header, obj.oid
                             ),
                             header: Some(headers),
@@ -563,7 +580,7 @@ async fn lfs_batch_handler(
                         "upload".to_string(),
                         LfsAction {
                             href: format!(
-                                "http://{}/rumpelpod.git/lfs/objects/{}",
+                                "http://{}{lfs_base}/lfs/objects/{}",
                                 host_header, obj.oid
                             ),
                             header: Some(headers),
@@ -605,17 +622,11 @@ async fn lfs_batch_handler(
 /// Handle `GET /rumpelpod.git/lfs/objects/:oid`.
 ///
 /// Serves the LFS object from the host repo's `.git/lfs/` storage.
-async fn lfs_download_handler(
-    State(state): State<SharedGitServerState>,
-    AxumPath(oid): AxumPath<String>,
-    req: Request<Body>,
-) -> Response {
-    let (info, _) = match authenticate(&state, &req) {
-        Ok(r) => r,
-        Err(resp) => return *resp,
-    };
-
-    let file_path = match lfs_object_path(&info.git_dir, &oid) {
+async fn lfs_download_handler(info: PodInfo, oid: &str) -> Response {
+    if !info.source_access {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let file_path = match lfs_object_path(&info.git_dir, oid) {
         Some(path) => path,
         None => return StatusCode::BAD_REQUEST.into_response(),
     };
@@ -623,15 +634,20 @@ async fn lfs_download_handler(
         return StatusCode::NOT_FOUND.into_response();
     }
 
-    match tokio::fs::read(&file_path).await {
-        Ok(data) => (
+    let read = tokio::task::spawn_blocking(move || std::fs::read(file_path)).await;
+    match read {
+        Ok(Ok(data)) => (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "application/octet-stream")],
             data,
         )
             .into_response(),
-        Err(e) => {
+        Ok(Err(e)) => {
             warn!("Failed to read LFS object {oid}: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+        Err(e) => {
+            warn!("LFS download task failed for {oid}: {e}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }
@@ -641,17 +657,8 @@ async fn lfs_download_handler(
 ///
 /// Reads the request body, verifies the SHA-256 digest matches the OID, and
 /// writes the object into the host repo's `.git/lfs/` storage.
-async fn lfs_upload_handler(
-    State(state): State<SharedGitServerState>,
-    AxumPath(oid): AxumPath<String>,
-    req: Request<Body>,
-) -> Response {
-    let (info, _) = match authenticate(&state, &req) {
-        Ok(r) => r,
-        Err(resp) => return *resp,
-    };
-
-    let obj_path = match lfs_object_path(&info.git_dir, &oid) {
+async fn lfs_upload_handler(info: PodInfo, oid: &str, req: Request<Body>) -> Response {
+    let obj_path = match lfs_object_path(&info.git_dir, oid) {
         Some(path) => path,
         None => return StatusCode::BAD_REQUEST.into_response(),
     };
@@ -676,8 +683,20 @@ async fn lfs_upload_handler(
         }
     }
 
-    match tokio::fs::write(&obj_path, &body_bytes).await {
-        Ok(_) => StatusCode::OK.into_response(),
+    let write = tokio::task::spawn_blocking(move || -> Result<()> {
+        let parent = obj_path.parent().context("LFS object has no directory")?;
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        file.write_all(&body_bytes)?;
+        file.persist(&obj_path)?;
+        Ok(())
+    })
+    .await;
+    match write {
+        Ok(Ok(())) => StatusCode::OK.into_response(),
+        Ok(Err(e)) => {
+            warn!("Failed to store LFS object {oid}: {e:#}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
         Err(e) => {
             warn!("Failed to write LFS object {oid}: {e}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -687,26 +706,78 @@ async fn lfs_upload_handler(
 
 /// Handle an incoming request by validating the bearer token and dispatching to git-http-backend.
 async fn handle_request(State(state): State<SharedGitServerState>, req: Request<Body>) -> Response {
-    // Extract bearer token from Authorization header
-    let auth_header = req
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|h| h.to_str().ok());
-
-    let token = match auth_header {
-        Some(h) if h.starts_with("Bearer ") => &h[7..],
-        _ => return StatusCode::UNAUTHORIZED.into_response(),
+    let path = req.uri().path().to_string();
+    let Ok(endpoint) = RepositoryEndpoint::parse(&path) else {
+        return StatusCode::NOT_FOUND.into_response();
     };
-
-    // Look up pod info
-    let info = match state.get_pod_info(token) {
-        Ok(Some(info)) => info,
-        Ok(None) => return StatusCode::UNAUTHORIZED.into_response(),
-        Err(error) => {
-            warn!("Failed to load pod information: {error:#}");
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    let (mut info, token) = match authenticate(&state, &req) {
+        Ok(info) => info,
+        Err(response) => return *response,
+    };
+    let Some(served_git_dir) = endpoint.repository.resolve(&info) else {
+        return (
+            StatusCode::NOT_FOUND,
+            "repository or submodule is not registered in this checkout",
+        )
+            .into_response();
+    };
+    if let Some(store) = endpoint.store {
+        match crate::pod_metadata::ref_store_matches(&served_git_dir, store) {
+            Ok(true) => {}
+            Ok(false) => {
+                return (
+                    StatusCode::CONFLICT,
+                    "The delivery Git store changed. Run rumpel list --sync.",
+                )
+                    .into_response()
+            }
+            Err(error) => {
+                warn!("Cannot validate delivery Git store: {error:#}");
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
         }
+    }
+    if endpoint.delivery {
+        info.source_access = false;
+    }
+    if !matches!(endpoint.operation, RepositoryOperation::Git(_)) {
+        // LFS objects belong to the common store. Git itself still uses the
+        // private directory so linked worktrees retain their own HEADs.
+        info.git_dir = match git2::Repository::open(&served_git_dir) {
+            Ok(repository) => repository.commondir().to_path_buf(),
+            Err(error) => {
+                warn!("Cannot resolve LFS object store: {error}");
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+        };
+    }
+    let service = match endpoint.operation {
+        RepositoryOperation::LfsBatch => {
+            if req.method() != axum::http::Method::POST {
+                return StatusCode::METHOD_NOT_ALLOWED.into_response();
+            }
+            return lfs_batch_handler(info, token, endpoint.base_path, req).await;
+        }
+        RepositoryOperation::LfsObject(oid) => {
+            return match *req.method() {
+                axum::http::Method::GET => lfs_download_handler(info, oid).await,
+                axum::http::Method::PUT => lfs_upload_handler(info, oid, req).await,
+                _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+            };
+        }
+        RepositoryOperation::Git(service) => service,
     };
+    let delivery = !info.source_access;
+    if delivery
+        && !(service == "/git-receive-pack"
+            || (service == "/info/refs" && req.uri().query() == Some("service=git-receive-pack")))
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            "This checkout only receives pod branches.",
+        )
+            .into_response();
+    }
     let daemon_socket = match crate::daemon::socket_path() {
         Ok(path) => path,
         Err(error) => {
@@ -715,78 +786,169 @@ async fn handle_request(State(state): State<SharedGitServerState>, req: Request<
         }
     };
 
-    // Resolve the git directory for this request.  The URL path
-    // determines whether this targets the main repo or a submodule:
-    //   /rumpelpod.git/...                          -> main repo
-    //   /submodules/<displaypath>/rumpelpod.git/... -> submodule
-    let uri_path = req.uri().path();
-    let served_git_dir = resolve_git_dir_for_request(uri_path, &info);
+    let legacy_fetch = info.protocol == crate::daemon::db::PodProtocol::Legacy
+        && (service == "/git-upload-pack"
+            || (service == "/info/refs" && req.uri().query() == Some("service=git-upload-pack")));
+    let legacy_advertisement = legacy_fetch && service == "/info/refs";
 
-    // Keep refs/rumpelpod/host-head in sync with HEAD so pods always
-    // see the current commit when fetching, even in detached-HEAD state.
-    let host_head_dir = served_git_dir.clone();
-    let _ = tokio::task::spawn_blocking(move || {
-        let dir = host_head_dir.to_string_lossy().to_string();
-        let _ = std::process::Command::new("git")
-            .args([
-                "--git-dir",
-                &dir,
-                "update-ref",
-                "refs/rumpelpod/host-head",
-                "HEAD",
-            ])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-    })
-    .await;
-
-    // Configure CGI service for this specific pod.
-    // http.receivepack is passed via env vars so we do not need to
-    // modify the host repo's git config.
-    //
-    // git-http-backend uses GIT_PROJECT_ROOT + the first URL path
-    // component to locate the repo.  We set the project root to the
-    // PARENT of the served git dir and rewrite the URL to use the
-    // git dir's basename (typically ".git" or "modules/<name>").
-    let project_root = served_git_dir
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| PathBuf::from("/"));
-    let git_dir_name = served_git_dir
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| ".git".to_string());
-
-    let new_path = rewrite_url_path(uri_path, &git_dir_name);
-    let (mut parts, body) = req.into_parts();
+    // PATH_TRANSLATED carries the resolved filesystem path. Encoding that
+    // directory as a URL would make CGI confuse literal spaces and percent
+    // signs with URL escapes in submodule directory names.
+    let translated_path = format!("{}{service}", served_git_dir.display());
+    let new_path = format!("/rumpelpod.git{service}");
+    let (mut parts, mut body) = req.into_parts();
+    if legacy_fetch {
+        parts.headers.remove("git-protocol");
+        if service == "/git-upload-pack" {
+            let bytes = match axum::body::to_bytes(body, 64 * 1024 * 1024).await {
+                Ok(bytes) => bytes,
+                Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+            };
+            let encoding = parts
+                .headers
+                .get(header::CONTENT_ENCODING)
+                .and_then(|value| value.to_str().ok());
+            let decoded = match encoding {
+                None | Some("identity") => bytes.to_vec(),
+                Some(value) if value.eq_ignore_ascii_case("gzip") => {
+                    let mut decoded = Vec::new();
+                    if flate2::read::GzDecoder::new(bytes.as_ref())
+                        .take(64 * 1024 * 1024 + 1)
+                        .read_to_end(&mut decoded)
+                        .is_err()
+                        || decoded.len() > 64 * 1024 * 1024
+                    {
+                        return StatusCode::BAD_REQUEST.into_response();
+                    }
+                    decoded
+                }
+                Some(_) => return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response(),
+            };
+            let translated = match crate::git_http::legacy_fetch_request(&decoded) {
+                Ok(translated) => translated,
+                Err(error) => {
+                    warn!("Invalid legacy Git request: {error:#}");
+                    return StatusCode::BAD_REQUEST.into_response();
+                }
+            };
+            parts.headers.remove(header::CONTENT_ENCODING);
+            parts.headers.remove(header::CONTENT_LENGTH);
+            parts.headers.remove(header::TRANSFER_ENCODING);
+            parts
+                .headers
+                .insert(header::CONTENT_LENGTH, translated.len().into());
+            body = Body::from(translated);
+        }
+    }
     // Preserve the query string when rewriting the URI.
     let new_uri_str = match parts.uri.query() {
         Some(q) => format!("{new_path}?{q}"),
         None => new_path,
     };
-    if let Ok(new_uri) = new_uri_str.parse::<axum::http::Uri>() {
-        parts.uri = new_uri;
-    }
+    parts.uri = match new_uri_str.parse::<axum::http::Uri>() {
+        Ok(uri) => uri,
+        Err(error) => {
+            warn!("Cannot construct Git backend path: {error}");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
     let req = Request::from_parts(parts, body);
 
-    let cgi_config = CgiConfig::new(git_http_backend_path())
-        .env("GIT_PROJECT_ROOT", project_root.to_string_lossy())
+    let executable = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(error) => {
+            warn!("Cannot locate Git backend wrapper: {error}");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    let hooks = match crate::gateway::receive_hooks(&served_git_dir) {
+        Ok(hooks) => hooks,
+        Err(error) => {
+            warn!("Cannot prepare receive hooks: {error:#}");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    let user_config_count = if delivery { 4 } else { 1 };
+    let cgi_config = CgiConfig::new(executable.to_string_lossy())
+        .args(vec!["git-hook".into(), "host-backend".into()])
+        .env("RUMPELPOD_GIT_BACKEND", git_http_backend_path())
+        .env(
+            "RUMPELPOD_BINDING_DB",
+            crate::daemon::db::db_path()
+                .expect("database path")
+                .to_string_lossy(),
+        )
+        .env(
+            "RUMPELPOD_BINDING_ID",
+            if !info.checkout_id.is_empty() {
+                i64::from(info.binding_id).to_string()
+            } else {
+                String::new()
+            },
+        )
+        .env("RUMPELPOD_CHECKOUT_ID", &info.checkout_id)
+        .env("RUMPELPOD_STORE_ID", &info.store_id)
+        .env("RUMPELPOD_REF_REPO", info.repo_path.to_string_lossy())
+        .env("RUMPELPOD_DELIVERY_STORE", endpoint.store.unwrap_or(""))
+        .env("RUMPELPOD_SERVED_GIT_DIR", served_git_dir.to_string_lossy())
+        .env("RUMPELPOD_REF_INSTANCE", &info.instance)
+        .env("PATH_TRANSLATED", translated_path)
         .env("GIT_HTTP_EXPORT_ALL", "")
         .env(POD_NAME_ENV, &info.pod_name)
         .env(
             crate::daemon::SOCKET_PATH_ENV,
             daemon_socket.to_string_lossy(),
         )
-        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_COUNT", (user_config_count + 1).to_string())
         .env("GIT_CONFIG_KEY_0", "http.receivepack")
         .env("GIT_CONFIG_VALUE_0", "true")
+        .env("GIT_CONFIG_KEY_1", "receive.hideRefs")
+        .env("GIT_CONFIG_VALUE_1", "refs/")
+        .env("GIT_CONFIG_KEY_2", "receive.hideRefs")
+        .env("GIT_CONFIG_VALUE_2", "!refs/rumpelpod/")
+        .env("GIT_CONFIG_KEY_3", "transfer.hideRefs")
+        .env("GIT_CONFIG_VALUE_3", "HEAD")
+        .env(
+            format!("GIT_CONFIG_KEY_{user_config_count}"),
+            "core.hooksPath",
+        )
+        .env(
+            format!("GIT_CONFIG_VALUE_{user_config_count}"),
+            hooks.managed.to_string_lossy(),
+        )
+        .env("RUMPELPOD_USER_CONFIG_COUNT", user_config_count.to_string())
+        .env("RUMPELPOD_USER_HOOKS", hooks.user.to_string_lossy())
+        .env("RUMPELPOD_HOOK_BINARY", executable.to_string_lossy())
         .script_name("");
 
+    let cgi_config = if legacy_fetch {
+        cgi_config.env("GIT_PROTOCOL", "version=0")
+    } else {
+        cgi_config
+    };
     let mut cgi_service = CgiService::with_config(cgi_config);
 
-    // Call the CGI service
     match cgi_service.call(req).await {
+        Ok(response) if legacy_advertisement && response.status().is_success() => {
+            let response = response.into_response();
+            let (mut parts, body) = response.into_parts();
+            let advertisement = match axum::body::to_bytes(body, 64 * 1024 * 1024).await {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    warn!("Cannot read legacy Git advertisement: {error}");
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+            };
+            let translated = match crate::git_http::legacy_advertisement(&advertisement) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    warn!("Cannot translate legacy Git advertisement: {error:#}");
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+            };
+            parts.headers.remove(header::CONTENT_LENGTH);
+            Response::from_parts(parts, Body::from(translated))
+        }
         Ok(response) => response.into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
@@ -794,54 +956,16 @@ async fn handle_request(State(state): State<SharedGitServerState>, req: Request<
 
 // -- URL routing helpers ------------------------------------------------------
 
-/// Determine the git directory to serve for a given request URL path.
-///
-/// `/rumpelpod.git/...` routes to the main repo's git dir.
-/// `/submodules/<displaypath>/rumpelpod.git/...` routes to the matching
-/// submodule's git dir.  Falls back to the main repo for unrecognized paths.
-fn resolve_git_dir_for_request(uri_path: &str, info: &PodInfo) -> PathBuf {
-    // Extract the displaypath between "/submodules/" and "/rumpelpod.git".
-    let submodule_path = uri_path
-        .strip_prefix("/submodules/")
-        .and_then(|rest| rest.find("/rumpelpod.git").map(|pos| &rest[..pos]));
-
-    match submodule_path {
-        Some(displaypath) => {
-            match info
+impl RepositoryTarget<'_> {
+    fn resolve(&self, info: &PodInfo) -> Option<PathBuf> {
+        match self {
+            Self::Root => Some(info.git_dir.clone()),
+            Self::Submodule(displaypath) => info
                 .submodule_git_dirs
                 .iter()
-                .find(|(dp, _)| dp == displaypath)
-            {
-                Some((_, git_dir)) => git_dir.clone(),
-                // Pod requested a submodule the daemon did not register.
-                // This should not happen in normal operation.
-                None => {
-                    warn!("submodule '{displaypath}' not registered, serving main repo");
-                    info.git_dir.clone()
-                }
-            }
+                .find(|(path, _)| path == displaypath.as_ref())
+                .map(|(_, directory)| directory.clone()),
         }
-        // Main repo request (/rumpelpod.git/...) or unrecognized path.
-        None => info.git_dir.clone(),
-    }
-}
-
-/// Rewrite the URL path so git-http-backend finds the repo.
-///
-/// Replaces the repo-name portion of the path (e.g. `repo.git` or
-/// `submodules/foo/rumpelpod.git`) with the actual git dir basename so
-/// that `GIT_PROJECT_ROOT/<basename>` resolves to the correct directory.
-fn rewrite_url_path(uri_path: &str, git_dir_name: &str) -> String {
-    // Find where the git service path starts (after the repo name).
-    let service_start = uri_path
-        .find("/info/")
-        .or_else(|| uri_path.find("/git-"))
-        .or_else(|| uri_path.find("/HEAD"))
-        .or_else(|| uri_path.find("/objects/"));
-
-    match service_start {
-        Some(pos) => format!("/{git_dir_name}{}", &uri_path[pos..]),
-        None => format!("/{git_dir_name}"),
     }
 }
 
@@ -902,7 +1026,10 @@ async fn ssh_agent_handler(
                 }
             }
             SshAgentBackend::Ambient => {
-                if let Some(agent) = ambient_ssh_agents.connect_latest_live().await {
+                if let Some(agent) = ambient_ssh_agents
+                    .connect_latest_live(&info.repo_path)
+                    .await
+                {
                     ssh_agent_bridge(socket, agent).await;
                 } else {
                     close_ssh_agent_websocket(socket).await;

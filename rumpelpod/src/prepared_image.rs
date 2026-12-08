@@ -7,7 +7,7 @@
 //! every time a container is created.
 
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -32,7 +32,7 @@ const CLAUDE_CODE_DIST_BUCKET: &str =
 
 /// Bump this when the Dockerfile template or provisioning changes in a way that
 /// invalidates previously built prepared images.
-const SCHEMA_VERSION: u32 = 13;
+const SCHEMA_VERSION: u32 = 14;
 
 /// File baked into the prepared image listing the container env var
 /// names the daemon resolved from `containerEnv` and `--env-file` at
@@ -443,8 +443,8 @@ fn compute_prepared_tag(
 
 /// Generate the Dockerfile content for the prepared image.
 ///
-/// In local clone mode, the host `.git` dir travels as a `gateway-git/`
-/// copy in the build context, exposed through the `gateway` stage and bind-mounted into
+/// In local clone mode, a portable bare snapshot travels as `gateway-git/`
+/// in the build context, exposed through the `gateway` stage and bind-mounted into
 /// the prepare-image step, so its contents never end up in a layer of
 /// the prepared image.  A named build context would avoid the copy but
 /// Podman's remote API does not transfer additional build contexts, so
@@ -632,32 +632,98 @@ fn assemble_build_context(
         .context("writing container-env-keys to build context")?;
 
     match workspace_clone {
-        WorkspaceCloneMode::Local => copy_git_dir_into_context(git_dir, tmp.path())?,
+        WorkspaceCloneMode::Local => export_git_snapshot(git_dir, tmp.path())?,
         WorkspaceCloneMode::Skip => {}
     }
 
     Ok(tmp)
 }
 
-/// Copy the `.git` dir into the build context as `gateway-git/`.
-///
-/// A named build context would avoid this copy, but Podman's remote
-/// API cannot transfer additional build contexts, so the git dir
-/// travels inside the main context for every engine.  The copy is a
-/// snapshot: builds do not see concurrent mutation of the live `.git`.
-fn copy_git_dir_into_context(git_dir: &Path, build_context: &Path) -> Result<()> {
+/// Export Git's reachable data rather than copying a private Git directory.
+/// Linked worktrees keep their objects elsewhere, and a copied directory can
+/// also retain alternates, credentials, hooks, or rumpelpod's checkout identity.
+fn export_git_snapshot(git_dir: &Path, build_context: &Path) -> Result<()> {
     let resolved = fs::canonicalize(git_dir).with_context(|| {
         let dir = git_dir.display();
         format!("resolving git dir {dir}")
     })?;
-    let source = resolved.display();
+    let source = git2::Repository::open(&resolved).context("opening source Git repository")?;
     let dest = build_context.join("gateway-git");
-    Command::new("cp")
-        .arg("-a")
+    let mut clone = Command::new("git");
+    // Repository-specific process state must not redirect the destination's
+    // object writes into a source store outside the build context.
+    for key in [
+        "GIT_DIR",
+        "GIT_COMMON_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ] {
+        clone.env_remove(key);
+    }
+    clone
+        .args([
+            "clone",
+            "--mirror",
+            "--no-local",
+            "--template=",
+            "--origin",
+            "snapshot-source",
+            "--",
+        ])
         .arg(&resolved)
         .arg(&dest)
         .success()
-        .with_context(|| format!("copying git dir {source} into build context"))?;
+        .context("exporting an independent Git snapshot for the image")?;
+    Command::new("git")
+        .args(["config", "--file"])
+        .arg(dest.join("config"))
+        .args(["--remove-section", "remote.snapshot-source"])
+        .success()
+        .context("removing the snapshot's source connection")?;
+
+    let cache = source.commondir().join("lfs/objects");
+    match fs::metadata(&cache) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => {
+            return Err(anyhow::anyhow!(
+                "The Git LFS object cache is not a directory."
+            ))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).context("reading the Git LFS object cache"),
+    }
+    for oid in crate::git::lfs_oids_in_repository(&dest)? {
+        let suffix = Path::new(&oid[..2]).join(&oid[2..4]).join(&oid);
+        let mut input = match fs::File::open(cache.join(&suffix)) {
+            Ok(file) => file,
+            // Historical payloads can be intentionally absent from a partial
+            // LFS cache. The build clone decides which payloads it needs.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error).with_context(|| format!("reading cached LFS object {oid}"))
+            }
+        };
+        let target = dest.join("lfs/objects").join(suffix);
+        fs::create_dir_all(target.parent().context("LFS object has no directory")?)?;
+        let mut output = fs::File::create(&target)?;
+        let mut digest = Sha256::new();
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            let count = input.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            digest.update(&buffer[..count]);
+            output.write_all(&buffer[..count])?;
+        }
+        if hex::encode(digest.finalize()) != oid {
+            return Err(anyhow::anyhow!(
+                "Cached LFS object {oid} has unexpected contents."
+            ));
+        }
+    }
     Ok(())
 }
 

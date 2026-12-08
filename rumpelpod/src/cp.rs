@@ -195,12 +195,12 @@ pub fn cp(cmd: &CpCommand) -> Result<()> {
     };
 
     let repo_root = get_repo_root()?;
-    let (connection, client) = match enter::prepared_pod_connection(pod_name, &repo_root)? {
+    let (connection, client) = match enter::prepared_pod_connection(pod_name, &repo_root, None)? {
         Some(prepared) => prepared,
         None => {
             let socket_path = daemon::socket_path()?;
             let client = DaemonClient::new_unix(&socket_path);
-            let pods = client.list_pods(repo_root, PodListMode::Sync, false)?;
+            let pods = client.list_pods(repo_root, PodListMode::Offline, false)?;
             if !pods.iter().any(|p| p.name == pod_name) {
                 return Err(anyhow::anyhow!("pod '{pod_name}' does not exist"));
             }

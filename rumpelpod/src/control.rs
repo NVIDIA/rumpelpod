@@ -65,8 +65,8 @@ pub(crate) async fn phase<F: Future>(name: &'static str, future: F) -> F::Output
     future.await
 }
 
-// Only use for queries and transport setup that are safe to abandon. A local
-// child exiting does not establish whether a remote lifecycle mutation finished.
+// Use for queries, transport setup, or identity-scoped deletion that retains
+// its retry record. Child exit does not prove a remote mutation has finished.
 // Builds, uploads, hooks, and arbitrary execs must retain their own semantics.
 pub(crate) async fn bounded<T>(
     name: &'static str,

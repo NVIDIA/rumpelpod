@@ -4,7 +4,8 @@ The local CLI sends its build ID in the `X-Rumpel-Build` header on each daemon r
 The daemon checks the header before dispatch and requires its own build ID.
 Daemons released before this check ignore the header.
 The pod server can run a different release.
-When the daemon opens a pod connection, it selects the highest API number both sides support.
+When the daemon opens a pod connection, it selects the highest API both sides support
+for that pod's creation protocol.
 
 ## Negotiation
 
@@ -15,8 +16,23 @@ If there is no common API, the error shows the pod's full `rumpel --version` str
 If the response omits `build`, the error suggests v0.16.0.
 If discovery returns HTTP 404, the daemon uses the unversioned routes.
 The supported unversioned contract is v0.16.0.
-Earlier builds use those routes on a best-effort basis.
+Earlier releases use those routes on a best-effort basis. The pre-discovery
+multiclient preview also served its routes there. Its saved creation protocol
+identifies the multiclient contract.
 The pod proxy stores the selected base URL for exec, file transfers, event streams, and WebSockets.
+
+API 2 adds checkout registration (`POST /api/v2/clients`) and creation completion
+(`POST /api/v2/creation/complete`). Its `POST /api/v2/git/push` accepts the requesting
+checkout's capabilities so a sync delivers to the intended Git store. APIs 0 and 1
+retain the single-client gateway refresh and bodyless Git push used by earlier hosts.
+A current server running in a single-client pod advertises `[1, 0]`. A current
+server in a multiclient pod advertises `[2]` so an older host cannot accidentally
+apply single-client operations to a shared checkout.
+
+The tunnel starts before the pod HTTP server. A 0.16 host invokes `tunnel-server`
+without a client argument. A multiclient host supplies the checkout identity and route
+with `--client`. The saved pod binding determines how to start that tunnel. The daemon
+negotiates HTTP routes once it can reach the pod server.
 
 ## Release policy
 
@@ -33,7 +49,8 @@ When reviewing a change to a released contract, check its streaming requests, We
 | API | Routes | First released successor and date |
 | --- | --- | --- |
 | 0 | Unversioned routes as shipped in v0.16.0 | Pending release of API 1 |
-| 1 | `/api/v1` (in development) | None |
+| 1 | `/api/v1` (in development) | Pending release of API 2 |
+| 2 | `/api/v2` (multiclient) | None |
 
 ## Integration tests
 

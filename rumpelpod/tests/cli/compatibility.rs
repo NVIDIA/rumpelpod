@@ -17,7 +17,9 @@ use rumpelpod::daemon::SOCKET_PATH_ENV;
 use rumpelpod::CommandExt;
 use rumpelpod_release_fixtures::releases;
 
-use crate::common::{pod_command, write_test_devcontainer, TestDaemon, TestHome, TestRepo};
+use crate::common::{
+    launch_pod_via_daemon, pod_command, write_test_devcontainer, TestDaemon, TestHome, TestRepo,
+};
 use crate::executor::{executor_supports_stop, ExecutorResources};
 
 pub(super) fn legacy_fixture(contract: &str) -> PathBuf {
@@ -38,7 +40,7 @@ fn api_fixtures() -> impl Iterator<Item = (&'static str, PathBuf)> {
     })
 }
 
-fn native_name() -> &'static str {
+pub(super) fn native_name() -> &'static str {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => "rumpel-linux-amd64",
         ("linux", "aarch64") => "rumpel-linux-arm64",
@@ -182,7 +184,7 @@ fn released_host_operates_current_pod_server() {
         }
         fs::remove_file(&bin).unwrap();
         symlink(distribution.path().join("rumpel"), &bin).unwrap();
-        let daemon = TestDaemon::start(&home);
+        let mut daemon = TestDaemon::start(&home);
         assert!(String::from_utf8_lossy(
             &pod_command(&repo, &daemon)
                 .arg("--version")
@@ -206,6 +208,93 @@ fn released_host_operates_current_pod_server() {
             .success()
             .unwrap();
         assert_eq!(observed, expected);
+        Command::new("git")
+            .args(["commit", "--allow-empty", "-m", "source after startup"])
+            .current_dir(repo.path())
+            .success()
+            .unwrap();
+        let host_head = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(repo.path())
+            .success()
+            .unwrap();
+        let fetched = pod_command(&repo, &daemon)
+            .args([
+                "exec",
+                "test",
+                "--",
+                "sh",
+                "-ec",
+                "git fetch host && git rev-parse host/HEAD",
+            ])
+            .success()
+            .unwrap();
+        assert_eq!(fetched, host_head);
+
+        // Check the commit hook and the released daemon's bodyless /git/push separately.
+        for (message, hooks) in [("automatic delivery", true), ("list sync", false)] {
+            let mut cmd = pod_command(&repo, &daemon);
+            cmd.args(["exec", "test", "--", "git"]);
+            if !hooks {
+                cmd.args(["-c", "core.hooksPath=/dev/null"]);
+            }
+            cmd.args(["commit", "--allow-empty", "--no-verify", "-m", message])
+                .success()
+                .unwrap();
+            if !hooks {
+                pod_command(&repo, &daemon)
+                    .args(["list", "--sync"])
+                    .success()
+                    .unwrap();
+            }
+            let delivered = Command::new("git")
+                .args(["log", "-1", "--format=%s", "refs/rumpelpod/test@test"])
+                .current_dir(repo.path())
+                .success()
+                .unwrap();
+            assert_eq!(String::from_utf8(delivered).unwrap().trim(), message);
+        }
+        // The same server can negotiate v1 after the single-client host upgrades.
+        daemon.kill();
+        drop(daemon);
+        fs::remove_file(&bin).unwrap();
+        symlink(&current, &bin).unwrap();
+        let daemon = TestDaemon::start(&home);
+        let prepared = launch_pod_via_daemon(&repo, &daemon, "test");
+        let endpoint = url::Url::parse(&prepared.container_url).unwrap();
+        assert_eq!(endpoint.path(), "/api/v1");
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap();
+        let discovery = client
+            .get(endpoint.join("/compat").unwrap())
+            .bearer_auth(&prepared.container_token)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<serde_json::Value>()
+            .unwrap();
+        assert_eq!(discovery["apis"], serde_json::json!([1, 0]));
+        assert_eq!(
+            client
+                .get(endpoint.join("/api/v1/state").unwrap())
+                .bearer_auth(&prepared.container_token)
+                .send()
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .post(endpoint.join("/api/v2/clients").unwrap())
+                .bearer_auth(&prepared.container_token)
+                .send()
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
         pod_command(&repo, &daemon)
             .args(["delete", "--force", "--wait", "test"])
             .success()

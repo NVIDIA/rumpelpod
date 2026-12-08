@@ -14,6 +14,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::git::{GitIdentity, GitRemote};
 
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RefreshGatewayRequest {
+    pub base_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterClientRequest {
+    pub client: crate::pod_metadata::ClientRoute,
+    pub base_url: String,
+}
+
 // ---------------------------------------------------------------------------
 // Filesystem
 // ---------------------------------------------------------------------------
@@ -213,16 +224,6 @@ pub enum CodexState {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct NotifyCodexStateRequest {
     pub state: CodexState,
-}
-
-// ---------------------------------------------------------------------------
-// Gateway tunnel
-// ---------------------------------------------------------------------------
-
-/// Pod-local notification that the gateway tunnel has a new base URL.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct RefreshGatewayRequest {
-    pub base_url: String,
 }
 
 // ---------------------------------------------------------------------------

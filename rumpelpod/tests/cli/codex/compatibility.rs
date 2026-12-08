@@ -3,48 +3,60 @@
 
 //! Exercise the current host against a real pod binary from before native mode.
 
+use std::fs;
+use std::os::unix::fs::symlink;
 use std::time::Duration;
 
 use indoc::indoc;
 use rumpelpod::CommandExt;
 
-use super::common::{setup_codex_test_repo, CodexSession};
-use crate::common::pod_command;
-use crate::executor::executor_supports_stop;
+use super::common::{setup_controlled_home, CodexSession};
+use crate::common::{pod_command, write_test_devcontainer, TestDaemon, TestHome, TestRepo};
+use crate::compatibility::{legacy_fixture, native_name};
+use crate::executor::{executor_supports_stop, ExecutorResources};
 
 #[test]
 fn codex_host_supports_previous_pod_daemon() {
     if !executor_supports_stop() {
         return;
     }
-    let (home, repo, _executor, daemon) = setup_codex_test_repo();
-    let arch = pod_command(&repo, &daemon)
-        .args(["enter", "--create", "test", "--", "uname", "-m"])
-        .success()
-        .expect("read pod architecture");
-    let name = match std::str::from_utf8(&arch).unwrap().trim() {
-        "x86_64" => "rumpel-linux-amd64",
-        "aarch64" => "rumpel-linux-arm64",
-        other => panic!("unsupported pod architecture {other}"),
-    };
-    let binary = crate::compatibility::legacy_fixture("pre-native-codex").join(name);
-    pod_command(&repo, &daemon)
-        .arg("cp")
-        .arg(&binary)
-        .arg("test:/opt/rumpelpod/bin/rumpel-previous")
-        .success()
-        .expect("upload the previous pod binary");
-    pod_command(&repo, &daemon)
+    let home = TestHome::new();
+    setup_controlled_home(&home);
+    let repo = TestRepo::new();
+    let executor = ExecutorResources::setup(&home);
+    fs::write(repo.path().join(".rumpelpod.json"), &executor.json).unwrap();
+    write_test_devcontainer(&repo, "", "");
+
+    let rumpel = home.bin_dir().join("rumpel");
+    let current = fs::read_link(&rumpel).unwrap();
+    fs::remove_file(&rumpel).unwrap();
+    symlink(
+        legacy_fixture("pre-native-codex").join(native_name()),
+        &rumpel,
+    )
+    .unwrap();
+    let mut original = TestDaemon::start_with_local_llm_clis(&home);
+    let created = pod_command(&repo, &original)
         .args([
-            "enter", "test", "--", "sh", "-c",
-            "chmod +x /opt/rumpelpod/bin/rumpel-previous && mv /opt/rumpelpod/bin/rumpel-previous /opt/rumpelpod/bin/rumpel",
+            "enter",
+            "--create",
+            "test",
+            "--",
+            "/opt/rumpelpod/bin/rumpel",
+            "--version",
         ])
         .success()
-        .expect("replace the executable without changing the running process");
-    pod_command(&repo, &daemon)
+        .unwrap();
+    assert!(String::from_utf8_lossy(&created).contains("v0.12.0"));
+    pod_command(&repo, &original)
         .args(["stop", "--wait", "test"])
         .success()
-        .expect("stop before starting the previous pod daemon");
+        .unwrap();
+    original.kill();
+    drop(original);
+    fs::remove_file(&rumpel).unwrap();
+    symlink(current, &rumpel).unwrap();
+    let daemon = TestDaemon::start_with_local_llm_clis(&home);
 
     let mut first = CodexSession::spawn(&repo, &daemon, home.path(), &[]);
     first.wait_for_ready();

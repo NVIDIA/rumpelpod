@@ -32,8 +32,16 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, Mutex};
 
+use crate::daemon::db::PodProtocol;
 use crate::executor::{ExecStreams, Executor};
 use crate::jitter;
+use crate::pod::compatibility::{negotiated_url, Discovery};
+use crate::pod::types::{RefreshGatewayRequest, RegisterClientRequest};
+
+pub(crate) enum TunnelConfiguration {
+    Legacy,
+    MultiClient(crate::pod_metadata::ClientRoute),
+}
 
 const FRAME_OPEN: u8 = 0x01;
 const FRAME_DATA: u8 = 0x02;
@@ -102,23 +110,50 @@ async fn write_frame<W: AsyncWriteExt + Unpin>(writer: &mut W, frame: &Frame) ->
 
 // ── Pod side ───────────────────────────────────────────────────────────
 
+const MULTI_CLIENT_PROTOCOL: &str = "multi-client-v1";
+
+const SETUP_REJECTED: &str = "tunnel setup rejected: ";
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct SetupRejected(String);
+
+fn reject_setup(error: anyhow::Error) -> ! {
+    eprintln!("{SETUP_REJECTED}{error:#}");
+    std::process::exit(1);
+}
+
 /// Run the in-pod tunnel server.  Binds a TCP listener on loopback,
 /// multiplexes accepted connections over stdout, and demultiplexes
 /// host replies from stdin.  Never returns under normal operation.
-pub fn run_tunnel_server() -> ! {
+pub fn run_tunnel_server(client: Option<crate::pod_metadata::ClientRoute>) -> ! {
+    if let Err(error) = crate::switch_user::switch_user() {
+        reject_setup(error);
+    }
     let rt = tokio::runtime::Runtime::new().expect("creating tokio runtime");
-    rt.block_on(async { run_tunnel_server_async().await });
+    rt.block_on(async { run_tunnel_server_async(client).await });
     std::process::exit(0);
 }
 
-async fn run_tunnel_server_async() {
+async fn run_tunnel_server_async(client: Option<crate::pod_metadata::ClientRoute>) {
     let (progress, progress_rx) = tokio::sync::watch::channel(());
     tokio::spawn(async move {
         wait_for_stalled_host(progress_rx, std::time::Duration::from_secs(60)).await;
         eprintln!("tunnel-server: no host input progress; releasing tunnel port");
         std::process::exit(0);
     });
-    let path = std::path::Path::new(crate::port_file::TUNNEL_PORT_FILE);
+    let (protocol, client_path) = match &client {
+        Some(client) => (
+            PodProtocol::MultiClient,
+            format!("/opt/rumpelpod/tunnel-{}", client.id),
+        ),
+        None => (
+            PodProtocol::Legacy,
+            crate::port_file::TUNNEL_PORT_FILE.to_owned(),
+        ),
+    };
+    crate::pod_clients::bind_tunnel_protocol(protocol).unwrap_or_else(|error| reject_setup(error));
+    let path = std::path::Path::new(&client_path);
 
     // Reuse the recorded port so existing gateway URLs survive recovery.
     // An older transport can still own it until its progress lease expires;
@@ -146,10 +181,27 @@ async fn run_tunnel_server_async() {
     if let Err(e) = crate::port_file::write_atomic(path, actual_port) {
         panic!("writing tunnel port file: {e:#}");
     }
-    if let Err(e) = notify_container_server_gateway_port(actual_port).await {
-        panic!("notifying container server of tunnel port: {e:#}");
+    let base_url = format!("http://127.0.0.1:{actual_port}");
+    if let Some(client) = client {
+        let registration = RegisterClientRequest { client, base_url };
+        let server_available = notify_container_server(protocol, "/clients", &registration)
+            .await
+            .unwrap_or_else(|error| reject_setup(error.context("registering pod client")));
+        if !server_available {
+            crate::pod_clients::store_bootstrap_route(&registration)
+                .unwrap_or_else(|error| reject_setup(error));
+        }
+        eprintln!("tunnel listening on port {actual_port} server_available={server_available} protocol={MULTI_CLIENT_PROTOCOL}");
+    } else {
+        notify_container_server(
+            protocol,
+            "/gateway/refresh",
+            &RefreshGatewayRequest { base_url },
+        )
+        .await
+        .unwrap_or_else(|error| reject_setup(error.context("refreshing pod gateway")));
+        eprintln!("tunnel listening on port {actual_port}");
     }
-    eprintln!("tunnel listening on port {actual_port}");
 
     let stdout = Arc::new(Mutex::new(tokio::io::stdout()));
 
@@ -289,15 +341,19 @@ async fn wait_for_stalled_host(
     while let Ok(Ok(())) = tokio::time::timeout(idle_timeout, progress.changed()).await {}
 }
 
-async fn notify_container_server_gateway_port(tunnel_port: u16) -> Result<()> {
+async fn notify_container_server(
+    protocol: PodProtocol,
+    route: &str,
+    request: &impl serde::Serialize,
+) -> Result<bool> {
     let server_port_path = std::path::Path::new(crate::port_file::SERVER_PORT_FILE);
     let Some(server_port) = crate::port_file::read_preferred(server_port_path)? else {
-        return Ok(());
+        return Ok(false);
     };
     let token_path = std::path::Path::new(crate::pod::server::TOKEN_FILE);
     let token = match std::fs::read_to_string(token_path) {
         Ok(token) => token,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => {
             let path = token_path.display();
             return Err(anyhow::Error::new(e).context(format!("reading token file {path}")));
@@ -309,23 +365,33 @@ async fn notify_container_server_gateway_port(tunnel_port: u16) -> Result<()> {
         return Err(anyhow::anyhow!("token file {path} is empty"));
     }
 
-    let base_url = format!("http://127.0.0.1:{tunnel_port}");
-    let server_url = format!("http://127.0.0.1:{server_port}/gateway/refresh");
+    let origin = format!("http://127.0.0.1:{server_port}");
+    let base = match negotiated_url(&origin, token, Discovery::ProbeOnce, protocol).await {
+        Ok(base) => base,
+        Err(error)
+            if error
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_connect) =>
+        {
+            return Ok(false)
+        }
+        Err(error) => return Err(error),
+    };
+    let server_url = format!("{base}{route}");
     let client = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_millis(500))
         .timeout(std::time::Duration::from_secs(5))
         .build()
         .context("building gateway refresh client")?;
-    let request = crate::pod::types::RefreshGatewayRequest { base_url };
     let response = match client
         .post(&server_url)
         .bearer_auth(token)
-        .json(&request)
+        .json(request)
         .send()
         .await
     {
         Ok(response) => response,
-        Err(e) if e.is_connect() => return Ok(()),
+        Err(e) if e.is_connect() => return Ok(false),
         Err(e) => {
             return Err(anyhow::anyhow!(
                 "notifying container server at {server_url}: {e}"
@@ -334,7 +400,7 @@ async fn notify_container_server_gateway_port(tunnel_port: u16) -> Result<()> {
     };
 
     if response.status().is_success() {
-        return Ok(());
+        return Ok(true);
     }
 
     let status = response.status();
@@ -350,10 +416,15 @@ async fn notify_container_server_gateway_port(tunnel_port: u16) -> Result<()> {
 pub struct TunnelHandle {
     alive: Arc<AtomicBool>,
     target_container: String,
+    server_available: bool,
     _cancel_tx: tokio::sync::watch::Sender<bool>,
 }
 
 impl TunnelHandle {
+    pub fn server_was_available(&self) -> bool {
+        self.server_available
+    }
+
     /// Whether the mux task is still running.  Returns false once the
     /// WebSocket/pipe to the pod breaks or the task is cancelled.
     pub fn is_alive(&self) -> bool {
@@ -559,18 +630,22 @@ fn spawn_host_mux(
 ///
 /// Retries transient failures within the control deadline. The returned
 /// tunnel has no overall lifetime limit.
-pub async fn start_tunnel(
+pub(crate) async fn start_tunnel(
     executor: &Executor,
     container: &str,
     target_addr: &str,
+    client: &TunnelConfiguration,
 ) -> Result<TunnelHandle> {
-    crate::control::bounded("git tunnel setup", async {
+    let mut last_error = None;
+    let result = crate::control::bounded("git tunnel setup", async {
     let mut attempt = 0u32;
     loop {
         attempt += 1;
-        match start_tunnel_inner(executor, container, target_addr).await {
+        match start_tunnel_inner(executor, container, target_addr, client).await {
             Ok(handle) => return Ok(handle),
+            Err(e) if e.downcast_ref::<SetupRejected>().is_some() => return Err(e),
             Err(e) => {
+                last_error = Some(format!("{e:#}"));
                 log::warn!(
                     "tunnel to container '{container}' failed (attempt {attempt}): {e:#}. Retrying..."
                 );
@@ -578,7 +653,11 @@ pub async fn start_tunnel(
             }
         }
     }
-    }).await
+    }).await;
+    result.map_err(|error| match last_error {
+        Some(last) => error.context(format!("last tunnel startup error: {last}")),
+        None => error,
+    })
 }
 
 /// Attempt to start a tunnel once.
@@ -589,10 +668,11 @@ pub(crate) async fn try_start_tunnel(
     executor: &Executor,
     container: &str,
     target_addr: &str,
+    client: &TunnelConfiguration,
 ) -> Result<TunnelHandle> {
     crate::control::bounded(
         "git tunnel setup",
-        start_tunnel_inner(executor, container, target_addr),
+        start_tunnel_inner(executor, container, target_addr, client),
     )
     .await
 }
@@ -601,26 +681,32 @@ async fn start_tunnel_inner(
     executor: &Executor,
     container: &str,
     target_addr: &str,
+    client: &TunnelConfiguration,
 ) -> Result<TunnelHandle> {
+    let mut command = vec![
+        "/opt/rumpelpod/bin/rumpel".to_string(),
+        "tunnel-server".to_string(),
+    ];
+    match client {
+        TunnelConfiguration::Legacy => {}
+        TunnelConfiguration::MultiClient(registration) => {
+            command.push("--client".to_string());
+            command.push(serde_json::to_string(registration)?);
+        }
+    }
     let ExecStreams {
         stdin,
         stdout,
         mut stderr,
         keepalive,
     } = executor
-        .exec_streaming(
-            container,
-            vec![
-                "/opt/rumpelpod/bin/rumpel".to_string(),
-                "tunnel-server".to_string(),
-            ],
-        )
+        .exec_streaming(container, command)
         .await
         .context("exec-streaming tunnel-server in pod")?;
 
     // Wait for the "tunnel listening on port N" readiness line on stderr.
     let mut stderr_buf = Vec::new();
-    let mut ready = false;
+    let mut server_available = None;
     let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(10);
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -636,20 +722,65 @@ async fn start_tunnel_inner(
             .context("reading tunnel stderr")?;
         if n == 0 {
             return Err(anyhow::anyhow!(
-                "tunnel-server stderr closed before readiness signal"
+                "tunnel-server exited before readiness: {}",
+                String::from_utf8_lossy(&stderr_buf).trim()
             ));
         }
         stderr_buf.extend_from_slice(&tmp[..n]);
         if let Ok(s) = std::str::from_utf8(&stderr_buf) {
             // Only consider newline-terminated lines so we don't parse
             // a partial chunk that happens to start with the prefix.
-            for line in s.lines() {
+            for line in s.split_inclusive('\n').filter(|line| line.ends_with('\n')) {
+                if let Some(message) = line.strip_prefix(SETUP_REJECTED) {
+                    return Err(SetupRejected(message.trim().to_string()).into());
+                }
                 if line.starts_with("tunnel listening on port ") {
-                    ready = true;
+                    server_available = Some(match client {
+                        TunnelConfiguration::Legacy => {
+                            let port = line
+                                .trim_end()
+                                .strip_prefix("tunnel listening on port ")
+                                .context("invalid tunnel greeting")?;
+                            port.parse::<u16>().map_err(|_| {
+                                SetupRejected(
+                                    "The pod runtime does not match its recorded tunnel protocol."
+                                        .into(),
+                                )
+                            })?;
+                            // Legacy runtimes do not report server liveness. The
+                            // existing stopped-pod and route-repair paths handle it.
+                            true
+                        }
+                        TunnelConfiguration::MultiClient(_) => {
+                            let (greeting, protocol) =
+                                line.trim_end().rsplit_once(" protocol=").ok_or_else(|| {
+                                    SetupRejected(
+                                        "This pod runs an unsupported preview version.".into(),
+                                    )
+                                })?;
+                            if protocol != MULTI_CLIENT_PROTOCOL {
+                                return Err(SetupRejected(format!(
+                                    "Unsupported pod tunnel protocol '{protocol}'."
+                                ))
+                                .into());
+                            }
+                            let (_, available) = greeting.rsplit_once(" server_available=")
+                                .ok_or_else(|| SetupRejected("The pod runtime does not support the current tunnel protocol.".into()))?;
+                            match available {
+                                "true" => true,
+                                "false" => false,
+                                _ => {
+                                    return Err(anyhow::anyhow!(
+                                        "invalid pod server status in tunnel readiness"
+                                    ))
+                                }
+                            }
+                        }
+                    });
                     break;
                 }
             }
-            if ready {
+            if server_available.is_some() {
                 break;
             }
         }
@@ -687,6 +818,7 @@ async fn start_tunnel_inner(
     Ok(TunnelHandle {
         alive,
         target_container: container.to_string(),
+        server_available: server_available.context("tunnel did not report pod server status")?,
         _cancel_tx: cancel_tx,
     })
 }
