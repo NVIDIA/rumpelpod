@@ -3721,6 +3721,7 @@ impl DaemonServer {
             let pod_id = db::create_pod_with_compose(
                 &transaction,
                 repo_path,
+                &crate::pod_metadata::repo_name(repo_path)?,
                 &pod_name.0,
                 docker_host,
                 &token,
@@ -4723,6 +4724,7 @@ impl DaemonServer {
             let pod_id = db::create_pod_with_compose(
                 &transaction,
                 &repo_path,
+                &manifest.repo_name,
                 &pod_name.0,
                 &docker_host,
                 &token,

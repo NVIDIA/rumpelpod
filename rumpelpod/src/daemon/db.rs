@@ -410,6 +410,7 @@ pub fn create_pod(
     create_pod_with_compose(
         conn,
         repo_path,
+        &crate::pod_metadata::repo_name(repo_path)?,
         name,
         host,
         token,
@@ -425,6 +426,7 @@ pub fn create_pod(
 pub fn create_pod_with_compose(
     conn: &Connection,
     repo_path: &Path,
+    repo_name: &str,
     name: &str,
     host: &Host,
     token: &str,
@@ -456,7 +458,7 @@ pub fn create_pod_with_compose(
             local_env,
             now,
             now,
-            crate::pod_metadata::repo_name(repo_path)?,
+            repo_name,
             crate::pod_metadata::delivery_token(token),
         ],
     )

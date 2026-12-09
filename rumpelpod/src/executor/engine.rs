@@ -1426,7 +1426,7 @@ async fn list_engine_containers(backend: &DockerBackend) -> Result<HostContainer
         r#"{{"namespace":{{{{json (.Label "{namespace}")}}}},"id":{{{{json .ID}}}},"name":{{{{json (.Label "{name}")}}}},"state":{{{{json .State}}}},"creation":{{{{json (.Label "{creation}")}}}}}}"#
     );
     // Full IDs let imports address the listed instance even if the name is reused.
-    let stdout = backend
+    let output = backend
         .command()
         .args([
             "container",
@@ -1438,11 +1438,20 @@ async fn list_engine_containers(backend: &DockerBackend) -> Result<HostContainer
             "--format",
             &fields,
         ])
-        .success_async()
+        .stdin(Stdio::null())
+        .output_async()
         .await
         .context("listing managed containers")?;
+    // A partial listing contains rows from other namespaces on the host.
+    if !output.status.success() {
+        let status = output.status;
+        let stderr = docker_stderr(&output);
+        return Err(anyhow::anyhow!(
+            "listing managed containers failed ({status}): {stderr}"
+        ));
+    }
     let mut out = HashMap::new();
-    for line in std::str::from_utf8(&stdout)?.lines() {
+    for line in std::str::from_utf8(&output.stdout)?.lines() {
         let row: Row = serde_json::from_str(line).context("parsing container list")?;
         if row.name.is_empty() {
             continue;

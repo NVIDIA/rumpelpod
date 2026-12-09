@@ -330,6 +330,7 @@ impl DaemonServer {
             return Ok(());
         }
         let owner = crate::pod_metadata::ref_owner_snapshot(repo, expected_name)?;
+        let (manifest, container_id) = executor.read_manifest(container).await?;
         let repo_name = crate::pod_metadata::repo_name(repo)?;
         if let Some(creation) = discovered_creation {
             if !crate::pod_metadata::refs_allow_discovery(
@@ -341,7 +342,6 @@ impl DaemonServer {
                 return Ok(());
             }
         }
-        let (manifest, container_id) = executor.read_manifest(container).await?;
         manifest.validate(&repo_name, expected_name)?;
         let daemon = self.handle();
         let checkout = repo.to_path_buf();
@@ -366,8 +366,9 @@ impl DaemonServer {
                 return Err(anyhow::anyhow!("pod name '{}' is already bound to another repository namespace in this checkout", name.0));
             }
         }
-        crate::pod_metadata::claim_refs(
+        crate::pod_metadata::claim_scoped_refs(
             repo,
+            &manifest.repo_name,
             host,
             &manifest.pod_name,
             &manifest.instance,
@@ -416,6 +417,7 @@ impl DaemonServer {
                 None => db::create_pod_with_compose(
                     &tx,
                     repo,
+                    &manifest.repo_name,
                     &name.0,
                     host,
                     &manifest.token,
@@ -488,9 +490,9 @@ impl DaemonServer {
         if matches!(host, Host::Kubernetes { .. }) {
             return Ok(Vec::new());
         }
+        let scope = (repo.to_owned(), crate::pod_metadata::repo_name(repo)?);
         let (conn, opening) = self.connections.register_host(&host)?;
         let inventory = conn.inventory().context("missing engine inventory")?;
-        let scope = (repo.to_owned(), crate::pod_metadata::repo_name(repo)?);
         let checkout = inventory.checkout(&scope);
         let disconnected = *conn.subscribe().borrow() == HostStatus::Disconnected;
         let (cached, due, first) = {
@@ -666,8 +668,7 @@ impl DaemonServer {
                 );
                 if let Err(error) = tokio::time::timeout(DISCOVERY_TIMEOUT, import)
                     .await
-                    .context("validating discovered pod timed out")
-                    .and_then(|result| result)
+                    .context("validating discovered pod timed out")?
                 {
                     debug!("Discovering pod '{name}' on {host}: {error:#}");
                 }

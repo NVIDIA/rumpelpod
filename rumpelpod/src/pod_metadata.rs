@@ -308,8 +308,19 @@ pub fn claim_refs(
     instance: &str,
     expected: &Option<Vec<u8>>,
 ) -> Result<()> {
+    claim_scoped_refs(repo, &repo_name(repo)?, host, pod, instance, expected)
+}
+
+pub(crate) fn claim_scoped_refs(
+    repo: &Path,
+    namespace: &str,
+    host: &crate::config::Host,
+    pod: &str,
+    instance: &str,
+    expected: &Option<Vec<u8>>,
+) -> Result<()> {
     let owner = RefOwner {
-        repo_name: repo_name(repo)?,
+        repo_name: namespace.to_owned(),
         host: host.clone(),
         instance: instance.to_string(),
     };

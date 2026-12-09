@@ -37,6 +37,8 @@ fn host_discovery_waits_on_connect_and_serves_cache_during_refresh() {
     let scans = reader_home.path().join("scans");
     let copies = reader_home.path().join("copies");
     let release = reader_home.path().join("release");
+    let hold_copy = reader_home.path().join("hold-copy");
+    let copying = reader_home.path().join("copying");
     fs::remove_file(&docker).unwrap();
     fs::write(
         &docker,
@@ -50,11 +52,15 @@ fn host_discovery_waits_on_connect_and_serves_cache_during_refresh() {
                     ;;
                 *" cp "*"/opt/rumpelpod/manifest.json "*)
                     echo copy >> '{copies}'
+                    if [ -e '{hold_copy}' ]; then
+                        echo $$ > '{copying}'
+                        while [ -e '{hold_copy}' ]; do sleep 0.05; done
+                    fi
                     ;;
             esac
             exec '{real_docker}' "$@"
         "#, scans=scans.display(), release=release.display(), copies=copies.display(),
-        real_docker=real_docker.display()},
+        real_docker=real_docker.display(), hold_copy=hold_copy.display(), copying=copying.display()},
     )
     .unwrap();
     fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
@@ -137,6 +143,28 @@ fn host_discovery_waits_on_connect_and_serves_cache_during_refresh() {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert_eq!(fs::read_to_string(&copies).unwrap(), "copy\ncopy\n");
+    // A checkout can change namespace while a remote manifest is in flight.
+    let switching = TestRepo::new();
+    let config = switching.path().join(".rumpelpod.json");
+    fs::copy(reader.path().join(".rumpelpod.json"), &config).unwrap();
+    fs::write(&hold_copy, "").unwrap();
+    let mut sync =
+        TestProcess::spawn(pod_command(&switching, &reader_daemon).args(["list", "--sync"]));
+    wait_for_pid(&copying);
+    fs::write(config, r#"{"repoName":"another-namespace"}"#).unwrap();
+    fs::remove_file(&hold_copy).unwrap();
+    let error = sync.failure(
+        Duration::from_secs(10),
+        "reject a manifest for the old namespace",
+    );
+    assert!(
+        error.contains("does not match requested repository"),
+        "{error}"
+    );
+    assert!(client
+        .list_pods(switching.path().into(), PodListMode::Offline, false)
+        .unwrap()
+        .is_empty());
 }
 
 #[test]
@@ -148,6 +176,7 @@ fn host_discovery_shares_empty_inventory_and_rescans_on_reconnect() {
     let calls = home.path().join("scans");
     let down = home.path().join("down");
     let rows = home.path().join("rows");
+    let fail_scan = home.path().join("fail-scan");
     let release = home.path().join("release-inspect");
     fs::write(&rows, "").unwrap();
     let docker = home.bin_dir().join("docker");
@@ -160,6 +189,7 @@ fn host_discovery_shares_empty_inventory_and_rescans_on_reconnect() {
             *" container ls "*)
                 echo "$*" >> '{calls}'
                 cat '{rows}'
+                if [ -e '{fail_scan}' ]; then echo "inventory unavailable" >&2; exit 1; fi
                 ;;
             *" inspect "*)
                 while [ ! -f '{release}' ]; do sleep 0.05; done
@@ -167,7 +197,7 @@ fn host_discovery_shares_empty_inventory_and_rescans_on_reconnect() {
                 exit 1;;
             *) exit 1;;
         esac
-    "#, down=down.display(), calls=calls.display(), rows=rows.display(), release=release.display()},
+    "#, down=down.display(), calls=calls.display(), rows=rows.display(), release=release.display(), fail_scan=fail_scan.display()},
     )
     .unwrap();
     fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
@@ -241,6 +271,20 @@ fn host_discovery_shares_empty_inventory_and_rescans_on_reconnect() {
         "explicit sync must validate the manifest",
     );
     assert!(error.contains("test manifest unavailable"), "{error}");
+    fs::write(&fail_scan, "").unwrap();
+    let error = pod_command(&a, &daemon)
+        .args(["list", "--sync"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&error.stderr);
+    assert!(
+        !error.status.success() && stderr.contains("inventory unavailable"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains(&"b".repeat(64)),
+        "partial host inventory leaked: {stderr}"
+    );
 }
 
 #[test]
