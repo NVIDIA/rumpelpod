@@ -177,6 +177,7 @@ fn host_discovery_shares_empty_inventory_and_rescans_on_reconnect() {
     let down = home.path().join("down");
     let rows = home.path().join("rows");
     let fail_scan = home.path().join("fail-scan");
+    let hold_scan = home.path().join("hold-scan");
     let release = home.path().join("release-inspect");
     fs::write(&rows, "").unwrap();
     let docker = home.bin_dir().join("docker");
@@ -188,6 +189,7 @@ fn host_discovery_shares_empty_inventory_and_rescans_on_reconnect() {
             " info ") [ ! -e '{down}' ];;
             *" container ls "*)
                 echo "$*" >> '{calls}'
+                while [ -f '{hold_scan}' ]; do sleep 0.05; done
                 cat '{rows}'
                 if [ -e '{fail_scan}' ]; then echo "inventory unavailable" >&2; exit 1; fi
                 ;;
@@ -197,7 +199,7 @@ fn host_discovery_shares_empty_inventory_and_rescans_on_reconnect() {
                 exit 1;;
             *) exit 1;;
         esac
-    "#, down=down.display(), calls=calls.display(), rows=rows.display(), release=release.display(), fail_scan=fail_scan.display()},
+    "#, down=down.display(), calls=calls.display(), rows=rows.display(), release=release.display(), fail_scan=fail_scan.display(), hold_scan=hold_scan.display()},
     )
     .unwrap();
     fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
@@ -213,17 +215,25 @@ fn host_discovery_shares_empty_inventory_and_rescans_on_reconnect() {
         "{scans}"
     );
 
-    // A failed explicit probe marks this host disconnected. Its monitor must
-    // read a new inventory on recovery even without another list request.
+    // A stalled explicit scan must give up the old connection when its
+    // monitor detects a disconnect, even before the engine command returns.
+    fs::write(&hold_scan, "").unwrap();
+    let mut stalled = TestProcess::spawn(pod_command(&a, &daemon).args(["list", "--sync"]));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while fs::read_to_string(&calls).unwrap().lines().count() < 2 {
+        assert!(Instant::now() < deadline, "explicit scan never started");
+        std::thread::sleep(Duration::from_millis(25));
+    }
     fs::write(&down, "").unwrap();
-    let failed = pod_command(&a, &daemon)
-        .args(["list", "--sync"])
-        .output()
-        .unwrap();
-    assert!(
-        !failed.status.success(),
-        "sync should report the failed probe"
+    let error = stalled.failure(
+        Duration::from_secs(25),
+        "stalled inventory survived disconnect",
     );
+    assert!(
+        error.contains("host connection changed during discovery"),
+        "{error}"
+    );
+    fs::remove_file(&hold_scan).unwrap();
     let inventory: Vec<_> = [(&a, "a"), (&b, "b")]
         .into_iter()
         .map(|(repo, prefix)| {
@@ -238,7 +248,7 @@ fn host_discovery_shares_empty_inventory_and_rescans_on_reconnect() {
     fs::write(&rows, inventory.join("\n")).unwrap();
     fs::remove_file(&down).unwrap();
     let deadline = Instant::now() + Duration::from_secs(25);
-    while fs::read_to_string(&calls).unwrap().lines().count() < 2 {
+    while fs::read_to_string(&calls).unwrap().lines().count() < 3 {
         assert!(
             Instant::now() < deadline,
             "reconnection never refreshed inventory"
@@ -263,7 +273,7 @@ fn host_discovery_shares_empty_inventory_and_rescans_on_reconnect() {
         );
         assert!(stdout.contains(&prefix.repeat(12)), "{stdout}");
     }
-    assert_eq!(fs::read_to_string(&calls).unwrap().lines().count(), 2);
+    assert_eq!(fs::read_to_string(&calls).unwrap().lines().count(), 3);
     let mut sync = TestProcess::spawn(pod_command(&a, &daemon).args(["list", "--sync"]));
     fs::write(&release, "").unwrap();
     let error = sync.failure(

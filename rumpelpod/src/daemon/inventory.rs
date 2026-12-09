@@ -112,11 +112,20 @@ impl HostInventory {
                 conn.ensure_connected_async().await?;
             }
             generation = self.state.lock().unwrap().generation;
-            if *conn.subscribe().borrow() == HostStatus::Disconnected {
+            let mut status = conn.subscribe();
+            if *status.borrow_and_update() == HostStatus::Disconnected {
                 return Err(anyhow::anyhow!("host disconnected before discovery"));
             }
             let executor = Executor::connected_engine(conn)?;
-            executor.list_host_containers().await
+            // A stalled command on the old transport must release the scan
+            // lock so a reconnected host can publish its own inventory.
+            tokio::select! {
+                result = executor.list_host_containers() => result,
+                change = status.changed() => {
+                    change.context("host monitor stopped during discovery")?;
+                    Err(anyhow::anyhow!("host connection changed during discovery"))
+                }
+            }
         };
         let result = if force {
             scan.await
