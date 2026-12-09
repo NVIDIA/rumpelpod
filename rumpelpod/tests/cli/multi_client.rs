@@ -647,8 +647,11 @@ fn multi_client_sync_discovers_and_connects_without_creator_database() {
         ])
         .success()
         .unwrap();
-    let cached = pod_command(&b, &b_daemon).arg("list").success().unwrap();
-    assert!(!String::from_utf8(cached).unwrap().contains("test"));
+    let client = DaemonClient::new_unix(&b_daemon.socket_path);
+    assert!(client
+        .list_pods(b.path().into(), PodListMode::Offline, false)
+        .unwrap()
+        .is_empty());
     let discovered = pod_command(&b, &b_daemon)
         .args(["list", "--sync"])
         .success()
