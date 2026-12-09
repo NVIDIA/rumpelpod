@@ -145,6 +145,8 @@ impl std::fmt::Display for PodName {
 /// Status of a pod container.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum PodStatus {
+    /// Listed by the host; this checkout is validating its binding.
+    Discovered,
     Starting,
     Running,
     Stopped,
@@ -344,7 +346,7 @@ struct DeleteAllPodsResponse {
 /// Whether listing may contact pod hosts.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub enum PodListMode {
-    /// Return local state and schedule background discovery.
+    /// Await initial host discovery, then serve cached bindings during refresh.
     Cached,
     /// Discover pods and refresh status on the selected host.
     Sync,

@@ -1,11 +1,12 @@
-Discover shared pods without blocking list
+Discover shared pods when their host connects
 
-Let a checkout find pods from its repository namespace without waiting
-on Docker or SSH. Refresh bindings after list takes its local snapshot
-and keep explicit sync available for live status and Git delivery.
+Read managed container labels once per Docker or Podman connection and
+refresh the host inventory on reconnect. Let a list that opens the
+connection wait for its namespace's pods. Serve established connections
+from cache while refreshing in the background.
 
-Use a single formatted Docker inventory and read creation metadata
-only for background candidates that need it. Serialize scans on the
-same checkout and host, and keep forgotten instances out of automatic
-discovery. Let the submodule routing test wait for the initial delivery
-so faster inventory does not expose a race in the fixture.
+Share snapshots and the refresh cooldown across checkouts. Keep
+manifest validation, ref ownership and forgotten instances local to
+the checkout. Show host inventory entries as discovered while a new
+checkout validates its bindings. Explicit sync also refreshes live
+status and Git refs.

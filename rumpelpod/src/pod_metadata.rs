@@ -341,6 +341,19 @@ pub fn claim_refs(
     Ok(())
 }
 
+pub(crate) fn refs_allow_discovery(
+    snapshot: Option<&[u8]>,
+    namespace: &str,
+    host: &crate::config::Host,
+    instance: &str,
+) -> Result<bool> {
+    let Some(bytes) = snapshot else {
+        return Ok(true);
+    };
+    let owner: RefOwner = serde_json::from_slice(bytes)?;
+    Ok(owner.repo_name == namespace && owner.host == *host && owner.instance == instance)
+}
+
 pub fn owns_refs(repo: &Path, pod: &str, instance: &str) -> Result<bool> {
     match ref_owner_snapshot(repo, pod)? {
         Some(bytes) => Ok(serde_json::from_slice::<RefOwner>(&bytes)?.instance == instance),

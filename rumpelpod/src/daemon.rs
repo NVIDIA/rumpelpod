@@ -393,7 +393,6 @@ pub struct DaemonServer {
     socket_dir: Arc<socket_dir::DaemonSocketDir>,
     /// Backend container ids served by plain `list` (no --sync).
     container_ids: Mutex<ContainerIdCache>,
-    inventory_scans: inventory::InventoryScans,
     /// Invalidation stream consumed by editor integrations.
     events_tx: tokio::sync::broadcast::Sender<DaemonEvent>,
     /// Serializes lifecycle decisions for each logical pod.
@@ -2770,8 +2769,8 @@ impl DaemonServer {
         };
         if pod_connection.validate_pod_before_git_tunnel_repair() {
             match executor.status(&backend_container)? {
-                PodStatus::Starting => {
-                    panic!("container backend returned a daemon-only startup status")
+                PodStatus::Discovered | PodStatus::Starting => {
+                    panic!("container backend returned a daemon-only status")
                 }
                 PodStatus::Running => {
                     pod_connection.mark_pod_validated_for_git_tunnel_repair();
@@ -3082,8 +3081,8 @@ impl DaemonServer {
                     Err(e) => return ReconnectPodResult::Unavailable(e),
                 };
                 match status {
-                    PodStatus::Starting => {
-                        panic!("container backend returned a daemon-only startup status")
+                    PodStatus::Discovered | PodStatus::Starting => {
+                        panic!("container backend returned a daemon-only status")
                     }
                     PodStatus::Running => {}
                     PodStatus::Gone => {
@@ -3478,8 +3477,8 @@ impl DaemonServer {
             }
         }
         let was_stopped = match status {
-            PodStatus::Starting => {
-                panic!("container backend returned a daemon-only startup status")
+            PodStatus::Discovered | PodStatus::Starting => {
+                panic!("container backend returned a daemon-only status")
             }
             PodStatus::Running => false,
             PodStatus::Stopped if options.start_stopped => true,
@@ -4958,6 +4957,7 @@ impl DaemonServer {
                         &docker_host,
                         exec_pod_id.as_str(),
                         &pod_name.0,
+                        None,
                     )
                     .await;
                 let error = match imported {
@@ -5366,7 +5366,8 @@ impl DaemonServer {
                 }
             }
             PodStatus::Running | PodStatus::Gone => {}
-            PodStatus::Starting
+            PodStatus::Discovered
+            | PodStatus::Starting
             | PodStatus::Disconnected
             | PodStatus::Stopping
             | PodStatus::Deleting
@@ -6034,6 +6035,15 @@ impl Daemon for DaemonServer {
         if offline && sync_refs {
             return Err(anyhow::anyhow!("offline listing cannot sync Git refs"));
         }
+        let discovered = if matches!(mode, PodListMode::Cached) {
+            self.discover_for_list(&repo_path, host.clone())
+                .unwrap_or_else(|error| {
+                    log::debug!("Listing cached pods after discovery failed: {error:#}");
+                    Vec::new()
+                })
+        } else {
+            Vec::new()
+        };
         let filter_host = host.clone();
         let selected_host = if sync {
             Some(crate::enter::determine_host(&repo_path, host)?.resolve_docker_engine()?)
@@ -6249,9 +6259,10 @@ impl Daemon for DaemonServer {
                 codex_state: None,
             });
         }
-        drop(locks);
-        if matches!(mode, PodListMode::Cached) {
-            self.discover_in_background(repo_path, filter_host);
+        for candidate in discovered {
+            if !pods.iter().any(|pod| pod.name == candidate.name) {
+                pods.push(candidate);
+            }
         }
         Ok(pods)
     }
@@ -6810,7 +6821,6 @@ pub fn run_daemon() -> Result<()> {
         pty_sessions: crate::pty_session::PtySessions::new(),
         socket_dir: socket_dir.clone(),
         container_ids: Mutex::new(ContainerIdCache::default()),
-        inventory_scans: inventory::InventoryScans::default(),
         events_tx,
         lifecycle_locks: PodLifecycleLocks::default(),
         ambient_ssh_agents,

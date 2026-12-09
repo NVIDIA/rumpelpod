@@ -79,6 +79,7 @@ pub fn list(cmd: &ListCommand) -> Result<()> {
 
     for pod in pods {
         let status_str = match pod.status {
+            PodStatus::Discovered => "discovered",
             PodStatus::Starting => "starting",
             PodStatus::Running => "running",
             PodStatus::Stopped => "stopped",

@@ -145,6 +145,10 @@ impl Connections {
         self.inner.hosts.get_or_create(host)
     }
 
+    pub(super) fn register_host(&self, host: &Host) -> Result<(Arc<HostConnection>, bool)> {
+        self.inner.hosts.register(host)
+    }
+
     fn pod_repair_limiter(&self, host: &HostConnection) -> Arc<PodRepairLimiter> {
         self.inner
             .pod_repairs
@@ -386,6 +390,15 @@ async fn host_event_reader(inner: Arc<Inner>, mut rx: HostConnectionEventRx) {
         match event {
             HostConnectionEvent::Connected(key) => {
                 inner.pods.notify_host_connected(&key);
+                if let Some(host) = inner.hosts.get_by_key(&key) {
+                    RUNTIME.spawn(async move {
+                        if let Some(inventory) = host.inventory() {
+                            if let Err(error) = inventory.on_connect(&host).await {
+                                debug!("Discovering pods on {key}: {error:#}");
+                            }
+                        }
+                    });
+                }
             }
             HostConnectionEvent::Disconnected(key) => {
                 inner.pods.notify_host_disconnected(&key);

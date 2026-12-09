@@ -18,7 +18,7 @@ use crate::common::{
 use crate::executor::{executor_mode, executor_supports_stop, ExecutorMode, ExecutorResources};
 
 #[test]
-fn async_pod_discovery_returns_cache_while_docker_is_blocked() {
+fn host_discovery_waits_on_connect_and_serves_cache_during_refresh() {
     match executor_mode() {
         ExecutorMode::Docker => {}
         ExecutorMode::Podman | ExecutorMode::Ssh | ExecutorMode::K8s => {
@@ -81,28 +81,18 @@ fn async_pod_discovery_returns_cache_while_docker_is_blocked() {
         .is_empty());
     assert!(!scans.exists());
 
-    let list = || {
-        TestProcess::spawn(pod_command(&reader, &reader_daemon).arg("list"))
-            .success(Duration::from_secs(3), "list waited for Docker")
-    };
-    let cold = list();
-    assert!(cold.contains("NAME") && !cold.contains("shared"), "{cold}");
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let start_list = || TestProcess::spawn(pod_command(&reader, &reader_daemon).arg("list"));
+    let mut cold = start_list();
+    let deadline = Instant::now() + Duration::from_secs(10);
     while !scans.exists() {
         assert!(Instant::now() < deadline, "discovery never called Docker");
         std::thread::sleep(Duration::from_millis(25));
     }
-    for _ in 0..3 {
-        assert!(!list().contains("shared"));
-    }
-    assert_eq!(fs::read_to_string(&scans).unwrap(), "scan\n");
-    assert!(!copies.exists());
-
+    let mut concurrent = start_list();
     fs::write(&release, "").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !list().contains("shared") {
-        assert!(Instant::now() < deadline, "shared pod was never cached");
-        std::thread::sleep(Duration::from_millis(25));
+    for result in [&mut cold, &mut concurrent] {
+        let stdout = result.success(Duration::from_secs(10), "first host inventory");
+        assert!(stdout.contains("shared"), "{stdout}");
     }
     assert_eq!(fs::read_to_string(&scans).unwrap(), "scan\n");
     assert_eq!(fs::read_to_string(&copies).unwrap(), "copy\n");
@@ -110,6 +100,147 @@ fn async_pod_discovery_returns_cache_while_docker_is_blocked() {
         .args(["inspect", "shared"])
         .success()
         .unwrap();
+
+    fs::remove_file(&release).unwrap();
+    pod_command(&owner, &owner_daemon)
+        .args(["enter", "--create", "later", "--", "true"])
+        .success()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while fs::read_to_string(&scans).unwrap().lines().count() < 2 {
+        let stdout = start_list().success(Duration::from_secs(3), "warm list waited for Docker");
+        assert!(
+            stdout.contains("shared") && !stdout.contains("later"),
+            "{stdout}"
+        );
+        assert!(Instant::now() < deadline, "host inventory never refreshed");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    for _ in 0..3 {
+        assert!(start_list()
+            .success(Duration::from_secs(3), "warm list waited for refresh")
+            .contains("shared"));
+    }
+    assert_eq!(fs::read_to_string(&scans).unwrap(), "scan\nscan\n");
+    fs::write(&release, "").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !client
+        .list_pods(reader.path().into(), PodListMode::Offline, false)
+        .unwrap()
+        .iter()
+        .any(|pod| pod.name == "later")
+    {
+        assert!(
+            Instant::now() < deadline,
+            "background refresh did not import later"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(fs::read_to_string(&copies).unwrap(), "copy\ncopy\n");
+}
+
+#[test]
+fn host_discovery_shares_empty_inventory_and_rescans_on_reconnect() {
+    // This daemon talks only to the instrumented local engine.
+    let a = TestRepo::new();
+    let b = TestRepo::new();
+    let home = TestHome::new();
+    let calls = home.path().join("scans");
+    let down = home.path().join("down");
+    let rows = home.path().join("rows");
+    let release = home.path().join("release-inspect");
+    fs::write(&rows, "").unwrap();
+    let docker = home.bin_dir().join("docker");
+    fs::write(
+        &docker,
+        formatdoc! {r#"
+        #!/bin/sh
+        case " $* " in
+            " info ") [ ! -e '{down}' ];;
+            *" container ls "*)
+                echo "$*" >> '{calls}'
+                cat '{rows}'
+                ;;
+            *" inspect "*)
+                while [ ! -f '{release}' ]; do sleep 0.05; done
+                echo "test manifest unavailable" >&2
+                exit 1;;
+            *) exit 1;;
+        esac
+    "#, down=down.display(), calls=calls.display(), rows=rows.display(), release=release.display()},
+    )
+    .unwrap();
+    fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
+    let daemon = TestDaemon::start(&home);
+    for repo in [&a, &b, &a] {
+        let stdout = pod_command(repo, &daemon).arg("list").success().unwrap();
+        assert!(String::from_utf8(stdout).unwrap().contains("NAME"));
+    }
+    let scans = fs::read_to_string(&calls).unwrap();
+    assert_eq!(scans.lines().count(), 1, "{scans}");
+    assert!(
+        scans.contains("--filter label=dev.rumpelpod.repo_name "),
+        "{scans}"
+    );
+
+    // A failed explicit probe marks this host disconnected. Its monitor must
+    // read a new inventory on recovery even without another list request.
+    fs::write(&down, "").unwrap();
+    let failed = pod_command(&a, &daemon)
+        .args(["list", "--sync"])
+        .output()
+        .unwrap();
+    assert!(
+        !failed.status.success(),
+        "sync should report the failed probe"
+    );
+    let inventory: Vec<_> = [(&a, "a"), (&b, "b")]
+        .into_iter()
+        .map(|(repo, prefix)| {
+            serde_json::json!({
+                "namespace": repo.path().file_name().unwrap().to_str().unwrap(),
+                "name": "shared-name", "state": "running",
+                "id": prefix.repeat(64), "creation": prefix.repeat(32)
+            })
+            .to_string()
+        })
+        .collect();
+    fs::write(&rows, inventory.join("\n")).unwrap();
+    fs::remove_file(&down).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while fs::read_to_string(&calls).unwrap().lines().count() < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "reconnection never refreshed inventory"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // The scan marker is written before the engine exits. Join that scan
+    // from an empty namespace before testing reads of a published snapshot.
+    let observer = TestRepo::new();
+    pod_command(&observer, &daemon)
+        .arg("list")
+        .success()
+        .unwrap();
+    for (repo, prefix) in [(&a, "a"), (&b, "b")] {
+        let stdout = TestProcess::spawn(pod_command(repo, &daemon).arg("list")).success(
+            Duration::from_secs(3),
+            "list waited for manifest validation",
+        );
+        assert!(
+            stdout.contains("shared-name") && stdout.contains("discovered"),
+            "{stdout}"
+        );
+        assert!(stdout.contains(&prefix.repeat(12)), "{stdout}");
+    }
+    assert_eq!(fs::read_to_string(&calls).unwrap().lines().count(), 2);
+    let mut sync = TestProcess::spawn(pod_command(&a, &daemon).args(["list", "--sync"]));
+    fs::write(&release, "").unwrap();
+    let error = sync.failure(
+        Duration::from_secs(10),
+        "explicit sync must validate the manifest",
+    );
+    assert!(error.contains("test manifest unavailable"), "{error}");
 }
 
 #[test]

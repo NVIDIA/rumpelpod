@@ -7,13 +7,16 @@ and agent sessions. Use separate namespaces for unrelated repositories.
 
 ## Creation and discovery
 
-`list` prints cached bindings and requests background discovery on the selected
-Docker or Podman host. A new checkout may show an empty table until that scan
-finishes. Each checkout and host has at most one scan in flight, with a short
-cooldown between background scans. Discovery adds validated bindings and can
-notice when an imported pod finishes initialization. `list --sync` waits for a
-fresh inventory, revalidates bindings, and refreshes connected delivery routes.
-Ordinary named commands still use cached bindings.
+`list` waits for inventory when it opens a Docker or Podman host connection.
+Connecting or reconnecting enumerates all managed containers on that host.
+The daemon shares this inventory across checkouts, including an empty result.
+On an established connection, `list` serves cached bindings and requests a
+background refresh with a per-host cooldown. Each checkout only validates and
+imports candidates in its repository namespace. A checkout first using a warm
+host can immediately see matching containers as `discovered` while their
+bindings are validated. Named operations use validated bindings. Explicit `list --sync`
+waits for fresh inventory, revalidates bindings, and refreshes connected Git
+delivery routes. Offline lookups use local bindings.
 
 Creation uses the engine's name constraint. A name collision imports the
 existing pod and reports an error asking the user to retry the connection.
