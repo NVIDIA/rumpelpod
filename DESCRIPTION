@@ -1,6 +1,8 @@
-Submit /exit in the Claude session exit test
+Use /exit in Claude session lifecycle tests
 
-Ctrl-D depends on Claude's double-press confirmation window, so a
-delayed or missed keystroke can keep Claude alive while the test waits
-for rumpel to close. Submit /exit after Claude echoes the command so
-the test exercises exit propagation without timing two keystrokes.
+The pinned Claude Code CLI requires two Ctrl-D presses within its
+confirmation window. A missed confirmation leaves Claude alive while the
+tests wait for the rumpel client to exit.
+
+Submit /exit after Claude echoes the command in the client-exit and fork
+tests. Wait for shutdown so fork and resume use the persisted session.
