@@ -39,6 +39,9 @@ fn host_discovery_waits_on_connect_and_serves_cache_during_refresh() {
     let release = reader_home.path().join("release");
     let hold_copy = reader_home.path().join("hold-copy");
     let copying = reader_home.path().join("copying");
+    let hold_reply = reader_home.path().join("hold-list-reply");
+    let listed = reader_home.path().join("listing-captured");
+    let saved = reader_home.path().join("saved-listing");
     fs::remove_file(&docker).unwrap();
     fs::write(
         &docker,
@@ -49,6 +52,12 @@ fn host_discovery_waits_on_connect_and_serves_cache_during_refresh() {
                 *" container ls "*)
                     echo scan >> '{scans}'
                     while [ ! -f '{release}' ]; do sleep 0.05; done
+                    if [ -f '{hold_reply}' ]; then
+                        '{real_docker}' "$@" > '{saved}'
+                        echo $$ > '{listed}'
+                        while [ -f '{hold_reply}' ]; do sleep 0.05; done
+                        exec cat '{saved}'
+                    fi
                     ;;
                 *" cp "*"/opt/rumpelpod/manifest.json "*)
                     echo copy >> '{copies}'
@@ -60,7 +69,8 @@ fn host_discovery_waits_on_connect_and_serves_cache_during_refresh() {
             esac
             exec '{real_docker}' "$@"
         "#, scans=scans.display(), release=release.display(), copies=copies.display(),
-        real_docker=real_docker.display(), hold_copy=hold_copy.display(), copying=copying.display()},
+        real_docker=real_docker.display(), hold_copy=hold_copy.display(), copying=copying.display(),
+        hold_reply=hold_reply.display(), listed=listed.display(), saved=saved.display()},
     )
     .unwrap();
     fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
@@ -165,6 +175,23 @@ fn host_discovery_waits_on_connect_and_serves_cache_during_refresh() {
         .list_pods(switching.path().into(), PodListMode::Offline, false)
         .unwrap()
         .is_empty());
+
+    // A completed delete is newer than a host listing captured before it.
+    fs::write(&hold_reply, "").unwrap();
+    let mut stale =
+        TestProcess::spawn(pod_command(&switching, &reader_daemon).args(["list", "--sync"]));
+    wait_for_pid(&listed);
+    pod_command(&reader, &reader_daemon)
+        .args(["delete", "--force", "--wait", "later"])
+        .success()
+        .unwrap();
+    fs::remove_file(&hold_reply).unwrap();
+    stale.success(Duration::from_secs(10), "finish the older host listing");
+    let visible = start_list().success(Duration::from_secs(3), "list after deletion");
+    assert!(
+        visible.contains("shared") && !visible.contains("later"),
+        "{visible}"
+    );
 }
 
 #[test]

@@ -5618,6 +5618,7 @@ impl DaemonServer {
                 }
             })
             .await?;
+            daemon.record_backend_removal(&host, &pod_name.0, &instance);
             if legacy_compose {
                 executor
                     .check_legacy_compose_volumes(logical_id.as_str())
@@ -6321,6 +6322,7 @@ impl Daemon for DaemonServer {
             };
             match result {
                 Ok(()) => {
+                    self.record_backend_removal(&host, pod_name, &creation::id(&pod.token));
                     self.container_ids
                         .lock()
                         .unwrap()

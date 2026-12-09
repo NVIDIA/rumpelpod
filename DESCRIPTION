@@ -8,5 +8,6 @@ from cache while refreshing in the background.
 Share snapshots and the refresh cooldown across checkouts. Keep
 manifest validation, ref ownership and forgotten instances local to
 the checkout. Show host inventory entries as discovered while a new
-checkout validates its bindings. Explicit sync also refreshes live
-status and Git refs.
+checkout validates its bindings. Evict a deleted instance even when an
+older inventory is in flight. Explicit sync also refreshes live status
+and Git refs.

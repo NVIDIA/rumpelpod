@@ -160,7 +160,9 @@ impl DaemonServer {
             .await;
             let name = &pending.creation;
             match result {
-                Ok(Ok(())) => {}
+                Ok(Ok(())) => {
+                    self.record_backend_removal(&pending.host, &pending.pod_name, &pending.creation)
+                }
                 Ok(Err(error)) => log::error!("cleaning up creation {name}: {error:#}"),
                 Err(error) => log::error!("cleaning up creation {name}: {error}"),
             }

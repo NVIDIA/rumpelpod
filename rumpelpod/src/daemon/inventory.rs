@@ -23,11 +23,31 @@ const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(20);
 
 type Checkout = (PathBuf, String);
 
+#[derive(Clone)]
 struct Snapshot {
     containers: HostContainers,
 }
 
 impl Snapshot {
+    fn includes_instance(&self, name: &str, creation: &str) -> bool {
+        self.containers
+            .values()
+            .filter_map(|ns| ns.as_ref().ok())
+            .any(|ns| ns.get(name).is_some_and(|pod| pod.creation == creation))
+    }
+
+    fn remove_instance(&mut self, name: &str, creation: &str) {
+        for pods in self
+            .containers
+            .values_mut()
+            .filter_map(|ns| ns.as_mut().ok())
+        {
+            if pods.get(name).is_some_and(|pod| pod.creation == creation) {
+                pods.remove(name);
+            }
+        }
+    }
+
     fn namespace(&self, namespace: &str) -> Result<Option<&HashMap<String, PodBackendInfo>>> {
         self.containers
             .get(namespace)
@@ -44,6 +64,8 @@ struct InventoryState {
     generation: u64,
     last_attempt: Option<Instant>,
     snapshot: Option<Arc<Snapshot>>,
+    // An engine reply may already be in flight when a deletion succeeds.
+    removals_during_scan: Option<HashSet<(String, String)>>,
 }
 
 impl InventoryState {
@@ -85,6 +107,19 @@ impl HostInventory {
         state.generation += 1;
         state.last_attempt = None;
         state.snapshot = None;
+        state.removals_during_scan = None;
+    }
+
+    fn remove_instance(&self, name: &str, creation: &str) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(removals) = state.removals_during_scan.as_mut() {
+            removals.insert((name.to_owned(), creation.to_owned()));
+        }
+        if let Some(snapshot) = state.snapshot.as_mut() {
+            if snapshot.includes_instance(name, creation) {
+                Arc::make_mut(snapshot).remove_instance(name, creation);
+            }
+        }
     }
 
     pub(super) async fn on_connect(&self, conn: &HostConnection) -> Result<()> {
@@ -111,7 +146,11 @@ impl HostInventory {
             if force || *conn.subscribe().borrow() == HostStatus::Disconnected {
                 conn.ensure_connected_async().await?;
             }
-            generation = self.state.lock().unwrap().generation;
+            {
+                let mut state = self.state.lock().unwrap();
+                generation = state.generation;
+                state.removals_during_scan = Some(HashSet::new());
+            }
             let mut status = conn.subscribe();
             if *status.borrow_and_update() == HostStatus::Disconnected {
                 return Err(anyhow::anyhow!("host disconnected before discovery"));
@@ -139,11 +178,16 @@ impl HostInventory {
         if generation == state.generation {
             state.last_attempt = Some(Instant::now());
         }
+        let removals = state.removals_during_scan.take();
         let containers = result?;
         if generation != state.generation {
             return Err(anyhow::anyhow!("host connection changed during discovery"));
         }
-        let snapshot = Arc::new(Snapshot { containers });
+        let mut snapshot = Snapshot { containers };
+        for (name, creation) in removals.into_iter().flatten() {
+            snapshot.remove_instance(&name, &creation);
+        }
+        let snapshot = Arc::new(snapshot);
         state.snapshot = Some(snapshot.clone());
         Ok(snapshot)
     }
@@ -488,6 +532,14 @@ impl DaemonServer {
             .insert((repo.to_path_buf(), name.0.clone()), container_id);
         self.emit_status_changed(repo, &name.0);
         Ok(())
+    }
+
+    pub(super) fn record_backend_removal(&self, host: &Host, name: &str, creation: &str) {
+        if let Some(conn) = self.connections.host(host) {
+            if let Some(inventory) = conn.inventory() {
+                inventory.remove_instance(name, creation);
+            }
+        }
     }
 
     pub(super) fn discover_for_list(
