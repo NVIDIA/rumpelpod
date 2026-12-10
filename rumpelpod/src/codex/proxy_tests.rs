@@ -161,3 +161,66 @@ async fn codex_proxy_preserves_upstream_handshake_error() {
     assert!(error.contains("pod /codex WebSocket handshake"), "{error}");
     drop(server);
 }
+
+#[tokio::test]
+async fn codex_auth_bootstrap_protocol_diagnostics() {
+    for (operation, message, authentication) in [
+        ("account/read", "failed to load workspace requirements: cloud config: authentication failed (HTTP 401)", true),
+        ("account/read", "Your access token could not be refreshed because your refresh token was revoked. Please log out and sign in again.", true),
+        ("account/read", "refresh failed: token_revoked", true),
+        ("account/read", "MCP service authentication failed (HTTP 401)", false),
+        ("account/read", "cloud config: internal server error (HTTP 500)", false),
+        ("initialize", "plugin service authentication failed (HTTP 401)", false),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            let request = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let request: serde_json::Value = serde_json::from_str(&request).unwrap();
+            assert_eq!(request["method"], "initialize");
+            if operation == "account/read" {
+                ws.send(Message::Text(r#"{"id":1,"result":{}}"#.into())).await.unwrap();
+                let initialized = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                assert_eq!(serde_json::from_str::<serde_json::Value>(&initialized).unwrap()["method"], "initialized");
+                let request = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                let request: serde_json::Value = serde_json::from_str(&request).unwrap();
+                assert_eq!(request["method"], "account/read");
+                assert_eq!(request["params"]["refreshToken"], false);
+            }
+            let id = if operation == "initialize" { 1 } else { 2 };
+            ws.send(Message::Text(serde_json::json!({
+                "id":id,"error":{"code":-32603,"message":message}
+            }).to_string().into())).await.unwrap();
+        });
+        let error = super::probe_app_server(&url, "fixture-token", false).await.unwrap_err();
+        let error = format!("{:#}", super::bootstrap_error("actual-pod", error));
+        assert!(error.contains(message), "original detail lost: {error}");
+        assert!(error.contains("-32603"));
+        assert_eq!(error.contains("rumpel codex actual-pod reauth"), authentication, "{error}");
+        assert_eq!(error.contains("codex login"), authentication, "{error}");
+        server.await.unwrap();
+    }
+}
+
+#[test]
+fn codex_auth_credentials_are_validated_without_disclosing_secrets() {
+    for credentials in [
+        serde_json::json!({"auth_mode":"apikey", "OPENAI_API_KEY":"fixture-secret"}),
+        serde_json::json!({"tokens":{"access_token":"fixture-access", "refresh_token":"fixture-refresh", "id_token":"fixture-id"}}),
+    ] {
+        super::validate_codex_credentials(&credentials).unwrap();
+    }
+    for credentials in [
+        serde_json::json!({}),
+        serde_json::json!({"auth_mode":"unknown", "OPENAI_API_KEY":"fixture-secret"}),
+        serde_json::json!({"tokens":{"access_token":"fixture-secret"}}),
+    ] {
+        let error = super::validate_codex_credentials(&credentials)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("codex login"));
+        assert!(!error.contains("fixture-secret"));
+    }
+}

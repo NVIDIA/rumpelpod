@@ -267,7 +267,8 @@ pub fn run_container_server(
         .route("/claude", any(super::pty::claude_session_handler))
         .route("/pi", any(super::pty::pi_session_handler))
         .route("/grok", any(super::pty::grok_session_handler))
-        .route("/codex", any(super::codex::codex_ws_handler));
+        .route("/codex", any(super::codex::codex_ws_handler))
+        .route("/codex/reauth", post(super::codex::reauth_handler));
     let (prefix, routes) = match protocol {
         PodProtocol::Legacy => (
             super::compatibility::V1_PREFIX,

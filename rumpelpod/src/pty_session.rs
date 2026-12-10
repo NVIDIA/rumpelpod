@@ -47,18 +47,23 @@ struct PtySession {
     screen: Arc<Mutex<vt100::Parser>>,
     /// Attached clients follow output and child replacement on this channel.
     output_tx: tokio::sync::broadcast::Sender<PtyOutput>,
+    failure: SessionFailure,
 }
 
 #[derive(Clone)]
 enum PtyOutput {
     Data(Vec<u8>),
     Replaced,
+    Failed,
 }
+
+type SessionFailure = Arc<std::sync::Mutex<Option<String>>>;
 
 type AttachedSession = (
     u64,
     Arc<Mutex<vt100::Parser>>,
     tokio::sync::broadcast::Receiver<PtyOutput>,
+    SessionFailure,
 );
 
 /// A monitor belongs to one child, even when its name is reused by a later
@@ -77,9 +82,9 @@ impl SessionWatch {
             Ok(PtyOutput::Data(_)) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                 true
             }
-            Ok(PtyOutput::Replaced) | Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                false
-            }
+            Ok(PtyOutput::Replaced)
+            | Ok(PtyOutput::Failed)
+            | Err(tokio::sync::broadcast::error::RecvError::Closed) => false,
         }
     }
 
@@ -90,6 +95,34 @@ impl SessionWatch {
             .await
             .get(&self.name)
             .is_some_and(|session| session.session_id == self.session_id)
+    }
+
+    /// An unrecoverable session must not remain available for warm attachment.
+    /// Check the generation under the same lock as replacement so an old
+    /// monitor cannot terminate a newer frontend after reauth.
+    pub(crate) async fn fail(&self, error: String) -> Result<()> {
+        let creation_lock = self.sessions.creation_lock(&self.name).await;
+        let _creation_guard = creation_lock.lock().await;
+        let mut sessions = self.sessions.inner.lock().await;
+        if sessions
+            .get(&self.name)
+            .is_none_or(|s| s.session_id != self.session_id)
+        {
+            return Ok(());
+        }
+        let session = sessions.get(&self.name).expect("current session exists");
+        // Notify before signalling the child: EOF must not be reported as a
+        // successful exit when authentication prevents recovery.
+        *session.failure.lock().unwrap() = Some(error);
+        if let Err(error) = session.output_tx.send(PtyOutput::Failed) {
+            eprintln!("pty: notifying failed session: {error}");
+        }
+        match kill(session.child_pid, Signal::SIGTERM) {
+            Ok(()) | Err(nix::errno::Errno::ESRCH) => {}
+            Err(error) => return Err(error).context("terminating failed PTY child"),
+        }
+        sessions.remove(&self.name);
+        Ok(())
     }
 
     pub(crate) async fn replace<F>(&self, build_spec: F) -> Result<bool>
@@ -182,6 +215,23 @@ impl Default for PtySessions {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum SessionMode {
+    Attach,
+    Create,
+    Replace,
+}
+
+impl SessionMode {
+    fn from_create(create: bool) -> Self {
+        if create {
+            Self::Create
+        } else {
+            Self::Attach
+        }
+    }
+}
+
 impl PtySessions {
     pub fn new() -> Self {
         Self::default()
@@ -195,24 +245,29 @@ impl PtySessions {
         name: String,
         cols: u16,
         rows: u16,
-        create: bool,
+        mode: SessionMode,
         build_spec: F,
     ) -> Result<SessionAcquire>
     where
         F: FnOnce() -> Result<Option<SessionSpec>> + Send,
     {
-        if let Some(attached) = self.attach_existing(&name, cols, rows).await? {
-            return Ok(SessionAcquire::Attached(attached));
+        if mode != SessionMode::Replace {
+            if let Some(attached) = self.attach_existing(&name, cols, rows).await? {
+                return Ok(SessionAcquire::Attached(attached));
+            }
         }
-        if !create {
+        if mode == SessionMode::Attach {
             return Ok(SessionAcquire::Missing);
         }
 
         let creation_lock = self.creation_lock(&name).await;
         let _creation_guard = creation_lock.lock().await;
 
-        // Another request may have created the session while this one waited.
-        if let Some(attached) = self.attach_existing(&name, cols, rows).await? {
+        if mode == SessionMode::Replace {
+            // Explicit replacement must not lose a race to ordinary attachment
+            // and skip the builder that performs reauthentication.
+            self.terminate(&name).await?;
+        } else if let Some(attached) = self.attach_existing(&name, cols, rows).await? {
             return Ok(SessionAcquire::Attached(attached));
         }
 
@@ -265,10 +320,11 @@ impl PtySessions {
         let screen = Arc::clone(&session.screen);
         let rx = session.output_tx.subscribe();
         let session_id = session.session_id;
+        let failure = session.failure.clone();
         drop(sessions);
 
         screen.lock().await.screen_mut().set_size(rows, cols);
-        Ok(Some((session_id, screen, rx)))
+        Ok(Some((session_id, screen, rx, failure)))
     }
 
     async fn creation_lock(&self, name: &str) -> Arc<Mutex<()>> {
@@ -338,6 +394,10 @@ impl PtySessions {
         let creation_lock = self.creation_lock(name).await;
         let _creation_guard = creation_lock.lock().await;
         cleanup();
+        self.terminate(name).await
+    }
+
+    async fn terminate(&self, name: &str) -> Result<()> {
         let session = self.inner.lock().await.remove(name);
         let Some(session) = session else {
             return Ok(());
@@ -440,6 +500,7 @@ fn spawn_session(
                 child_pid: child,
                 screen,
                 output_tx,
+                failure: Arc::new(std::sync::Mutex::new(None)),
             })
         }
     }
@@ -689,15 +750,23 @@ pub async fn serve_ws_session(
     }
 
     let requested_name = name.clone();
-    run_bridge(socket, sessions, name, cols, rows, create, move || {
-        Ok(Some(SessionSpec {
-            name: requested_name,
-            cmd,
-            workdir,
-            env,
-            on_spawn: None,
-        }))
-    })
+    run_bridge(
+        socket,
+        sessions,
+        name,
+        cols,
+        rows,
+        SessionMode::from_create(create),
+        move || {
+            Ok(Some(SessionSpec {
+                name: requested_name,
+                cmd,
+                workdir,
+                env,
+                on_spawn: None,
+            }))
+        },
+    )
     .await
 }
 
@@ -708,6 +777,7 @@ pub async fn serve_ws_session_with_params<F, C>(
     mut socket: WebSocket,
     sessions: PtySessions,
     session_name: String,
+    replace: bool,
     remember_client_context: C,
     build_spec: F,
 ) where
@@ -751,7 +821,11 @@ pub async fn serve_ws_session_with_params<F, C>(
         session_name,
         cols,
         rows,
-        create,
+        if replace && create {
+            SessionMode::Replace
+        } else {
+            SessionMode::from_create(create)
+        },
         move || build_spec(extra_args),
     )
     .await
@@ -766,13 +840,13 @@ async fn run_bridge<F>(
     name: String,
     mut cols: u16,
     mut rows: u16,
-    create: bool,
+    mode: SessionMode,
     build_spec: F,
 ) where
     F: FnOnce() -> Result<Option<SessionSpec>> + Send,
 {
-    let (mut session_id, screen, mut output_rx) = match sessions
-        .spawn_or_attach(name.clone(), cols, rows, create, build_spec)
+    let (mut session_id, screen, mut output_rx, mut failure) = match sessions
+        .spawn_or_attach(name.clone(), cols, rows, mode, build_spec)
         .await
     {
         Ok(SessionAcquire::Attached(tuple)) => tuple,
@@ -811,8 +885,18 @@ async fn run_bridge<F>(
         }
     }
 
-    // Main loop: multiplex between broadcast output and WebSocket input.
+    // Failure survives dropped broadcast messages and input racing removal.
+    // Keep this generation's state even after it leaves the session registry.
     loop {
+        let error = failure.lock().unwrap().clone();
+        if let Some(error) = error {
+            let msg = serde_json::to_string(&PtyControl::SessionError { error })
+                .expect("SessionError is always serializable");
+            if let Err(error) = socket.send(Message::Text(msg.into())).await {
+                eprintln!("pty: reporting failed session: {error}");
+            }
+            break;
+        }
         tokio::select! {
             // Persistent reader produced output -> forward as binary
             output = output_rx.recv() => {
@@ -822,16 +906,21 @@ async fn run_bridge<F>(
                             break;
                         }
                     }
+                    Ok(PtyOutput::Failed) => continue,
                     // Lagged: we missed some output, not fatal for a terminal
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                     Ok(PtyOutput::Replaced)
                     | Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        if failure.lock().unwrap().is_some() {
+                            continue;
+                        }
                         // A lagging client can miss Replaced, so also check for
                         // a successor when the old output channel closes.
                         match sessions.attach_existing(&name, cols, rows).await {
-                            Ok(Some((new_id, new_screen, new_output))) if new_id != session_id => {
+                            Ok(Some((new_id, new_screen, new_output, new_failure))) if new_id != session_id => {
                                 session_id = new_id;
                                 output_rx = new_output;
+                                failure = new_failure;
                                 let parser = new_screen.lock().await;
                                 let mut replay = b"\x1b[?1049l\x1b[0m\x1b[2J\x1b[H".to_vec();
                                 replay.extend(build_screen_replay(parser.screen()));
@@ -860,6 +949,9 @@ async fn run_bridge<F>(
                     Some(Ok(Message::Binary(data))) => {
                         if !data.is_empty() {
                             if let Err(error) = sessions.write_input(&name, &data).await {
+                                if failure.lock().unwrap().is_some() {
+                                    continue;
+                                }
                                 eprintln!("pty: input for '{name}': {error:#}");
                                 break;
                             }
@@ -902,6 +994,7 @@ async fn run_bridge<F>(
 #[cfg(test)]
 mod tests {
     use std::fs::File;
+    use std::process::Command;
 
     use super::*;
 
@@ -914,7 +1007,50 @@ mod tests {
             child_pid: Pid::from_raw(1),
             screen: Arc::new(Mutex::new(vt100::Parser::new(1, 1, 0))),
             output_tx,
+            failure: Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+
+    #[tokio::test]
+    async fn failed_session_retains_error_and_cannot_retire_new_generation() {
+        let sessions = PtySessions::new();
+        let mut child = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+        let mut session = test_session(1);
+        session.child_pid = Pid::from_raw(child.id() as i32);
+        let watch = session.watch("failed", &sessions);
+        let failure = session.failure.clone();
+        let mut output = session.output_tx.subscribe();
+        let sender = session.output_tx.clone();
+        sessions.inner.lock().await.insert("failed".into(), session);
+
+        watch.fail("reauth required".into()).await.unwrap();
+        assert!(!child.wait().unwrap().success());
+        assert!(!sessions.inner.lock().await.contains_key("failed"));
+        assert!(sessions
+            .write_input("failed", b"racing input")
+            .await
+            .is_err());
+        assert_eq!(failure.lock().unwrap().as_deref(), Some("reauth required"));
+        // The persistent reader can publish trailing output after the failure.
+        // Even a lagged subscriber must retain the terminal error.
+        assert!(sender.send(PtyOutput::Data(vec![0])).is_ok());
+        assert!(matches!(
+            output.recv().await,
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_))
+        ));
+        assert_eq!(failure.lock().unwrap().as_deref(), Some("reauth required"));
+
+        let mut replacement = test_session(2);
+        replacement.child_pid = Pid::from_raw(child.id() as i32);
+        let replacement_failure = replacement.failure.clone();
+        sessions
+            .inner
+            .lock()
+            .await
+            .insert("failed".into(), replacement);
+        watch.fail("late old error".into()).await.unwrap();
+        assert_eq!(sessions.inner.lock().await["failed"].session_id, 2);
+        assert!(replacement_failure.lock().unwrap().is_none());
     }
 
     #[tokio::test]
