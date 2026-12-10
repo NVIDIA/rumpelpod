@@ -48,8 +48,8 @@ When reviewing a change to a released contract, check its streaming requests, We
 
 | API | Routes | First released successor and date |
 | --- | --- | --- |
-| 0 | Unversioned routes as shipped in v0.16.0 | Pending release of API 1 |
-| 1 | `/api/v1` (in development) | Pending release of API 2 |
+| 0 | Unversioned routes as shipped in v0.16.0 | API 1 in v0.17.0 on 2026-12-10 |
+| 1 | `/api/v1` (single-client) | API 2 in v0.17.0 on 2026-12-10 |
 | 2 | `/api/v2` (multiclient) | None |
 
 ## Integration tests
