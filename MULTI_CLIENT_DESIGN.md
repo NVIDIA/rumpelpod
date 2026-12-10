@@ -7,9 +7,16 @@ and agent sessions. Use separate namespaces for unrelated repositories.
 
 ## Creation and discovery
 
-`list` uses cached bindings. `list --sync` discovers this namespace's pods and
-refreshes connected delivery routes. Ordinary connected commands do not issue
-extra inventory requests.
+`list` waits for inventory when it opens a Docker or Podman host connection.
+Connecting or reconnecting enumerates all managed containers on that host.
+The daemon shares this inventory across checkouts, including an empty result.
+On an established connection, `list` serves cached bindings and requests a
+background refresh with a per-host cooldown. Each checkout only validates and
+imports candidates in its repository namespace. A checkout first using a warm
+host can immediately see matching containers as `discovered` while their
+bindings are validated. Named operations use validated bindings. Explicit `list --sync`
+waits for fresh inventory, revalidates bindings, and refreshes connected Git
+delivery routes. Offline lookups use local bindings.
 
 Creation uses the engine's name constraint. A name collision imports the
 existing pod and reports an error asking the user to retry the connection.
@@ -37,7 +44,8 @@ bypasses Git hooks and propagates submodule-discovery errors. The deletion
 warning uses cached primary-branch state as a best-effort check; deletion does
 not refresh branches. Explicit `--forget` cancels pending creation cleanup and
 drops local tracking, reporting any ref cleanup failures and warning that it
-did not remove remote resources.
+did not remove remote resources. Automatic discovery skips the forgotten
+instance. Explicit sync can import it again.
 
 Named volumes and local bind mounts retain their explicitly configured sharing.
 Uploaded remote bind copies use private container volumes; recreation uploads

@@ -40,6 +40,7 @@ use tokio::process::Command as TokioCommand;
 use tokio::sync::{mpsc, watch, Notify};
 use tokio::time::timeout;
 
+use super::inventory::HostInventory;
 use crate::async_command::ProcessGroup;
 use crate::async_runtime::RUNTIME;
 use crate::config::{ContainerEngine, Host};
@@ -154,6 +155,10 @@ impl HostConnectionRegistry {
     /// brings them up, and callers can also force an immediate probe
     /// via `HostConnection::ensure_connected` (e.g. `Executor::new`).
     pub fn get_or_create(&self, host: &Host) -> Result<Arc<HostConnection>> {
+        Ok(self.register(host)?.0)
+    }
+
+    pub(super) fn register(&self, host: &Host) -> Result<(Arc<HostConnection>, bool)> {
         // Pods stored by pre-Podman versions carry `ContainerEngine::Auto`
         // in the database forever, since only a fresh launch resolves it
         // before storing the host.  Resolve here too so `Executor::new`,
@@ -163,11 +168,11 @@ impl HostConnectionRegistry {
         let key = HostKey::from_host(host);
         let mut conns = self.conns.lock().unwrap();
         if let Some(conn) = conns.get(&key) {
-            return Ok(conn.clone());
+            return Ok((conn.clone(), false));
         }
         let conn = Arc::new(HostConnection::new(host, self.events_tx.clone())?);
         conns.insert(key, conn.clone());
-        Ok(conn)
+        Ok((conn, true))
     }
 
     /// Return a live connection for `host` without creating one.  Used
@@ -177,6 +182,10 @@ impl HostConnectionRegistry {
         let host = host.clone().resolve_docker_engine().ok()?;
         let key = HostKey::from_host(&host);
         self.conns.lock().unwrap().get(&key).cloned()
+    }
+
+    pub(super) fn get_by_key(&self, key: &HostKey) -> Option<Arc<HostConnection>> {
+        self.conns.lock().unwrap().get(key).cloned()
     }
 
     /// Remove the connection for `host` from the registry.  Used by
@@ -227,6 +236,7 @@ impl HostConnection {
     pub(super) fn connected_for_test() -> Self {
         let (status_tx, _) = watch::channel(HostStatus::Connected);
         HostConnection::Localhost(Arc::new(LocalhostConnection {
+            inventory: HostInventory::default(),
             engine: ContainerEngine::Docker,
             events_tx: mpsc::unbounded_channel().0,
             status_tx,
@@ -265,6 +275,14 @@ impl HostConnection {
             HostConnection::Localhost(c) => HostKey::Localhost { engine: c.engine() },
             HostConnection::Ssh(c) => c.key(),
             HostConnection::Kubernetes(c) => c.key(),
+        }
+    }
+
+    pub(super) fn inventory(&self) -> Option<&HostInventory> {
+        match self {
+            HostConnection::Localhost(local) => Some(&local.inventory),
+            HostConnection::Ssh(ssh) => Some(&ssh.inventory),
+            HostConnection::Kubernetes(_) => None,
         }
     }
 
@@ -333,6 +351,7 @@ impl Drop for AbortOnDrop {
 // ============================================================
 
 pub struct LocalhostConnection {
+    inventory: HostInventory,
     engine: ContainerEngine,
     events_tx: HostConnectionEventTx,
     status_tx: watch::Sender<HostStatus>,
@@ -348,6 +367,7 @@ impl LocalhostConnection {
         Arc::new_cyclic(|weak: &Weak<LocalhostConnection>| {
             let task = RUNTIME.spawn(localhost_monitor(weak.clone(), probe.clone()));
             Self {
+                inventory: HostInventory::default(),
                 engine,
                 events_tx,
                 status_tx,
@@ -375,6 +395,7 @@ impl LocalhostConnection {
             if *current == status {
                 false
             } else {
+                self.inventory.connection_changed();
                 *current = status;
                 true
             }
@@ -487,6 +508,7 @@ async fn ping_local_engine_async(engine: ContainerEngine) -> bool {
 // ============================================================
 
 pub struct SshConnection {
+    inventory: HostInventory,
     destination: String,
     engine: ContainerEngine,
     events_tx: HostConnectionEventTx,
@@ -516,6 +538,7 @@ impl SshConnection {
         Arc::new_cyclic(|weak: &Weak<SshConnection>| {
             let task = RUNTIME.spawn(ssh_monitor(weak.clone(), probe.clone()));
             SshConnection {
+                inventory: HostInventory::default(),
                 destination,
                 engine,
                 events_tx,
@@ -585,6 +608,7 @@ impl SshConnection {
     fn set_status(&self, status: HostStatus) {
         let changed = self.status_tx.send_if_modified(|current| {
             if *current != status {
+                self.inventory.connection_changed();
                 *current = status;
                 true
             } else {

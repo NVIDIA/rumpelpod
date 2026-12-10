@@ -2769,8 +2769,8 @@ impl DaemonServer {
         };
         if pod_connection.validate_pod_before_git_tunnel_repair() {
             match executor.status(&backend_container)? {
-                PodStatus::Starting => {
-                    panic!("container backend returned a daemon-only startup status")
+                PodStatus::Discovered | PodStatus::Starting => {
+                    panic!("container backend returned a daemon-only status")
                 }
                 PodStatus::Running => {
                     pod_connection.mark_pod_validated_for_git_tunnel_repair();
@@ -3081,8 +3081,8 @@ impl DaemonServer {
                     Err(e) => return ReconnectPodResult::Unavailable(e),
                 };
                 match status {
-                    PodStatus::Starting => {
-                        panic!("container backend returned a daemon-only startup status")
+                    PodStatus::Discovered | PodStatus::Starting => {
+                        panic!("container backend returned a daemon-only status")
                     }
                     PodStatus::Running => {}
                     PodStatus::Gone => {
@@ -3477,8 +3477,8 @@ impl DaemonServer {
             }
         }
         let was_stopped = match status {
-            PodStatus::Starting => {
-                panic!("container backend returned a daemon-only startup status")
+            PodStatus::Discovered | PodStatus::Starting => {
+                panic!("container backend returned a daemon-only status")
             }
             PodStatus::Running => false,
             PodStatus::Stopped if options.start_stopped => true,
@@ -3721,6 +3721,7 @@ impl DaemonServer {
             let pod_id = db::create_pod_with_compose(
                 &transaction,
                 repo_path,
+                &crate::pod_metadata::repo_name(repo_path)?,
                 &pod_name.0,
                 docker_host,
                 &token,
@@ -4723,6 +4724,7 @@ impl DaemonServer {
             let pod_id = db::create_pod_with_compose(
                 &transaction,
                 &repo_path,
+                &manifest.repo_name,
                 &pod_name.0,
                 &docker_host,
                 &token,
@@ -4951,7 +4953,14 @@ impl DaemonServer {
                     creation::forget(&repo_path, &pod_name.0)?;
                 }
                 let imported = self
-                    .import_pod(&repo_path, &docker_host, exec_pod_id.as_str(), &pod_name.0)
+                    .import_pod(
+                        &executor,
+                        &repo_path,
+                        &docker_host,
+                        exec_pod_id.as_str(),
+                        &pod_name.0,
+                        None,
+                    )
                     .await;
                 let error = match imported {
                     Ok(()) => anyhow::anyhow!(
@@ -5359,7 +5368,8 @@ impl DaemonServer {
                 }
             }
             PodStatus::Running | PodStatus::Gone => {}
-            PodStatus::Starting
+            PodStatus::Discovered
+            | PodStatus::Starting
             | PodStatus::Disconnected
             | PodStatus::Stopping
             | PodStatus::Deleting
@@ -5608,6 +5618,7 @@ impl DaemonServer {
                 }
             })
             .await?;
+            daemon.record_backend_removal(&host, &pod_name.0, &instance);
             if legacy_compose {
                 executor
                     .check_legacy_compose_volumes(logical_id.as_str())
@@ -5988,9 +5999,7 @@ impl Daemon for DaemonServer {
                     "Local Git refs and ownership for pod '{pod_name}' may remain: {error:#}"
                 ));
             }
-            let conn = self.db.lock().unwrap();
-            db::delete_pod(&conn, &repo_path, &pod_name.0)?;
-            drop(conn);
+            db::forget_pod(&mut self.db.lock().unwrap(), &repo_path, &pod_name.0)?;
             self.emit_status_changed(&repo_path, &pod_name.0);
             return Ok(warnings);
         }
@@ -6029,6 +6038,15 @@ impl Daemon for DaemonServer {
         if offline && sync_refs {
             return Err(anyhow::anyhow!("offline listing cannot sync Git refs"));
         }
+        let discovered = if matches!(mode, PodListMode::Cached) {
+            self.discover_for_list(&repo_path, host.clone())
+                .unwrap_or_else(|error| {
+                    log::debug!("Listing cached pods after discovery failed: {error:#}");
+                    Vec::new()
+                })
+        } else {
+            Vec::new()
+        };
         let filter_host = host.clone();
         let selected_host = if sync {
             Some(crate::enter::determine_host(&repo_path, host)?.resolve_docker_engine()?)
@@ -6244,6 +6262,11 @@ impl Daemon for DaemonServer {
                 codex_state: None,
             });
         }
+        for candidate in discovered {
+            if !pods.iter().any(|pod| pod.name == candidate.name) {
+                pods.push(candidate);
+            }
+        }
         Ok(pods)
     }
 
@@ -6299,6 +6322,7 @@ impl Daemon for DaemonServer {
             };
             match result {
                 Ok(()) => {
+                    self.record_backend_removal(&host, pod_name, &creation::id(&pod.token));
                     self.container_ids
                         .lock()
                         .unwrap()

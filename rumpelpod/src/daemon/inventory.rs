@@ -1,17 +1,208 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use log::debug;
+use tokio::sync::Mutex as AsyncMutex;
 
-use super::host_connection::HostKey;
+use super::host_connection::{HostConnection, HostKey, HostStatus};
 use super::{db, DaemonServer};
 use crate::config::{ContainerEngine, Host};
-use crate::daemon::protocol::PodName;
-use crate::executor::PodBackendInfo;
+use crate::daemon::protocol::{PodInfo, PodName, PodStatus};
+use crate::executor::{Executor, HostContainers, PodBackendInfo};
 use crate::pod_metadata::Manifest;
+
+const DISCOVERY_INTERVAL: Duration = Duration::from_secs(5);
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(20);
+
+type Checkout = (PathBuf, String);
+
+#[derive(Clone)]
+struct Snapshot {
+    containers: HostContainers,
+}
+
+impl Snapshot {
+    fn includes_instance(&self, name: &str, creation: &str) -> bool {
+        self.containers
+            .values()
+            .filter_map(|ns| ns.as_ref().ok())
+            .any(|ns| ns.get(name).is_some_and(|pod| pod.creation == creation))
+    }
+
+    fn remove_instance(&mut self, name: &str, creation: &str) {
+        for pods in self
+            .containers
+            .values_mut()
+            .filter_map(|ns| ns.as_mut().ok())
+        {
+            if pods.get(name).is_some_and(|pod| pod.creation == creation) {
+                pods.remove(name);
+            }
+        }
+    }
+
+    fn namespace(&self, namespace: &str) -> Result<Option<&HashMap<String, PodBackendInfo>>> {
+        self.containers
+            .get(namespace)
+            .map(|pods| {
+                pods.as_ref()
+                    .map_err(|message| anyhow::anyhow!("{namespace}: {message}"))
+            })
+            .transpose()
+    }
+}
+
+#[derive(Default)]
+struct InventoryState {
+    generation: u64,
+    last_attempt: Option<Instant>,
+    snapshot: Option<Arc<Snapshot>>,
+    // An engine reply may already be in flight when a deletion succeeds.
+    removals_during_scan: Option<HashSet<(String, String)>>,
+}
+
+impl InventoryState {
+    fn due(&self) -> bool {
+        self.last_attempt
+            .is_none_or(|last| last.elapsed() >= DISCOVERY_INTERVAL)
+    }
+}
+
+#[derive(Default)]
+struct CheckoutImport {
+    // Sync and discovery share this gate; a named lifecycle operation keeps
+    // its own pod lease and never has to wait for an unrelated scan.
+    applied: Arc<AsyncMutex<Weak<Snapshot>>>,
+    // Keep concurrent initial lists together until their binding is visible,
+    // including the gap after the shared host scan has already completed.
+    initial_lists: AtomicUsize,
+}
+
+#[derive(Default)]
+pub(super) struct HostInventory {
+    state: Mutex<InventoryState>,
+    scan: AsyncMutex<()>,
+    checkouts: Mutex<HashMap<Checkout, Arc<CheckoutImport>>>,
+}
+
+impl HostInventory {
+    fn checkout(&self, scope: &Checkout) -> Arc<CheckoutImport> {
+        self.checkouts
+            .lock()
+            .unwrap()
+            .entry(scope.clone())
+            .or_default()
+            .clone()
+    }
+
+    pub(super) fn connection_changed(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.generation += 1;
+        state.last_attempt = None;
+        state.snapshot = None;
+        state.removals_during_scan = None;
+    }
+
+    fn remove_instance(&self, name: &str, creation: &str) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(removals) = state.removals_during_scan.as_mut() {
+            removals.insert((name.to_owned(), creation.to_owned()));
+        }
+        if let Some(snapshot) = state.snapshot.as_mut() {
+            if snapshot.includes_instance(name, creation) {
+                Arc::make_mut(snapshot).remove_instance(name, creation);
+            }
+        }
+    }
+
+    pub(super) async fn on_connect(&self, conn: &HostConnection) -> Result<()> {
+        let _scan = self.scan.lock().await;
+        if *conn.subscribe().borrow() == HostStatus::Connected
+            && self.state.lock().unwrap().last_attempt.is_none()
+        {
+            self.refresh(conn, false).await?;
+        }
+        Ok(())
+    }
+
+    // The caller holds the scan lock. An empty successful listing warms the host
+    // just as a populated one does. Failed attempts also back off while offline.
+    async fn refresh(&self, conn: &HostConnection, force: bool) -> Result<Arc<Snapshot>> {
+        let mut generation = {
+            let state = self.state.lock().unwrap();
+            if !force && !state.due() {
+                return state.snapshot.clone().context("host inventory unavailable");
+            }
+            state.generation
+        };
+        let scan = async {
+            if force || *conn.subscribe().borrow() == HostStatus::Disconnected {
+                conn.ensure_connected_async().await?;
+            }
+            {
+                let mut state = self.state.lock().unwrap();
+                generation = state.generation;
+                state.removals_during_scan = Some(HashSet::new());
+            }
+            let mut status = conn.subscribe();
+            if *status.borrow_and_update() == HostStatus::Disconnected {
+                return Err(anyhow::anyhow!("host disconnected before discovery"));
+            }
+            let executor = Executor::connected_engine(conn)?;
+            // A stalled command on the old transport must release the scan
+            // lock so a reconnected host can publish its own inventory.
+            tokio::select! {
+                result = executor.list_host_containers() => result,
+                change = status.changed() => {
+                    change.context("host monitor stopped during discovery")?;
+                    Err(anyhow::anyhow!("host connection changed during discovery"))
+                }
+            }
+        };
+        let result = if force {
+            scan.await
+        } else {
+            tokio::time::timeout(DISCOVERY_TIMEOUT, scan)
+                .await
+                .context("host discovery timed out")
+                .and_then(|result| result)
+        };
+        let mut state = self.state.lock().unwrap();
+        if generation == state.generation {
+            state.last_attempt = Some(Instant::now());
+        }
+        let removals = state.removals_during_scan.take();
+        let containers = result?;
+        if generation != state.generation {
+            return Err(anyhow::anyhow!("host connection changed during discovery"));
+        }
+        let mut snapshot = Snapshot { containers };
+        for (name, creation) in removals.into_iter().flatten() {
+            snapshot.remove_instance(&name, &creation);
+        }
+        let snapshot = Arc::new(snapshot);
+        state.snapshot = Some(snapshot.clone());
+        Ok(snapshot)
+    }
+
+    async fn snapshot(&self, conn: &HostConnection, force: bool) -> Result<Arc<Snapshot>> {
+        let _scan = if force {
+            self.scan.lock().await
+        } else {
+            tokio::time::timeout(DISCOVERY_TIMEOUT, self.scan.lock())
+                .await
+                .context("waiting for host inventory")?
+        };
+        self.refresh(conn, force).await
+    }
+}
 
 pub(super) fn matches_host(selected: &Host, stored: &Host) -> bool {
     let selected = if let (Some(ContainerEngine::Auto), Some(engine)) =
@@ -175,11 +366,14 @@ impl DaemonServer {
 
     pub(super) async fn import_pod(
         &self,
+        executor: &Executor,
         repo: &Path,
         host: &Host,
         container: &str,
         expected_name: &str,
+        discovered_creation: Option<&str>,
     ) -> Result<()> {
+        let name = PodName::new(expected_name.to_string()).map_err(anyhow::Error::msg)?;
         if db::get_pod(&self.db.lock().unwrap(), repo, expected_name)?.is_some_and(|record| {
             matches!(
                 record.status,
@@ -189,10 +383,18 @@ impl DaemonServer {
             return Ok(());
         }
         let owner = crate::pod_metadata::ref_owner_snapshot(repo, expected_name)?;
-        let executor = self.host_executor_async(host).await?;
         let (manifest, container_id) = executor.read_manifest(container).await?;
         let repo_name = crate::pod_metadata::repo_name(repo)?;
-        let name = PodName::new(manifest.pod_name.clone()).map_err(anyhow::Error::msg)?;
+        if let Some(creation) = discovered_creation {
+            if !crate::pod_metadata::refs_allow_discovery(
+                owner.as_deref(),
+                &repo_name,
+                host,
+                creation,
+            )? {
+                return Ok(());
+            }
+        }
         manifest.validate(&repo_name, expected_name)?;
         let daemon = self.handle();
         let checkout = repo.to_path_buf();
@@ -217,8 +419,9 @@ impl DaemonServer {
                 return Err(anyhow::anyhow!("pod name '{}' is already bound to another repository namespace in this checkout", name.0));
             }
         }
-        crate::pod_metadata::claim_refs(
+        crate::pod_metadata::claim_scoped_refs(
             repo,
+            &manifest.repo_name,
             host,
             &manifest.pod_name,
             &manifest.instance,
@@ -237,7 +440,9 @@ impl DaemonServer {
                     ));
                 }
                 if existing.token == manifest.token && existing.container_id == container_id {
-                    if existing.status == db::PodStatus::Initializing && manifest.initialized {
+                    let initialized =
+                        existing.status == db::PodStatus::Initializing && manifest.initialized;
+                    if initialized {
                         db::update_pod_status(&tx, existing.id, db::PodStatus::Ready)?;
                         tx.execute(
                             "UPDATE pods SET manifest = ? WHERE id = ?",
@@ -248,6 +453,10 @@ impl DaemonServer {
                         )?;
                     }
                     tx.commit()?;
+                    drop(conn);
+                    if initialized {
+                        self.emit_status_changed(repo, &name.0);
+                    }
                     return Ok(());
                 }
             }
@@ -261,6 +470,7 @@ impl DaemonServer {
                 None => db::create_pod_with_compose(
                     &tx,
                     repo,
+                    &manifest.repo_name,
                     &name.0,
                     host,
                     &manifest.token,
@@ -324,13 +534,240 @@ impl DaemonServer {
         Ok(())
     }
 
+    pub(super) fn record_backend_removal(&self, host: &Host, name: &str, creation: &str) {
+        if let Some(conn) = self.connections.host(host) {
+            if let Some(inventory) = conn.inventory() {
+                inventory.remove_instance(name, creation);
+            }
+        }
+    }
+
+    pub(super) fn discover_for_list(
+        &self,
+        repo: &Path,
+        override_host: Option<Host>,
+    ) -> Result<Vec<PodInfo>> {
+        let host = crate::enter::determine_host(repo, override_host)?.resolve_docker_engine()?;
+        if matches!(host, Host::Kubernetes { .. }) {
+            return Ok(Vec::new());
+        }
+        let scope = (repo.to_owned(), crate::pod_metadata::repo_name(repo)?);
+        let (conn, opening) = self.connections.register_host(&host)?;
+        let inventory = conn.inventory().context("missing engine inventory")?;
+        let checkout = inventory.checkout(&scope);
+        let disconnected = *conn.subscribe().borrow() == HostStatus::Disconnected;
+        let (cached, due, first) = {
+            let state = inventory.state.lock().unwrap();
+            (
+                state.snapshot.clone(),
+                state.due(),
+                state.last_attempt.is_none(),
+            )
+        };
+        if opening
+            || first
+            || (disconnected && due)
+            || checkout.initial_lists.load(Ordering::Acquire) != 0
+        {
+            checkout.initial_lists.fetch_add(1, Ordering::AcqRel);
+            let result = crate::async_runtime::block_on(async {
+                let mut applied = tokio::time::timeout(DISCOVERY_TIMEOUT, checkout.applied.lock())
+                    .await
+                    .context("waiting for initial checkout discovery")?;
+                self.refresh_checkout(&conn, &host, &scope, &mut applied)
+                    .await
+            });
+            checkout.initial_lists.fetch_sub(1, Ordering::AcqRel);
+            result?;
+            return Ok(Vec::new());
+        }
+        let mut show_candidates = true;
+        if let Ok(mut applied) = checkout.applied.clone().try_lock_owned() {
+            show_candidates = cached.as_ref().is_some_and(|snapshot| {
+                !applied.ptr_eq(&Arc::downgrade(snapshot))
+                    && snapshot.containers.contains_key(&scope.1)
+            });
+            if due || show_candidates {
+                let daemon = self.handle();
+                let target = host.clone();
+                let scope = scope.clone();
+                crate::async_runtime::RUNTIME.spawn(async move {
+                    if let Err(error) = daemon
+                        .refresh_checkout(&conn, &target, &scope, &mut applied)
+                        .await
+                    {
+                        debug!("Discovering pods on {target}: {error:#}");
+                    }
+                });
+            }
+        }
+        // Labels can answer a new checkout immediately. Only a validated
+        // binding grants named operations access to the pod or its Git refs.
+        if let Some(snapshot) = cached.filter(|_| show_candidates) {
+            if let Some(pods) = snapshot.namespace(&scope.1)? {
+                return self.discovered_rows(repo, &scope.1, &host, pods);
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    fn discovered_rows(
+        &self,
+        repo: &Path,
+        namespace: &str,
+        host: &Host,
+        pods: &HashMap<String, PodBackendInfo>,
+    ) -> Result<Vec<PodInfo>> {
+        let stored_host = serde_json::to_string(host)?;
+        let known: HashSet<_> = db::list_pods(&self.db.lock().unwrap(), repo)?
+            .into_iter()
+            .map(|pod| pod.name)
+            .collect();
+        let mut rows = Vec::new();
+        for (name, info) in pods {
+            if known.contains(name)
+                || info.creation.is_empty()
+                || PodName::new(name.as_str()).is_err()
+            {
+                continue;
+            }
+            if db::is_forgotten(
+                &self.db.lock().unwrap(),
+                repo,
+                &stored_host,
+                name,
+                &info.creation,
+            )? {
+                continue;
+            }
+            let owner = crate::pod_metadata::ref_owner_snapshot(repo, name)?;
+            if !crate::pod_metadata::refs_allow_discovery(
+                owner.as_deref(),
+                namespace,
+                host,
+                &info.creation,
+            )? {
+                continue;
+            }
+            rows.push(PodInfo {
+                name: name.clone(),
+                status: PodStatus::Discovered,
+                created: String::new(),
+                host: host.to_string(),
+                repo_state: None,
+                container_id: Some(info.container_id.clone()),
+                last_commit_time: None,
+                claude_state: None,
+                codex_state: None,
+            });
+        }
+        Ok(rows)
+    }
+
+    async fn refresh_checkout(
+        &self,
+        conn: &HostConnection,
+        host: &Host,
+        scope: &Checkout,
+        applied: &mut Weak<Snapshot>,
+    ) -> Result<()> {
+        let inventory = conn.inventory().context("missing engine inventory")?;
+        let snapshot = inventory.snapshot(conn, false).await?;
+        let generation = Arc::downgrade(&snapshot);
+        if !applied.ptr_eq(&generation) {
+            if let Some(pods) = snapshot.namespace(&scope.1)? {
+                let executor = Executor::connected_engine(conn)?;
+                self.bind_discovered(&scope.0, host, &executor, pods)
+                    .await?;
+            }
+            *applied = generation;
+        }
+        Ok(())
+    }
+
+    async fn bind_discovered(
+        &self,
+        repo: &Path,
+        host: &Host,
+        executor: &Executor,
+        inventory: &HashMap<String, PodBackendInfo>,
+    ) -> Result<()> {
+        let records: HashMap<_, _> = db::list_pods(&self.db.lock().unwrap(), repo)?
+            .into_iter()
+            .map(|record| (record.name.clone(), record))
+            .collect();
+        let stored_host = serde_json::to_string(host)?;
+        for (name, info) in inventory {
+            if info.creation.is_empty()
+                || !can_discover(records.get(name), host, &info.container_id)?
+            {
+                continue;
+            }
+            let lifecycle = self.lifecycle_locks.for_pod(repo, name);
+            let Ok(_lease) = lifecycle.lease.clone().try_lock_owned() else {
+                continue;
+            };
+            // A named operation may have changed the binding since the scan.
+            let current = {
+                let conn = self.db.lock().unwrap();
+                let current = db::get_pod(&conn, repo, name)?;
+                if current.is_none()
+                    && db::is_forgotten(&conn, repo, &stored_host, name, &info.creation)?
+                {
+                    continue;
+                }
+                current
+            };
+            if can_discover(current.as_ref(), host, &info.container_id)? {
+                let import = self.import_pod(
+                    executor,
+                    repo,
+                    host,
+                    &info.container_id,
+                    name,
+                    Some(&info.creation),
+                );
+                if let Err(error) = tokio::time::timeout(DISCOVERY_TIMEOUT, import)
+                    .await
+                    .context("validating discovered pod timed out")?
+                {
+                    debug!("Discovering pod '{name}' on {host}: {error:#}");
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn sync_inventory(
         &self,
         repo: &Path,
         host: &Host,
     ) -> Result<HashMap<String, PodBackendInfo>> {
-        let executor = self.host_executor(host)?;
-        let mut inventory = executor.list_by_repo(repo)?;
+        crate::async_runtime::block_on(self.sync_inventory_inner(repo, host))
+    }
+
+    async fn sync_inventory_inner(
+        &self,
+        repo: &Path,
+        host: &Host,
+    ) -> Result<HashMap<String, PodBackendInfo>> {
+        let conn = self.connections.get_or_create_host(host)?;
+        let (executor, mut inventory, _checkout_guard) = if let Some(inventory) = conn.inventory() {
+            let scope = (repo.to_owned(), crate::pod_metadata::repo_name(repo)?);
+            let guard = inventory
+                .checkout(&scope)
+                .applied
+                .clone()
+                .lock_owned()
+                .await;
+            let snapshot = inventory.snapshot(&conn, true).await?;
+            let pods = snapshot.namespace(&scope.1)?.cloned().unwrap_or_default();
+            (Executor::connected_engine(&conn)?, pods, Some(guard))
+        } else {
+            let executor = Executor::new_async(&conn).await?;
+            let pods = executor.list_k8s_by_repo(repo).await?;
+            (executor, pods, None)
+        };
         let legacy = db::list_pods(&self.db.lock().unwrap(), repo)?
             .into_iter()
             .filter(|pod| pod.protocol == db::PodProtocol::Legacy)
@@ -347,14 +784,12 @@ impl DaemonServer {
             let Ok(_lease) = lifecycle.lease.clone().try_lock_owned() else {
                 continue;
             };
-            if let Err(error) = crate::async_runtime::block_on(self.import_pod(
-                repo,
-                host,
-                &info.container_id,
-                name,
-            )) {
+            if let Err(error) = self
+                .import_pod(&executor, repo, host, &info.container_id, name, None)
+                .await
+            {
                 failures.push(format!("Pod '{name}': {error:#}"));
-                info.status = crate::daemon::protocol::PodStatus::Broken;
+                info.status = PodStatus::Broken;
                 continue;
             }
         }
@@ -366,13 +801,14 @@ impl DaemonServer {
             let Ok(_lease) = lifecycle.lease.clone().try_lock_owned() else {
                 continue;
             };
-            match crate::async_runtime::block_on(self.resolve_legacy_record(&record)) {
+            match self.resolve_legacy_record(&record).await {
                 Ok(bound) => {
                     inventory.insert(
                         record.name,
                         PodBackendInfo {
-                            status: executor.status(&bound.container_id)?,
+                            status: executor.status_async(&bound.container_id).await?,
                             container_id: bound.container_id,
+                            creation: String::new(),
                         },
                     );
                 }
@@ -391,4 +827,16 @@ impl DaemonServer {
         }
         Ok(inventory)
     }
+}
+
+// An explicit sync can revalidate or replace an existing binding. Discovery
+// only adds bindings and picks up initialization that finished in place.
+fn can_discover(record: Option<&db::PodRecord>, host: &Host, container: &str) -> Result<bool> {
+    let Some(record) = record else {
+        return Ok(true);
+    };
+    Ok(record.protocol == db::PodProtocol::MultiClient
+        && record.status == db::PodStatus::Initializing
+        && record.container_id == container
+        && serde_json::from_str::<Host>(&record.host)? == *host)
 }

@@ -308,8 +308,19 @@ pub fn claim_refs(
     instance: &str,
     expected: &Option<Vec<u8>>,
 ) -> Result<()> {
+    claim_scoped_refs(repo, &repo_name(repo)?, host, pod, instance, expected)
+}
+
+pub(crate) fn claim_scoped_refs(
+    repo: &Path,
+    namespace: &str,
+    host: &crate::config::Host,
+    pod: &str,
+    instance: &str,
+    expected: &Option<Vec<u8>>,
+) -> Result<()> {
     let owner = RefOwner {
-        repo_name: repo_name(repo)?,
+        repo_name: namespace.to_owned(),
         host: host.clone(),
         instance: instance.to_string(),
     };
@@ -339,6 +350,19 @@ pub fn claim_refs(
     file.write_all(&bytes)?;
     file.persist(path)?;
     Ok(())
+}
+
+pub(crate) fn refs_allow_discovery(
+    snapshot: Option<&[u8]>,
+    namespace: &str,
+    host: &crate::config::Host,
+    instance: &str,
+) -> Result<bool> {
+    let Some(bytes) = snapshot else {
+        return Ok(true);
+    };
+    let owner: RefOwner = serde_json::from_slice(bytes)?;
+    Ok(owner.repo_name == namespace && owner.host == *host && owner.instance == instance)
 }
 
 pub fn owns_refs(repo: &Path, pod: &str, instance: &str) -> Result<bool> {

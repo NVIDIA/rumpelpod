@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use indoc::indoc;
 use rumpelpod::CommandExt;
@@ -941,10 +942,23 @@ fn submodule_repository_endpoints_preserve_protocol_named_paths() {
         .args(["enter", "test", "--", "true"])
         .success()
         .unwrap();
-    pod_command(&b, &b_daemon)
-        .args(["list", "--sync"])
-        .success()
-        .unwrap();
+    // Enter can finish before the initial delivery has released its locks.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        match pod_command(&b, &b_daemon)
+            .args(["list", "--sync"])
+            .success()
+        {
+            Ok(_) => break,
+            Err(error)
+                if error.to_string().contains("is busy. Retry sync.")
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(error) => panic!("syncing the submodule bindings: {error:#}"),
+        }
+    }
     let root_head = pod_command(&a, &a_daemon)
         .args(["exec", "test", "--", "git", "rev-parse", "HEAD"])
         .success()

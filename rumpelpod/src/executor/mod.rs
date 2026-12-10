@@ -17,8 +17,8 @@ mod engine;
 mod podman_ssh;
 mod spec;
 
-pub(crate) use engine::NameConflict;
 pub use engine::{ExecInteractiveOptions, Executor, PodBackendInfo};
+pub(crate) use engine::{HostContainers, NameConflict};
 pub use podman_ssh::PodmanSshProxy;
 pub use spec::{
     DockerOnly, ExecOutput, ExecRequest, ExecStreams, K8sOnly, Mount, MountType, PodSpec, Resources,

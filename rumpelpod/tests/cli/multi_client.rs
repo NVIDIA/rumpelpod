@@ -7,13 +7,322 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use indoc::{formatdoc, indoc};
-use rumpelpod::daemon::protocol::{ClientContext, ConnectPodRequest, Daemon, DaemonClient};
+use rumpelpod::daemon::protocol::{
+    ClientContext, ConnectPodRequest, Daemon, DaemonClient, PodListMode,
+};
 use rumpelpod::CommandExt;
 
 use crate::common::{
     pod_command, wait_for_pid, write_test_devcontainer, TestDaemon, TestHome, TestProcess, TestRepo,
 };
 use crate::executor::{executor_mode, executor_supports_stop, ExecutorMode, ExecutorResources};
+
+#[test]
+fn host_discovery_waits_on_connect_and_serves_cache_during_refresh() {
+    match executor_mode() {
+        ExecutorMode::Docker => {}
+        ExecutorMode::Podman | ExecutorMode::Ssh | ExecutorMode::K8s => {
+            crate::executor::skip_test();
+            return;
+        }
+    }
+    let owner = TestRepo::new();
+    let reader = TestRepo::new();
+    let owner_home = TestHome::new();
+    let reader_home = TestHome::new();
+    let _executor = ExecutorResources::setup(&owner_home);
+    reader_home.link_local_bins(&["docker", "sleep"]);
+    let docker = reader_home.bin_dir().join("docker");
+    let real_docker = fs::canonicalize(&docker).unwrap();
+    let scans = reader_home.path().join("scans");
+    let copies = reader_home.path().join("copies");
+    let release = reader_home.path().join("release");
+    let hold_copy = reader_home.path().join("hold-copy");
+    let copying = reader_home.path().join("copying");
+    let hold_reply = reader_home.path().join("hold-list-reply");
+    let listed = reader_home.path().join("listing-captured");
+    let saved = reader_home.path().join("saved-listing");
+    fs::remove_file(&docker).unwrap();
+    fs::write(
+        &docker,
+        formatdoc! {r#"
+            #!/bin/sh
+            set -eu
+            case " $* " in
+                *" container ls "*)
+                    echo scan >> '{scans}'
+                    while [ ! -f '{release}' ]; do sleep 0.05; done
+                    if [ -f '{hold_reply}' ]; then
+                        '{real_docker}' "$@" > '{saved}'
+                        echo $$ > '{listed}'
+                        while [ -f '{hold_reply}' ]; do sleep 0.05; done
+                        exec cat '{saved}'
+                    fi
+                    ;;
+                *" cp "*"/opt/rumpelpod/manifest.json "*)
+                    echo copy >> '{copies}'
+                    if [ -e '{hold_copy}' ]; then
+                        echo $$ > '{copying}'
+                        while [ -e '{hold_copy}' ]; do sleep 0.05; done
+                    fi
+                    ;;
+            esac
+            exec '{real_docker}' "$@"
+        "#, scans=scans.display(), release=release.display(), copies=copies.display(),
+        real_docker=real_docker.display(), hold_copy=hold_copy.display(), copying=copying.display(),
+        hold_reply=hold_reply.display(), listed=listed.display(), saved=saved.display()},
+    )
+    .unwrap();
+    fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
+    let owner_daemon = TestDaemon::start(&owner_home);
+    let reader_daemon = TestDaemon::start(&reader_home);
+    write_test_devcontainer(&owner, "", "");
+    fs::write(
+        reader.path().join(".rumpelpod.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "repoName": owner.path().file_name().unwrap().to_str().unwrap()
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    pod_command(&owner, &owner_daemon)
+        .args(["enter", "--create", "shared", "--", "true"])
+        .success()
+        .unwrap();
+
+    let client = DaemonClient::new_unix(&reader_daemon.socket_path);
+    assert!(client
+        .list_pods(reader.path().to_path_buf(), PodListMode::Offline, false)
+        .unwrap()
+        .is_empty());
+    assert!(!scans.exists());
+
+    let start_list = || TestProcess::spawn(pod_command(&reader, &reader_daemon).arg("list"));
+    let mut cold = start_list();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !scans.exists() {
+        assert!(Instant::now() < deadline, "discovery never called Docker");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let mut concurrent = start_list();
+    fs::write(&release, "").unwrap();
+    for result in [&mut cold, &mut concurrent] {
+        let stdout = result.success(Duration::from_secs(10), "first host inventory");
+        assert!(stdout.contains("shared"), "{stdout}");
+    }
+    assert_eq!(fs::read_to_string(&scans).unwrap(), "scan\n");
+    assert_eq!(fs::read_to_string(&copies).unwrap(), "copy\n");
+    pod_command(&reader, &reader_daemon)
+        .args(["inspect", "shared"])
+        .success()
+        .unwrap();
+
+    fs::remove_file(&release).unwrap();
+    pod_command(&owner, &owner_daemon)
+        .args(["enter", "--create", "later", "--", "true"])
+        .success()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while fs::read_to_string(&scans).unwrap().lines().count() < 2 {
+        let stdout = start_list().success(Duration::from_secs(3), "warm list waited for Docker");
+        assert!(
+            stdout.contains("shared") && !stdout.contains("later"),
+            "{stdout}"
+        );
+        assert!(Instant::now() < deadline, "host inventory never refreshed");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    for _ in 0..3 {
+        assert!(start_list()
+            .success(Duration::from_secs(3), "warm list waited for refresh")
+            .contains("shared"));
+    }
+    assert_eq!(fs::read_to_string(&scans).unwrap(), "scan\nscan\n");
+    fs::write(&release, "").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !client
+        .list_pods(reader.path().into(), PodListMode::Offline, false)
+        .unwrap()
+        .iter()
+        .any(|pod| pod.name == "later")
+    {
+        assert!(
+            Instant::now() < deadline,
+            "background refresh did not import later"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(fs::read_to_string(&copies).unwrap(), "copy\ncopy\n");
+    // A checkout can change namespace while a remote manifest is in flight.
+    let switching = TestRepo::new();
+    let config = switching.path().join(".rumpelpod.json");
+    fs::copy(reader.path().join(".rumpelpod.json"), &config).unwrap();
+    fs::write(&hold_copy, "").unwrap();
+    let mut sync =
+        TestProcess::spawn(pod_command(&switching, &reader_daemon).args(["list", "--sync"]));
+    wait_for_pid(&copying);
+    fs::write(config, r#"{"repoName":"another-namespace"}"#).unwrap();
+    fs::remove_file(&hold_copy).unwrap();
+    let error = sync.failure(
+        Duration::from_secs(10),
+        "reject a manifest for the old namespace",
+    );
+    assert!(
+        error.contains("does not match requested repository"),
+        "{error}"
+    );
+    assert!(client
+        .list_pods(switching.path().into(), PodListMode::Offline, false)
+        .unwrap()
+        .is_empty());
+
+    // A completed delete is newer than a host listing captured before it.
+    fs::write(&hold_reply, "").unwrap();
+    let mut stale =
+        TestProcess::spawn(pod_command(&switching, &reader_daemon).args(["list", "--sync"]));
+    wait_for_pid(&listed);
+    pod_command(&reader, &reader_daemon)
+        .args(["delete", "--force", "--wait", "later"])
+        .success()
+        .unwrap();
+    fs::remove_file(&hold_reply).unwrap();
+    stale.success(Duration::from_secs(10), "finish the older host listing");
+    let visible = start_list().success(Duration::from_secs(3), "list after deletion");
+    assert!(
+        visible.contains("shared") && !visible.contains("later"),
+        "{visible}"
+    );
+}
+
+#[test]
+fn host_discovery_shares_empty_inventory_and_rescans_on_reconnect() {
+    // This daemon talks only to the instrumented local engine.
+    let a = TestRepo::new();
+    let b = TestRepo::new();
+    let home = TestHome::new();
+    let calls = home.path().join("scans");
+    let down = home.path().join("down");
+    let rows = home.path().join("rows");
+    let fail_scan = home.path().join("fail-scan");
+    let hold_scan = home.path().join("hold-scan");
+    let release = home.path().join("release-inspect");
+    fs::write(&rows, "").unwrap();
+    let docker = home.bin_dir().join("docker");
+    fs::write(
+        &docker,
+        formatdoc! {r#"
+        #!/bin/sh
+        case " $* " in
+            " info ") [ ! -e '{down}' ];;
+            *" container ls "*)
+                echo "$*" >> '{calls}'
+                while [ -f '{hold_scan}' ]; do sleep 0.05; done
+                cat '{rows}'
+                if [ -e '{fail_scan}' ]; then echo "inventory unavailable" >&2; exit 1; fi
+                ;;
+            *" inspect "*)
+                while [ ! -f '{release}' ]; do sleep 0.05; done
+                echo "test manifest unavailable" >&2
+                exit 1;;
+            *) exit 1;;
+        esac
+    "#, down=down.display(), calls=calls.display(), rows=rows.display(), release=release.display(), fail_scan=fail_scan.display(), hold_scan=hold_scan.display()},
+    )
+    .unwrap();
+    fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
+    let daemon = TestDaemon::start(&home);
+    for repo in [&a, &b, &a] {
+        let stdout = pod_command(repo, &daemon).arg("list").success().unwrap();
+        assert!(String::from_utf8(stdout).unwrap().contains("NAME"));
+    }
+    let scans = fs::read_to_string(&calls).unwrap();
+    assert_eq!(scans.lines().count(), 1, "{scans}");
+    assert!(
+        scans.contains("--filter label=dev.rumpelpod.repo_name "),
+        "{scans}"
+    );
+
+    // A stalled explicit scan must give up the old connection when its
+    // monitor detects a disconnect, even before the engine command returns.
+    fs::write(&hold_scan, "").unwrap();
+    let mut stalled = TestProcess::spawn(pod_command(&a, &daemon).args(["list", "--sync"]));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while fs::read_to_string(&calls).unwrap().lines().count() < 2 {
+        assert!(Instant::now() < deadline, "explicit scan never started");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    fs::write(&down, "").unwrap();
+    let error = stalled.failure(
+        Duration::from_secs(25),
+        "stalled inventory survived disconnect",
+    );
+    assert!(
+        error.contains("host connection changed during discovery"),
+        "{error}"
+    );
+    fs::remove_file(&hold_scan).unwrap();
+    let inventory: Vec<_> = [(&a, "a"), (&b, "b")]
+        .into_iter()
+        .map(|(repo, prefix)| {
+            serde_json::json!({
+                "namespace": repo.path().file_name().unwrap().to_str().unwrap(),
+                "name": "shared-name", "state": "running",
+                "id": prefix.repeat(64), "creation": prefix.repeat(32)
+            })
+            .to_string()
+        })
+        .collect();
+    fs::write(&rows, inventory.join("\n")).unwrap();
+    fs::remove_file(&down).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while fs::read_to_string(&calls).unwrap().lines().count() < 3 {
+        assert!(
+            Instant::now() < deadline,
+            "reconnection never refreshed inventory"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // The scan marker is written before the engine exits. Join that scan
+    // from an empty namespace before testing reads of a published snapshot.
+    let observer = TestRepo::new();
+    pod_command(&observer, &daemon)
+        .arg("list")
+        .success()
+        .unwrap();
+    for (repo, prefix) in [(&a, "a"), (&b, "b")] {
+        let stdout = TestProcess::spawn(pod_command(repo, &daemon).arg("list")).success(
+            Duration::from_secs(3),
+            "list waited for manifest validation",
+        );
+        assert!(
+            stdout.contains("shared-name") && stdout.contains("discovered"),
+            "{stdout}"
+        );
+        assert!(stdout.contains(&prefix.repeat(12)), "{stdout}");
+    }
+    assert_eq!(fs::read_to_string(&calls).unwrap().lines().count(), 3);
+    let mut sync = TestProcess::spawn(pod_command(&a, &daemon).args(["list", "--sync"]));
+    fs::write(&release, "").unwrap();
+    let error = sync.failure(
+        Duration::from_secs(10),
+        "explicit sync must validate the manifest",
+    );
+    assert!(error.contains("test manifest unavailable"), "{error}");
+    fs::write(&fail_scan, "").unwrap();
+    let error = pod_command(&a, &daemon)
+        .args(["list", "--sync"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&error.stderr);
+    assert!(
+        !error.status.success() && stderr.contains("inventory unavailable"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains(&"b".repeat(64)),
+        "partial host inventory leaked: {stderr}"
+    );
+}
 
 #[test]
 fn multi_client_same_hostname_receives_without_exporting_branches() {
@@ -375,8 +684,11 @@ fn multi_client_sync_discovers_and_connects_without_creator_database() {
         ])
         .success()
         .unwrap();
-    let cached = pod_command(&b, &b_daemon).arg("list").success().unwrap();
-    assert!(!String::from_utf8(cached).unwrap().contains("test"));
+    let client = DaemonClient::new_unix(&b_daemon.socket_path);
+    assert!(client
+        .list_pods(b.path().into(), PodListMode::Offline, false)
+        .unwrap()
+        .is_empty());
     let discovered = pod_command(&b, &b_daemon)
         .args(["list", "--sync"])
         .success()

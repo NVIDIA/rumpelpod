@@ -15,18 +15,18 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use k8s_openapi::api::core::v1::Pod;
+use kube::api::{Api, ListParams};
 use serde::Deserialize;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command as TokioCommand;
 
 use crate::async_command::{AsyncCommandExt, ProcessGroup};
-use crate::async_runtime::block_on;
 use crate::config::{ContainerEngine, Host};
 use crate::daemon::default_docker_socket;
 use crate::daemon::host_connection::HostConnection;
 use crate::daemon::protocol::PodStatus;
 use crate::k8s::K8sClient;
-use crate::CommandExt;
 
 use super::spec::MountType;
 use super::{
@@ -297,32 +297,9 @@ impl Executor {
     /// directly.
     pub async fn new_async(conn: &HostConnection) -> Result<Self> {
         match conn {
-            HostConnection::Localhost(local) => {
-                local
-                    .ensure_connected_async()
-                    .await
-                    .context("opening local engine connection")?;
-                match local.engine() {
-                    ContainerEngine::Docker => {
-                        Self::docker(&default_docker_socket(), ContainerEngine::Docker)
-                    }
-                    ContainerEngine::Podman => Self::podman(),
-                    ContainerEngine::Auto => {
-                        panic!("localhost connection has unresolved container engine auto")
-                    }
-                }
-            }
-            HostConnection::Ssh(ssh) => {
-                ssh.ensure_connected_async()
-                    .await
-                    .context("opening ssh engine transport")?;
-                match ssh.engine() {
-                    ContainerEngine::Docker => Self::docker_ssh(ssh.destination()),
-                    ContainerEngine::Podman => Ok(Self::podman_proxied(ssh.podman_proxy()?)),
-                    ContainerEngine::Auto => {
-                        panic!("ssh connection has unresolved container engine auto")
-                    }
-                }
+            HostConnection::Localhost(_) | HostConnection::Ssh(_) => {
+                conn.ensure_connected_async().await?;
+                Self::connected_engine(conn)
             }
             HostConnection::Kubernetes(k) => {
                 let client = k
@@ -333,6 +310,25 @@ impl Executor {
                     inner: Inner::Kubernetes(K8sBackend { client }),
                 })
             }
+        }
+    }
+
+    /// Inventory can use the transport that just passed its liveness probe.
+    pub(crate) fn connected_engine(conn: &HostConnection) -> Result<Self> {
+        match conn {
+            HostConnection::Localhost(local) => match local.engine() {
+                ContainerEngine::Docker => {
+                    Self::docker(&default_docker_socket(), ContainerEngine::Docker)
+                }
+                ContainerEngine::Podman => Self::podman(),
+                ContainerEngine::Auto => unreachable!("unresolved localhost engine"),
+            },
+            HostConnection::Ssh(ssh) => match ssh.engine() {
+                ContainerEngine::Docker => Self::docker_ssh(ssh.destination()),
+                ContainerEngine::Podman => Ok(Self::podman_proxied(ssh.podman_proxy()?)),
+                ContainerEngine::Auto => unreachable!("unresolved SSH engine"),
+            },
+            HostConnection::Kubernetes(_) => Err(anyhow::anyhow!("expected a container engine")),
         }
     }
 
@@ -607,28 +603,51 @@ impl Executor {
         }
     }
 
-    /// Enumerate rumpelpod-managed pods for a given repo path.
-    ///
-    /// Filters by a backend-specific repo label (namespace on Docker,
-    /// repo-hash on kubernetes).  Returns a map keyed by logical pod
-    /// name (from the `rumpelpod-name` label) with the pod's status
-    /// and backend identifier.  Pods without the name label are
-    /// skipped rather than reported as unnamed.
-    pub fn list_by_repo(&self, repo_path: &Path) -> Result<HashMap<String, PodBackendInfo>> {
-        match &self.inner {
-            Inner::Docker(d) => docker_list_by_repo(d, repo_path),
-            Inner::Kubernetes(k) => k8s_list_by_repo(k, repo_path),
+    pub(crate) async fn list_host_containers(&self) -> Result<HostContainers> {
+        let Inner::Docker(backend) = &self.inner else {
+            return Err(anyhow::anyhow!("expected a container engine"));
+        };
+        list_engine_containers(backend).await
+    }
+
+    pub(crate) async fn list_k8s_by_repo(
+        &self,
+        repo: &Path,
+    ) -> Result<HashMap<String, PodBackendInfo>> {
+        let Inner::Kubernetes(backend) = &self.inner else {
+            return Err(anyhow::anyhow!("expected a Kubernetes executor"));
+        };
+        k8s_list_by_repo(backend, repo).await
+    }
+}
+
+// Keep ambiguous labels local to their repository namespace.
+pub(crate) type HostContainers = HashMap<String, Result<HashMap<String, PodBackendInfo>, String>>;
+
+fn insert_container(
+    inventory: &mut HostContainers,
+    namespace: String,
+    name: String,
+    info: PodBackendInfo,
+) {
+    let pods = inventory
+        .entry(namespace)
+        .or_insert_with(|| Ok(HashMap::new()));
+    if let Ok(items) = pods {
+        if items.insert(name.clone(), info).is_some() {
+            *pods = Err(format!("multiple containers for pod '{name}'"));
         }
     }
 }
 
-/// Info about a single pod returned by [`Executor::list_by_repo`].
+/// Status and immutable backend identity from a container or pod listing.
 #[derive(Debug, Clone)]
 pub struct PodBackendInfo {
     pub status: PodStatus,
     /// Backend's identifier for the pod: docker container id on docker,
     /// pod name on kubernetes.
     pub container_id: String,
+    pub(crate) creation: String,
 }
 
 /// Options for [`Executor::exec_interactive`].
@@ -1389,88 +1408,92 @@ async fn docker_image_present(backend: &DockerBackend, image: &str) -> Result<bo
     }
 }
 
-fn docker_list_by_repo(
-    backend: &DockerBackend,
-    repo_path: &Path,
-) -> Result<HashMap<String, PodBackendInfo>> {
-    let repo_name = crate::pod_metadata::repo_name(repo_path)?;
-    let label_filter = format!("{}={repo_name}", crate::pod_metadata::LABEL_REPO);
-    docker_list_by_label(backend, &label_filter)
-}
-
-fn docker_list_by_label(
-    backend: &DockerBackend,
-    label_filter: &str,
-) -> Result<HashMap<String, PodBackendInfo>> {
-    let mut list = backend.command();
-    let stdout = list
-        .args(["container", "ls", "--all", "--quiet", "--filter"])
-        .arg(format!("label={label_filter}"))
-        .success()
-        .context("listing containers")?;
-
-    let ids: Vec<String> = String::from_utf8_lossy(&stdout)
-        .lines()
-        .filter(|line| !line.is_empty())
-        .map(String::from)
-        .collect();
-    if ids.is_empty() {
-        return Ok(HashMap::new());
+async fn list_engine_containers(backend: &DockerBackend) -> Result<HostContainers> {
+    #[derive(Deserialize)]
+    struct Row {
+        namespace: String,
+        id: String,
+        name: String,
+        state: String,
+        creation: String,
     }
 
-    let mut inspect = backend.command();
-    let stdout = inspect
-        .args(["container", "inspect"])
-        .args(&ids)
-        .success()
-        .context("inspecting listed containers")?;
-    let containers: Vec<DockerContainerInspect> =
-        serde_json::from_slice(&stdout).context("parsing docker container inspect")?;
-
+    let namespace = crate::pod_metadata::LABEL_REPO;
+    let filter = format!("label={namespace}");
+    let name = LABEL_DOCKER_POD_NAME;
+    let creation = super::LABEL_CREATION;
+    let fields = format!(
+        r#"{{"namespace":{{{{json (.Label "{namespace}")}}}},"id":{{{{json .ID}}}},"name":{{{{json (.Label "{name}")}}}},"state":{{{{json .State}}}},"creation":{{{{json (.Label "{creation}")}}}}}}"#
+    );
+    // Full IDs let imports address the listed instance even if the name is reused.
+    let output = backend
+        .command()
+        .args([
+            "container",
+            "ls",
+            "--all",
+            "--no-trunc",
+            "--filter",
+            &filter,
+            "--format",
+            &fields,
+        ])
+        .stdin(Stdio::null())
+        .output_async()
+        .await
+        .context("listing managed containers")?;
+    // A partial listing contains rows from other namespaces on the host.
+    if !output.status.success() {
+        let status = output.status;
+        let stderr = docker_stderr(&output);
+        return Err(anyhow::anyhow!(
+            "listing managed containers failed ({status}): {stderr}"
+        ));
+    }
     let mut out = HashMap::new();
-    for container in containers {
-        let labels = container
-            .config
-            .and_then(|config| config.labels)
-            .unwrap_or_default();
-        let pod_name = match labels.get(LABEL_DOCKER_POD_NAME) {
-            Some(n) => n.clone(),
-            None => continue,
+    for line in std::str::from_utf8(&output.stdout)?.lines() {
+        let row: Row = serde_json::from_str(line).context("parsing container list")?;
+        if row.name.is_empty() {
+            continue;
+        }
+        let status = match row.state.as_str() {
+            "running" | "restarting" => PodStatus::Running,
+            // Docker considers paused containers running. Podman reports only
+            // the running state in inspect's State.Running.
+            "paused" => match backend.engine {
+                ContainerEngine::Docker => PodStatus::Running,
+                ContainerEngine::Podman => PodStatus::Stopped,
+                ContainerEngine::Auto => unreachable!("executor engine must be resolved"),
+            },
+            "created" | "configured" | "initialized" | "exited" | "removing" | "dead"
+            | "stopped" | "stopping" | "unknown" => PodStatus::Stopped,
+            state => return Err(anyhow::anyhow!("unknown container state {state:?}")),
         };
-        let state = container
-            .state
-            .context("docker container inspect response missing State")?;
-        let status = if state.running.unwrap_or(false) {
-            PodStatus::Running
-        } else {
-            PodStatus::Stopped
-        };
-        let container_id = container
-            .id
-            .context("docker container inspect response missing Id")?;
-        out.insert(
-            pod_name,
+        insert_container(
+            &mut out,
+            row.namespace,
+            row.name,
             PodBackendInfo {
                 status,
-                container_id,
+                container_id: row.id,
+                creation: row.creation,
             },
         );
     }
     Ok(out)
 }
 
-fn k8s_list_by_repo(
+async fn k8s_list_by_repo(
     backend: &K8sBackend,
     repo_path: &Path,
 ) -> Result<HashMap<String, PodBackendInfo>> {
-    use k8s_openapi::api::core::v1::Pod;
-    use kube::api::{Api, ListParams};
-
     let hash = crate::k8s::repo_path_hash(repo_path);
     let selector = format!("{LABEL_K8S_REPO_HASH}={hash}");
     let pods: Api<Pod> =
         Api::namespaced(backend.client.client().clone(), backend.client.namespace());
-    let list = block_on(pods.list(&ListParams::default().labels(&selector)))
+    let list = pods
+        .list(&ListParams::default().labels(&selector))
+        .await
         .context("listing k8s pods by repo-hash label")?;
     let mut out = HashMap::new();
     for pod in list.items {
@@ -1496,6 +1519,7 @@ fn k8s_list_by_repo(
             PodBackendInfo {
                 status,
                 container_id,
+                creation: String::new(),
             },
         );
     }
