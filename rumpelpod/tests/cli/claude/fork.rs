@@ -19,9 +19,8 @@ const SESSION_ID: &str = "11111111-2222-3333-4444-555555555555";
 /// End Claude after its response so the resumable session is flushed before
 /// the pod state is copied or another process resumes it.
 fn end_claude_session(session: &mut ClaudeSession) {
-    session.write_raw(&[0x04]);
-    std::thread::sleep(Duration::from_millis(500));
-    session.write_raw(&[0x04]);
+    // Ctrl-D requires two presses within Claude's confirmation window.
+    session.send("/exit");
     session.wait_for_exit();
 }
 
