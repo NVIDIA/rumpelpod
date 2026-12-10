@@ -57,6 +57,9 @@ pub fn codex(cmd: &CodexCommand) -> Result<()> {
     // PodName validator, so the path segment does not need escaping.
     let mut query = url::form_urlencoded::Serializer::new(String::new());
     query.append_pair("repo_path", &repo_root.to_string_lossy());
+    if let Some(host) = cmd.container_config.resolve_host()? {
+        query.append_pair("host", &serde_json::to_string(&host)?);
+    }
     if let Some(codex_bin) = &codex_bin {
         query.append_pair("codex_cli_path", &codex_bin.to_string_lossy());
     }
@@ -164,6 +167,7 @@ pub fn daemon_routes(daemon: Arc<DaemonServer>) -> Router<()> {
 
 #[derive(Debug, Deserialize)]
 struct CodexQuery {
+    host: Option<String>,
     repo_path: PathBuf,
     #[serde(default)]
     reauth: bool,
@@ -180,6 +184,17 @@ async fn codex_ws_handler(
     Path(name): Path<String>,
     Query(q): Query<CodexQuery>,
 ) -> Response {
+    let scope = (|| -> Result<()> {
+        let host = q.host.as_deref().map(serde_json::from_str).transpose()?;
+        daemon.validate_named_scope(&q.repo_path, &name, host)?;
+        Ok(())
+    })();
+    if let Err(error) = scope {
+        return axum::response::IntoResponse::into_response((
+            axum::http::StatusCode::CONFLICT,
+            format!("{error:#}"),
+        ));
+    }
     ws.on_upgrade(move |mut socket| async move {
         let session_name = codex_session_name(&q.repo_path, &name);
         let sessions = daemon.pty_sessions();
@@ -212,12 +227,15 @@ async fn codex_ws_handler(
             }
         };
         let context_daemon = daemon.clone();
+        let context_repo_path = q.repo_path.clone();
         serve_ws_session_with_params(
             socket,
             sessions,
             session_name,
             q.reauth,
-            move |client_context| context_daemon.remember_client_context(client_context),
+            move |client_context| {
+                context_daemon.remember_client_context(&context_repo_path, client_context)
+            },
             move |extra_args| {
                 tokio::task::block_in_place(|| {
                     let credentials = preparation;
@@ -829,7 +847,7 @@ fn build_pod_ws_request(
     ws_url
         .set_scheme(scheme)
         .expect("ws/wss are always valid schemes");
-    ws_url.set_path("/codex");
+    ws_url.set_path(&format!("{}/codex", ws_url.path().trim_end_matches('/')));
     ws_url
         .query_pairs_mut()
         .append_pair("bypass", if bypass { "true" } else { "false" });

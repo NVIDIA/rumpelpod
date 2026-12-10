@@ -1,9 +1,13 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::io::BufRead;
+use nix::fcntl::{fcntl, FcntlArg, FdFlag};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Seek};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt as UnixCommandExt;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -54,8 +58,6 @@ pub fn claude_notify_state() -> Result<()> {
     Ok(())
 }
 
-const ZERO_OID: &str = "0000000000000000000000000000000000000000";
-
 /// Read stdin lines in the git hook format: `oldvalue newvalue refname`.
 fn read_ref_updates() -> Result<Vec<(String, String, String)>> {
     let stdin = std::io::stdin();
@@ -75,16 +77,6 @@ fn read_ref_updates() -> Result<Vec<(String, String, String)>> {
     Ok(updates)
 }
 
-// Host disconnects are routine; automatic sync must not interrupt local work.
-fn run_git(args: &[&str], skip_lfs_pre_push: bool) {
-    let mut command = Command::new("git");
-    command.args(args);
-    if skip_lfs_pre_push {
-        command.env("GIT_LFS_SKIP_PUSH", "1");
-    }
-    let _ = command.output();
-}
-
 // -- Pod repo hooks ----------------------------------------------------------
 
 /// Pod reference-transaction: push branch updates to the host repo.
@@ -93,69 +85,20 @@ pub fn reference_transaction(cmd: &ReferenceTransactionCommand) -> Result<()> {
     if cmd.state != "committed" {
         return Ok(());
     }
-
-    // Read pod name for the primary branch shortcut.
-    let pod_name = Command::new("git")
-        .args(["config", "rumpelpod.pod-name"])
-        .success()
-        .ok()
-        .map(|out| String::from_utf8_lossy(&out).trim().to_string());
-
-    for (oldvalue, newvalue, refname) in read_ref_updates()? {
-        let branch = match refname.strip_prefix("refs/heads/") {
-            Some(b) => b,
-            None => continue,
-        };
-
-        let skip_lfs_pre_push = if newvalue != ZERO_OID && oldvalue == ZERO_OID {
-            match crate::git::prepare_lfs_for_new_ref(Path::new("."), "rumpelpod", &newvalue) {
-                Ok(skip) => skip,
-                Err(_) => continue,
-            }
-        } else {
-            false
-        };
-
-        if newvalue == ZERO_OID {
-            run_git(&["push", "rumpelpod", "--delete", branch, "--quiet"], false);
-        } else {
-            run_git(
-                &["push", "rumpelpod", branch, "--force", "--quiet"],
-                skip_lfs_pre_push,
-            );
-        }
-
-        // Push the primary branch shortcut (refs/rumpelpod/<pod>) so
-        // the host sees a clean rumpelpod/<pod> remote ref.  git push
-        // with multiple push refspecs only uses the first match, so
-        // the hook must push the shortcut explicitly.
-        if pod_name.as_deref() == Some(branch) {
-            if newvalue == ZERO_OID {
-                run_git(
-                    &[
-                        "push",
-                        "rumpelpod",
-                        "--delete",
-                        &format!("refs/rumpelpod/{branch}"),
-                        "--quiet",
-                    ],
-                    false,
-                );
-            } else {
-                run_git(
-                    &[
-                        "push",
-                        "rumpelpod",
-                        &format!("{newvalue}:refs/rumpelpod/{branch}"),
-                        "--force",
-                        "--quiet",
-                    ],
-                    skip_lfs_pre_push,
-                );
-            }
-        }
+    let updates = read_ref_updates()?;
+    if !updates
+        .iter()
+        .any(|(_, _, name)| name.starts_with("refs/heads/"))
+    {
+        return Ok(());
     }
-
+    let pod = Command::new("git")
+        .args(["config", "rumpelpod.pod-name"])
+        .success()?;
+    let pod = String::from_utf8(pod)?;
+    if let Err(error) = crate::pod_clients::sync(Path::new("."), pod.trim(), None) {
+        eprintln!("Pod commit delivery failed:\n{error:#}");
+    }
     Ok(())
 }
 
@@ -239,23 +182,75 @@ fn fail_description_check(msg: &str) -> ! {
 /// returning an error rejects the push.
 pub fn host_pre_receive() -> Result<()> {
     let pod_name = std::env::var("POD_NAME").ok();
-
-    for (_old_oid, _new_oid, refname) in read_ref_updates()? {
-        check_push_access(&refname, pod_name.as_deref())?;
+    let mut updates = receive_updates()?;
+    for line in BufReader::new(&mut updates).lines() {
+        let line = line?;
+        let fields: Vec<_> = line.splitn(3, ' ').collect();
+        if fields.len() != 3 {
+            return Err(anyhow::anyhow!("Invalid receive-pack ref update."));
+        }
+        check_push_access(fields[2], pod_name.as_deref())?;
     }
-
-    Ok(())
+    updates.rewind()?;
+    run_user_receive_hook("pre-receive", updates)
 }
 
-/// Notify the daemon after receive-pack committed refs in the host repo.
-///
-/// This hook does not consume stdin, leaving the updates available to a user
-/// hook after rumpelpod's notification runs.
+/// Notification failures cannot undo committed refs or prevent the user's
+/// post-receive hook from processing its own copy of the update list.
 pub fn host_post_receive(repo_path: &Path) -> Result<()> {
-    let pod_name = std::env::var("POD_NAME").context("POD_NAME is not set")?;
-    let socket_path = daemon::socket_path()?;
-    let client = DaemonClient::new_unix_with_timeout(&socket_path, Some(Duration::from_secs(2)));
-    client.notify_pod_review_changed(repo_path, &pod_name)
+    let updates = receive_updates()?;
+    let notification = (|| -> Result<()> {
+        let pod_name = std::env::var("POD_NAME").context("POD_NAME is not set")?;
+        let socket_path = daemon::socket_path()?;
+        let client =
+            DaemonClient::new_unix_with_timeout(&socket_path, Some(Duration::from_secs(2)));
+        let served = std::env::var_os("RUMPELPOD_REF_REPO").map(std::path::PathBuf::from);
+        client.notify_pod_review_changed(served.as_deref().unwrap_or(repo_path), &pod_name)
+    })();
+    if let Err(error) = notification {
+        eprintln!("Failed to notify the rumpelpod daemon: {error:#}");
+    }
+    run_user_receive_hook("post-receive", updates)
+}
+
+fn receive_updates() -> Result<File> {
+    let mut updates = tempfile::tempfile().context("capturing receive-pack updates")?;
+    std::io::copy(&mut std::io::stdin().lock(), &mut updates)?;
+    updates.rewind()?;
+    Ok(updates)
+}
+
+fn run_user_receive_hook(name: &str, updates: File) -> Result<()> {
+    let Some(directory) = std::env::var_os("RUMPELPOD_USER_HOOKS") else {
+        return Ok(());
+    };
+    let hook = Path::new(&directory).join(name);
+    let metadata = match fs::metadata(&hook) {
+        Ok(metadata) => metadata,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(())
+        }
+        Err(error) => return Err(error).context("reading configured receive hook"),
+    };
+    if metadata.permissions().mode() & 0o111 == 0 {
+        return Ok(());
+    }
+    let count = std::env::var("RUMPELPOD_USER_CONFIG_COUNT")?;
+    let status = Command::new(&hook)
+        .env("GIT_CONFIG_COUNT", count)
+        .env_remove("RUMPELPOD_USER_HOOKS")
+        .stdin(Stdio::from(updates))
+        .status()
+        .with_context(|| format!("running user {name} hook"))?;
+    if !status.success() {
+        return Err(anyhow::anyhow!("User {name} hook failed with {status}."));
+    }
+    Ok(())
 }
 
 fn check_push_access(refname: &str, pod_name: Option<&str>) -> Result<()> {
@@ -284,4 +279,60 @@ fn check_push_access(refname: &str, pod_name: Option<&str>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Hold instance ownership in the backend process, including when an HTTP
+/// client disconnects before receive-pack has finished updating refs.
+pub fn host_backend() -> Result<u8> {
+    let instance = std::env::var("RUMPELPOD_REF_INSTANCE")?;
+    let repo = std::env::var("RUMPELPOD_REF_REPO")?;
+    let pod = std::env::var("POD_NAME")?;
+    let binding = std::env::var("RUMPELPOD_BINDING_ID").unwrap_or_default();
+    if !binding.is_empty() {
+        let id = crate::daemon::db::PodId::from(binding.parse::<i64>()?);
+        let database = std::env::var("RUMPELPOD_BINDING_DB")?;
+        let connection = rusqlite::Connection::open_with_flags(
+            &database,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let record = crate::daemon::db::get_pod_by_id_internal(&connection, id)?
+            .context("The checkout binding was retired. Run rumpel list --sync.")?;
+        if record.repo_path != repo
+            || record.checkout_id != std::env::var("RUMPELPOD_CHECKOUT_ID")?
+            || record.store_id != std::env::var("RUMPELPOD_STORE_ID")?
+        {
+            return Err(anyhow::anyhow!(
+                "The checkout binding changed. Run rumpel list --sync."
+            ));
+        }
+        crate::daemon::checkouts::validate_identity(&record, Path::new(&repo))?;
+    }
+    let _guard = if instance.is_empty() {
+        None
+    } else {
+        Some(crate::pod_metadata::lock_owned_refs(
+            Path::new(&repo),
+            &pod,
+            &instance,
+        )?)
+    };
+    if let Some(guard) = &_guard {
+        // The lease belongs to the backend and its descendants, including
+        // receive-pack if its HTTP parent exits before the ref update.
+        fcntl(&**guard, FcntlArg::F_SETFD(FdFlag::empty()))?;
+    }
+    let store = std::env::var("RUMPELPOD_DELIVERY_STORE")?;
+    if !store.is_empty()
+        && !crate::pod_metadata::ref_store_matches(
+            Path::new(&std::env::var("RUMPELPOD_SERVED_GIT_DIR")?),
+            &store,
+        )?
+    {
+        return Err(anyhow::anyhow!(
+            "The delivery Git store changed. Run rumpel list --sync."
+        ));
+    }
+    Err(Command::new(std::env::var("RUMPELPOD_GIT_BACKEND")?)
+        .exec()
+        .into())
 }

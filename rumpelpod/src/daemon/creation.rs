@@ -9,14 +9,12 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use super::{db, DaemonServer};
 use crate::config::Host;
 
 pub(crate) fn id(token: &str) -> String {
-    // Labels are public backend metadata; never expose the pod's auth token.
-    hex::encode(Sha256::digest(token.as_bytes()))[..32].to_string()
+    crate::pod_metadata::instance_id(token)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -162,7 +160,9 @@ impl DaemonServer {
             .await;
             let name = &pending.creation;
             match result {
-                Ok(Ok(())) => {}
+                Ok(Ok(())) => {
+                    self.record_backend_removal(&pending.host, &pending.pod_name, &pending.creation)
+                }
                 Ok(Err(error)) => log::error!("cleaning up creation {name}: {error:#}"),
                 Err(error) => log::error!("cleaning up creation {name}: {error}"),
             }

@@ -78,20 +78,21 @@ fn verify_groups(cname: &std::ffi::CString, primary_gid: nix::unistd::Gid) -> Re
         let mut set = std::collections::HashSet::new();
         set.insert(primary_gid.as_raw());
         // getgrouplist returns all groups for the user.
-        if let Ok(groups) = nix::unistd::getgrouplist(cname, primary_gid) {
-            for g in groups {
-                set.insert(g.as_raw());
-            }
+        for g in nix::unistd::getgrouplist(cname, primary_gid).context("getgrouplist")? {
+            set.insert(g.as_raw());
         }
         set
     };
 
-    let actual: std::collections::HashSet<u32> = nix::unistd::getgroups()
+    let mut actual: std::collections::HashSet<u32> = nix::unistd::getgroups()
         .context("getgroups")?
         .into_iter()
         .map(|g| g.as_raw())
         .collect();
 
+    // POSIX permits getgroups to omit the effective primary group. Podman
+    // does this, while Docker also includes it in the supplementary list.
+    actual.insert(nix::unistd::getegid().as_raw());
     let missing: Vec<u32> = expected.difference(&actual).copied().collect();
     if !missing.is_empty() {
         let missing_str: Vec<String> = missing.iter().map(|g| g.to_string()).collect();

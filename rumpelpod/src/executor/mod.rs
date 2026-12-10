@@ -18,6 +18,7 @@ mod podman_ssh;
 mod spec;
 
 pub use engine::{ExecInteractiveOptions, Executor, PodBackendInfo};
+pub(crate) use engine::{HostContainers, NameConflict};
 pub use podman_ssh::PodmanSshProxy;
 pub use spec::{
     DockerOnly, ExecOutput, ExecRequest, ExecStreams, K8sOnly, Mount, MountType, PodSpec, Resources,
@@ -26,7 +27,7 @@ pub use spec::{
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use anyhow::{bail, Result};
+use anyhow::Result;
 use sha2::{Digest, Sha256};
 
 use crate::daemon::protocol::PodName;
@@ -149,53 +150,48 @@ impl std::fmt::Display for Hostname {
     }
 }
 
-fn validate_dns_1123_label(s: &str) -> Result<()> {
-    if s.is_empty() {
-        bail!("DNS-1123 label is empty");
+pub(crate) fn validate_dns_1123_label(name: &str) -> Result<()> {
+    if name.is_empty() {
+        return Err(anyhow::anyhow!("must not be empty"));
     }
-    if s.len() > 63 {
-        let n = s.len();
-        bail!("DNS-1123 label too long ({n} > 63): {s:?}");
+    if name.len() > 63 {
+        return Err(anyhow::anyhow!("must contain at most 63 ASCII characters"));
     }
-    let bytes = s.as_bytes();
-    let first = bytes[0];
-    if !first.is_ascii_lowercase() && !first.is_ascii_digit() {
-        bail!("DNS-1123 label must start with [a-z0-9]: {s:?}");
+    let bytes = name.as_bytes();
+    if !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit() {
+        return Err(anyhow::anyhow!(
+            "must start with a lowercase ASCII letter or digit"
+        ));
     }
     let last = bytes[bytes.len() - 1];
     if !last.is_ascii_lowercase() && !last.is_ascii_digit() {
-        bail!("DNS-1123 label must end with [a-z0-9]: {s:?}");
+        return Err(anyhow::anyhow!(
+            "must end with a lowercase ASCII letter or digit"
+        ));
     }
-    for &b in bytes {
-        let ok = b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
-        if !ok {
-            bail!("DNS-1123 label must match [-a-z0-9]*: {s:?}");
-        }
+    if !bytes
+        .iter()
+        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+    {
+        return Err(anyhow::anyhow!(
+            "only lowercase ASCII letters, digits, and hyphens are allowed"
+        ));
     }
     Ok(())
 }
 
-/// Derive the `PodId` for a logical pod name on a given host repo path.
-///
-/// Shape: `rumpel-<basename>-<pod>-<hash8>` where `basename` is the
-/// repo directory's basename (sanitized to DNS-1123 and capped at
-/// `BASENAME_MAX` chars) and `hash8` is an 8-char sha256 prefix of
-/// the full repo path.  The basename is a display hint so pods from
-/// different repos are recognizable in `docker ps` / `kubectl get
-/// pod`; the hash is what actually disambiguates collisions (two
-/// repos with the same basename in different parent dirs).  When
-/// nothing survives sanitization the basename segment is omitted.
-pub fn pod_id_for(pod: &PodName, repo_path: &Path) -> PodId {
+/// Hash the full repository and pod names so display truncation cannot alias
+/// distinct logical pods. Client paths never participate in backend identity.
+pub fn pod_id_for(pod: &PodName, repo_name: &str) -> PodId {
     const PREFIX: &str = "rumpel-";
-    // DNS-1123 63-char budget:
-    //   rumpel- (7) + [<basename> + -] + <pod> + - + <hash8> (9)
     const BASENAME_MAX: usize = 15;
-
-    let hash = repo_path_hash(repo_path);
-    let basename = repo_path
-        .file_name()
-        .map(|n| sanitize_dns_label_fragment(&n.to_string_lossy(), BASENAME_MAX))
-        .unwrap_or_default();
+    let mut hasher = Sha256::new();
+    hasher.update((repo_name.len() as u64).to_le_bytes());
+    hasher.update(repo_name.as_bytes());
+    hasher.update((pod.0.len() as u64).to_le_bytes());
+    hasher.update(pod.0.as_bytes());
+    let hash = hex::encode(&hasher.finalize()[..4]);
+    let basename = sanitize_dns_label_fragment(repo_name, BASENAME_MAX);
     let basename_segment = if basename.is_empty() {
         String::new()
     } else {
@@ -216,7 +212,7 @@ pub fn pod_id_for(pod: &PodName, repo_path: &Path) -> PodId {
 /// single hyphen; leading/trailing hyphens are trimmed; the result
 /// is capped at `max` chars.  Returns the empty string when nothing
 /// survives -- callers omit the segment in that case.
-fn sanitize_dns_label_fragment(s: &str, max: usize) -> String {
+pub(crate) fn sanitize_dns_label_fragment(s: &str, max: usize) -> String {
     let mut out = String::with_capacity(s.len().min(max));
     let mut last_was_hyphen = true; // suppresses leading hyphens too
     for c in s.chars() {
@@ -250,13 +246,6 @@ pub fn hostname_for(pod: &PodName) -> Hostname {
     Hostname::new(pod.0.clone()).expect("PodName is a valid DNS-1123 label")
 }
 
-fn repo_path_hash(repo_path: &Path) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(repo_path.to_string_lossy().as_bytes());
-    let hash = hasher.finalize();
-    hex::encode(&hash[..4])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -286,14 +275,14 @@ mod tests {
     #[test]
     fn pod_id_for_is_stable_and_within_limits() {
         let pod = PodName("mypod".to_string());
-        let id = pod_id_for(&pod, Path::new("/home/me/repo"));
+        let id = pod_id_for(&pod, "repo");
         assert!(id.as_str().starts_with("rumpel-repo-mypod-"));
         assert!(id.as_str().len() <= 63);
         // Deterministic.
-        let id2 = pod_id_for(&pod, Path::new("/home/me/repo"));
+        let id2 = pod_id_for(&pod, "repo");
         assert_eq!(id, id2);
-        // Different repo path, different id even when basename matches.
-        let id3 = pod_id_for(&pod, Path::new("/elsewhere/repo"));
+        // Different repository namespaces cannot alias.
+        let id3 = pod_id_for(&pod, "other-repo");
         assert_ne!(id, id3);
     }
 
@@ -303,32 +292,29 @@ mod tests {
         // Non-alphanumerics map to a single hyphen; uppercase is
         // lowered.  The 15-char basename cap truncates "project" to
         // "projec".
-        let id = pod_id_for(&pod, Path::new("/tmp/My.Weird_Project!"));
+        let id = pod_id_for(&pod, "My.Weird_Project!");
         assert!(
             id.as_str().starts_with("rumpel-my-weird-projec-p-"),
             "unexpected id: {}",
             id.as_str()
         );
         // Over-long pure-alphanumeric basename capped at 15 chars.
-        let id = pod_id_for(&pod, Path::new("/tmp/aaaaaaaaaaaaaaaaaaaaaa"));
+        let id = pod_id_for(&pod, "aaaaaaaaaaaaaaaaaaaaaa");
         assert!(id.as_str().starts_with("rumpel-aaaaaaaaaaaaaaa-p-"));
     }
 
     #[test]
     fn pod_id_for_omits_basename_when_unrepresentable() {
         let pod = PodName("p".to_string());
-        // Root path: no file_name, so no basename segment.
-        let id = pod_id_for(&pod, Path::new("/"));
-        assert!(id.as_str().starts_with("rumpel-p-"));
         // Basename made entirely of separators sanitizes to empty.
-        let id = pod_id_for(&pod, Path::new("/tmp/___"));
+        let id = pod_id_for(&pod, "___");
         assert!(id.as_str().starts_with("rumpel-p-"));
     }
 
     #[test]
     fn pod_id_for_truncates_long_pod_names() {
         let pod = PodName("a".repeat(100));
-        let id = pod_id_for(&pod, Path::new("/tmp/myrepo"));
+        let id = pod_id_for(&pod, "myrepo");
         assert!(id.as_str().len() <= 63);
         assert!(id.as_str().starts_with("rumpel-myrepo-"));
         // Ends with "-<8 hex chars>".

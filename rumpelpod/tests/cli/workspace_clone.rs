@@ -2,12 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
 use indoc::{formatdoc, indoc};
 use rumpelpod::config::load_json_config;
 use rumpelpod::CommandExt;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
 use crate::common::{
     create_commit, pod_command, write_test_devcontainer, TestDaemon, TestHome, TestRepo,
@@ -369,4 +371,167 @@ fn workspace_clone_rejects_invalid_configuration() {
     )
     .unwrap();
     assert!(load_json_config(repo.path()).is_err());
+}
+
+#[test]
+fn workspace_clone_exports_detached_worktree_and_alternates_without_private_metadata() {
+    if !matches!(executor_mode(), ExecutorMode::Docker) {
+        crate::executor::skip_test();
+        return;
+    }
+    let upstream = TestRepo::new();
+    let source = TestRepo::new_without_git();
+    Command::new("git")
+        .args(["clone", "--shared", "--template="])
+        .arg(upstream.path())
+        .arg(source.path())
+        .success()
+        .unwrap();
+    assert!(source.path().join(".git/objects/info/alternates").exists());
+    let linked = tempfile::tempdir().unwrap();
+    Command::new("git")
+        .args(["worktree", "add", "--detach"])
+        .arg(linked.path())
+        .current_dir(source.path())
+        .success()
+        .unwrap();
+    let payload = b"snapshot LFS data\n";
+    let oid = hex::encode(Sha256::digest(payload));
+    fs::write(linked.path().join("marker.txt"), "detached worktree\n").unwrap();
+    fs::write(
+        linked.path().join("payload.bin"),
+        formatdoc! {"
+            version https://git-lfs.github.com/spec/v1
+            oid sha256:{oid}
+            size {size}
+        ", size = payload.len()},
+    )
+    .unwrap();
+    Command::new("git")
+        .args(["add", "marker.txt", "payload.bin"])
+        .current_dir(linked.path())
+        .success()
+        .unwrap();
+    Command::new("git")
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "--no-verify",
+            "-m",
+            "Detached worktree content",
+        ])
+        .current_dir(linked.path())
+        .success()
+        .unwrap();
+    let expected = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(linked.path())
+        .success()
+        .unwrap();
+    let common = source.path().join(".git");
+    rumpelpod::pod_metadata::client_identity(source.path(), false).unwrap();
+    Command::new("git")
+        .args([
+            "config",
+            "http.https://private.example/.extraHeader",
+            "private-header",
+        ])
+        .current_dir(source.path())
+        .success()
+        .unwrap();
+    let object = common
+        .join("lfs/objects")
+        .join(&oid[..2])
+        .join(&oid[2..4])
+        .join(&oid);
+    fs::create_dir_all(object.parent().unwrap()).unwrap();
+    fs::write(object, payload).unwrap();
+    let devcontainer = linked.path().join(".devcontainer");
+    fs::create_dir(&devcontainer).unwrap();
+    fs::write(
+        devcontainer.join("Dockerfile"),
+        indoc! {"
+        FROM cgr.dev/chainguard/wolfi-base
+        RUN apk add --no-cache git git-lfs
+    "},
+    )
+    .unwrap();
+    fs::write(
+        devcontainer.join("devcontainer.json"),
+        formatdoc! {r#"
+        {{
+            "build": {{"dockerfile": "Dockerfile", "context": "."}},
+            "workspaceFolder": "{TEST_REPO_PATH}"
+        }}
+    "#},
+    )
+    .unwrap();
+
+    let home = TestHome::new();
+    let _executor = ExecutorResources::setup(&home);
+    let docker = home.bin_dir().join("docker");
+    let real_docker = fs::canonicalize(&docker).unwrap();
+    let snapshot = home.path().join("snapshot");
+    fs::remove_file(&docker).unwrap();
+    // Inspect the actual CLI build input: runtime cloning alone would hide a
+    // leak of private checkout metadata into the context sent to the engine.
+    fs::write(
+        &docker,
+        formatdoc! {r#"
+        #!/bin/sh
+        set -eu
+        for argument in "$@"; do
+            if test -d "$argument/gateway-git" && ! test -e '{snapshot}'; then
+                cp -a "$argument/gateway-git" '{snapshot}'
+            fi
+        done
+        exec '{real_docker}' "$@"
+    "#, snapshot=snapshot.display(), real_docker=real_docker.display()},
+    )
+    .unwrap();
+    fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
+    let daemon = TestDaemon::start(&home);
+    let contents = pod_command(&source, &daemon)
+        .current_dir(linked.path())
+        .args(["enter", "--create", "snapshot", "--", "cat", "marker.txt"])
+        .success()
+        .unwrap();
+    assert_eq!(contents, b"detached worktree\n");
+    let captured = Command::new("git")
+        .arg("--git-dir")
+        .arg(&snapshot)
+        .args(["rev-parse", "HEAD"])
+        .success()
+        .unwrap();
+    assert_eq!(captured, expected);
+    for private in [
+        "commondir",
+        "worktrees",
+        "objects/info/alternates",
+        "rumpelpod-client.json",
+    ] {
+        assert!(
+            !snapshot.join(private).exists(),
+            "snapshot retained {private}"
+        );
+    }
+    let config = fs::read_to_string(snapshot.join("config")).unwrap();
+    assert!(!config.contains("private-header"));
+    assert!(!config.contains("snapshot-source"));
+    assert!(!config.contains(source.path().to_str().unwrap()));
+    let copied = snapshot
+        .join("lfs/objects")
+        .join(&oid[..2])
+        .join(&oid[2..4])
+        .join(&oid);
+    assert_eq!(fs::read(copied).unwrap(), payload);
+    Command::new("git")
+        .arg("--git-dir")
+        .arg(&snapshot)
+        .args(["fsck", "--full", "--no-reflogs"])
+        .success()
+        .unwrap();
 }

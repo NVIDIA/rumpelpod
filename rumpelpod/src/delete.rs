@@ -25,11 +25,7 @@ pub fn delete(cmd: &DeleteCommand) -> Result<()> {
     let socket_path = daemon::socket_path()?;
     let client = DaemonClient::new_unix(&socket_path);
 
-    let mode = if cmd.forget {
-        PodListMode::Offline
-    } else {
-        PodListMode::Sync
-    };
+    let mode = PodListMode::Offline;
     let pods = client.list_pods(repo_path.clone(), mode, false)?;
 
     let mut failed = 0u32;
@@ -70,12 +66,19 @@ pub fn delete(cmd: &DeleteCommand) -> Result<()> {
                 continue;
             }
         };
-        if let Err(e) = client.delete_pod(pod_name, repo_path.clone(), cmd.wait, cmd.forget) {
-            eprintln!("failed to delete pod '{name}': {e}");
-            if !cmd.forget {
-                eprintln!("if the host is permanently gone, use --forget to remove local tracking");
+        match client.delete_pod(pod_name, repo_path.clone(), cmd.wait, cmd.forget) {
+            Ok(warnings) => {
+                for warning in warnings {
+                    eprintln!("warning: {warning}");
+                }
             }
-            failed += 1;
+            Err(error) => {
+                eprintln!("failed to delete pod '{name}': {error}");
+                if !cmd.forget {
+                    eprintln!("retry deletion, or use --forget to abandon cleanup and remove local tracking");
+                }
+                failed += 1;
+            }
         }
     }
 

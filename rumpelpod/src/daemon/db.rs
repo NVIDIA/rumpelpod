@@ -71,22 +71,44 @@ impl PodStatus {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PodProtocol {
+    Legacy,
+    MultiClient,
+}
+
+impl PodProtocol {
+    fn from_str(value: &str) -> Option<Self> {
+        match value {
+            "legacy" => Some(Self::Legacy),
+            "multi-client" => Some(Self::MultiClient),
+            _ => None,
+        }
+    }
+}
+
 /// Information about a pod from the database.
 #[derive(Debug, Clone)]
 pub struct PodRecord {
+    pub protocol: PodProtocol,
     pub id: PodId,
+    pub checkout_id: String,
+    pub store_id: String,
     pub repo_path: String,
     pub name: String,
     /// The host where the pod runs: "localhost" or "ssh://user@host".
     pub host: String,
     pub status: PodStatus,
     pub token: String,
+    pub git_token: String,
+    pub container_id: String,
+    pub manifest: String,
+    pub repo_name: String,
     /// Final image tag passed to create_container. Stored so a fork can
     /// reuse the exact same image without re-resolving devcontainer.json
     /// (which may have changed on the host since pod creation).
     pub image: String,
-    /// Raw devcontainer.json source captured at pod creation. Forks parse
-    /// this for mounts/ports/user instead of re-reading the host file.
+    /// 0.16 stores raw JSON5; current runtimes store resolved creation settings.
     pub devcontainer_json: String,
     /// Empty for single-container pods; otherwise the Compose agent service.
     pub agent_service: String,
@@ -98,6 +120,35 @@ pub struct PodRecord {
     pub agent_processing: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl PodRecord {
+    pub fn pod_id(&self) -> Result<crate::executor::PodId> {
+        let name = super::protocol::PodName::new(self.name.clone()).map_err(anyhow::Error::msg)?;
+        match self.protocol {
+            PodProtocol::Legacy => Ok(super::compatibility::legacy_pod_id(
+                &name,
+                Path::new(&self.repo_path),
+            )),
+            PodProtocol::MultiClient => {
+                crate::pod_metadata::pod_id(&name, Path::new(&self.repo_path))
+            }
+        }
+    }
+
+    pub fn devcontainer(&self) -> Result<crate::devcontainer::DevContainer> {
+        let config =
+            json5::from_str(&self.devcontainer_json).context("parsing saved creation settings")?;
+        match self.protocol {
+            PodProtocol::Legacy => Ok(crate::devcontainer::resolve_devcontainer_vars(
+                config,
+                Path::new(&self.repo_path),
+                &self.name,
+                &super::deserialize_local_env(&self.local_env)?,
+            )),
+            PodProtocol::MultiClient => Ok(config),
+        }
+    }
 }
 
 /// Get the database path.
@@ -126,6 +177,14 @@ const SCHEMA_SQL: &str = indoc! {"
         claude_config_copied INTEGER NOT NULL DEFAULT 0,
         agent_processing INTEGER NOT NULL DEFAULT 0,
         token TEXT NOT NULL,
+        protocol TEXT NOT NULL DEFAULT 'multi-client',
+        git_token TEXT NOT NULL DEFAULT '',
+        delivery_token TEXT NOT NULL DEFAULT '',
+        container_id TEXT NOT NULL DEFAULT '',
+        manifest TEXT NOT NULL DEFAULT '',
+        repo_name TEXT NOT NULL DEFAULT '',
+        checkout_id TEXT NOT NULL DEFAULT '',
+        store_id TEXT NOT NULL DEFAULT '',
         image TEXT NOT NULL,
         devcontainer_json TEXT NOT NULL,
         agent_service TEXT NOT NULL,
@@ -138,6 +197,10 @@ const SCHEMA_SQL: &str = indoc! {"
 
     CREATE INDEX idx_pods_lookup
         ON pods(repo_path, name);
+
+    CREATE UNIQUE INDEX idx_pods_checkout ON pods(checkout_id, name) WHERE checkout_id != '';
+    CREATE UNIQUE INDEX idx_pods_git_token ON pods(git_token) WHERE git_token != '';
+    CREATE UNIQUE INDEX idx_pods_delivery_token ON pods(delivery_token) WHERE delivery_token != '';
 
     CREATE TABLE forwarded_ports (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -158,33 +221,30 @@ const SCHEMA_SQL: &str = indoc! {"
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
     );
+
 "};
 
-const PRE_COMPOSE_SCHEMA_HASH: &str =
-    "ec97b2b08dddd29a2db5e026fb8bdaf2f2458743a797d713dcf72ad98b40d80e";
-
-const PRE_ACTIVITY_SCHEMA_HASH: &str =
-    "6a7f9bd88d8806b6478f319de1854599504a3df0b02349ed5d10faab621ac337";
-
-const PRE_ACTIVITY_MIGRATION_SQL: &str = indoc! {"
-    ALTER TABLE pods
-        ADD COLUMN agent_processing INTEGER NOT NULL DEFAULT 0;
+const FORGOTTEN_PODS_SQL: &str = indoc! {"
+    CREATE TABLE IF NOT EXISTS forgotten_pods (
+        repo_path TEXT NOT NULL,
+        host TEXT NOT NULL,
+        name TEXT NOT NULL,
+        creation TEXT NOT NULL,
+        PRIMARY KEY (repo_path, host, name)
+    );
 "};
 
-const PRE_COMPOSE_MIGRATION_SQL: &str = indoc! {"
-    ALTER TABLE pods
-        ADD COLUMN agent_service TEXT NOT NULL DEFAULT '';
-    ALTER TABLE pods
-        ADD COLUMN compose_config TEXT NOT NULL DEFAULT '';
-    ALTER TABLE forwarded_ports
-        ADD COLUMN service TEXT NOT NULL DEFAULT '';
-    ALTER TABLE pods
-        ADD COLUMN agent_processing INTEGER NOT NULL DEFAULT 0;
-"};
+const PRE_DISCOVERY: &str = "ac13c55dd0d02d8719656bf782b7f1cc101bcdd37090a930054f1c8d61274ed8";
+const PRE_COMPOSE: &str = "ec97b2b08dddd29a2db5e026fb8bdaf2f2458743a797d713dcf72ad98b40d80e";
+const PRE_ACTIVITY: &str = "6a7f9bd88d8806b6478f319de1854599504a3df0b02349ed5d10faab621ac337";
+const V016: &str = "83531e13ac28b99284d005317280abaeb828a7b1ec6cde42ee4887883d5f0b64";
+const MULTICLIENT_PREVIEW: &str =
+    "6e54db07a0af00a21a5a33ffb704af6c8cfdcff2480480d7f35111a471cace68";
 
 fn get_schema_hash() -> String {
     let mut hasher = Sha256::new();
     hasher.update(SCHEMA_SQL);
+    hasher.update(FORGOTTEN_PODS_SQL);
     hex::encode(hasher.finalize())
 }
 
@@ -222,60 +282,83 @@ pub fn open_db(path: &Path) -> Result<Connection> {
     match stored_hash {
         Ok(hash) => {
             if hash != current_hash {
-                if hash == PRE_COMPOSE_SCHEMA_HASH {
-                    migrate_schema(&mut conn, PRE_COMPOSE_MIGRATION_SQL, &current_hash)?;
+                if hash == PRE_DISCOVERY {
+                    let tx = conn.transaction().context("starting database upgrade")?;
+                    upgrade_discovery(&tx, &current_hash)?;
+                    tx.commit().context("committing database upgrade")?;
                     return Ok(conn);
                 }
-                if hash == PRE_ACTIVITY_SCHEMA_HASH {
-                    migrate_schema(&mut conn, PRE_ACTIVITY_MIGRATION_SQL, &current_hash)?;
+                if matches!(
+                    hash.as_str(),
+                    PRE_COMPOSE | PRE_ACTIVITY | V016 | MULTICLIENT_PREVIEW
+                ) {
+                    let tx = conn.transaction().context("starting database upgrade")?;
+                    tx.execute_batch("ALTER TABLE pods ADD COLUMN protocol TEXT NOT NULL DEFAULT 'multi-client';")?;
+                    if hash == PRE_COMPOSE {
+                        tx.execute_batch(indoc! {"
+                            ALTER TABLE pods ADD COLUMN agent_service TEXT NOT NULL DEFAULT '';
+                            ALTER TABLE pods ADD COLUMN compose_config TEXT NOT NULL DEFAULT '';
+                            ALTER TABLE forwarded_ports ADD COLUMN service TEXT NOT NULL DEFAULT '';
+                        "})?;
+                    }
+                    if matches!(hash.as_str(), PRE_COMPOSE | PRE_ACTIVITY) {
+                        tx.execute_batch("ALTER TABLE pods ADD COLUMN agent_processing INTEGER NOT NULL DEFAULT 0;")?;
+                    }
+                    if hash != MULTICLIENT_PREVIEW {
+                        tx.execute_batch(indoc! {"
+                            ALTER TABLE pods ADD COLUMN git_token TEXT NOT NULL DEFAULT '';
+                            ALTER TABLE pods ADD COLUMN delivery_token TEXT NOT NULL DEFAULT '';
+                            ALTER TABLE pods ADD COLUMN container_id TEXT NOT NULL DEFAULT '';
+                            ALTER TABLE pods ADD COLUMN manifest TEXT NOT NULL DEFAULT '';
+                            ALTER TABLE pods ADD COLUMN repo_name TEXT NOT NULL DEFAULT '';
+                            ALTER TABLE pods ADD COLUMN checkout_id TEXT NOT NULL DEFAULT '';
+                            ALTER TABLE pods ADD COLUMN store_id TEXT NOT NULL DEFAULT '';
+                            CREATE UNIQUE INDEX idx_pods_checkout ON pods(checkout_id, name) WHERE checkout_id != '';
+                            CREATE UNIQUE INDEX idx_pods_git_token ON pods(git_token) WHERE git_token != '';
+                            CREATE UNIQUE INDEX idx_pods_delivery_token ON pods(delivery_token) WHERE delivery_token != '';
+                            UPDATE pods SET protocol = 'legacy';
+                        "})?;
+                    }
+                    upgrade_discovery(&tx, &current_hash)?;
+                    tx.commit().context("committing database upgrade")?;
                     return Ok(conn);
                 }
                 let path = path.display();
                 return Err(anyhow::anyhow!(
-                    "database schema mismatch\n\
-                    expected hash: {current_hash}\n\
-                    found hash:    {hash}\n\
-                    \n\
-                    delete the database file to start over:\n\
-                    rm {path}"
+                    "database schema mismatch at {path}\nexpected hash: {current_hash}\nfound hash: {hash}\nThe database was not changed. Use the matching rumpel binary or a separate state directory."
                 ));
             }
         }
-        Err(rusqlite::Error::SqliteFailure(_, _)) | Err(rusqlite::Error::QueryReturnedNoRows) => {
-            // Treat missing table or missing row as "no version".
-            // Close connection, delete file, and start over.
-            drop(conn);
-            std::fs::remove_file(path).with_context(|| {
-                let path = path.display();
-                format!("failed to remove outdated database at {path}")
-            })?;
-            return create_and_init_db(path);
-        }
-        Err(e) => {
-            // Other errors (e.g. database corruption)
-            return Err(e).context("failed to read schema version from database");
+        Err(error) => {
+            let tables: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type = 'table'",
+                    [],
+                    |row| row.get(0),
+                )
+                .context("checking database initialization without changing existing data")?;
+            if tables == 0 {
+                // A crash can leave the file before the schema transaction commits.
+                // Only a database with no tables is safe to initialize as new.
+                drop(conn);
+                return create_and_init_db(path);
+            }
+            let path = path.display();
+            return Err(error).with_context(|| {
+                format!("Cannot read database version at {path}. The database was not changed.")
+            });
         }
     }
 
     Ok(conn)
 }
 
-fn migrate_schema(conn: &mut Connection, migration_sql: &str, current_hash: &str) -> Result<()> {
-    let tx = conn.transaction().context("starting database migration")?;
-    tx.execute_batch(migration_sql)
-        .context("adding database columns")?;
-    let updated = tx
-        .execute(
-            "UPDATE db_meta SET value = ? WHERE key = 'schema_version'",
-            [current_hash],
-        )
-        .context("recording migrated database schema")?;
-    if updated != 1 {
-        return Err(anyhow::anyhow!(
-            "database migration updated {updated} schema version rows; expected one"
-        ));
-    }
-    tx.commit().context("committing database migration")?;
+fn upgrade_discovery(conn: &Connection, schema_hash: &str) -> Result<()> {
+    conn.execute_batch(FORGOTTEN_PODS_SQL)?;
+    conn.execute(
+        "UPDATE db_meta SET value = ? WHERE key = 'schema_version'",
+        [schema_hash],
+    )?;
     Ok(())
 }
 
@@ -293,6 +376,7 @@ fn create_and_init_db(path: &Path) -> Result<Connection> {
 
     tx.execute_batch(SCHEMA_SQL)
         .context("failed to initialize database schema")?;
+    tx.execute_batch(FORGOTTEN_PODS_SQL)?;
 
     let hash = get_schema_hash();
     tx.execute(
@@ -326,6 +410,7 @@ pub fn create_pod(
     create_pod_with_compose(
         conn,
         repo_path,
+        &crate::pod_metadata::repo_name(repo_path)?,
         name,
         host,
         token,
@@ -341,6 +426,7 @@ pub fn create_pod(
 pub fn create_pod_with_compose(
     conn: &Connection,
     repo_path: &Path,
+    repo_name: &str,
     name: &str,
     host: &Host,
     token: &str,
@@ -357,8 +443,8 @@ pub fn create_pod_with_compose(
     conn.execute(
         "INSERT INTO pods
             (repo_path, name, host, status, token, image, devcontainer_json,
-             agent_service, compose_config, local_env, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             agent_service, compose_config, local_env, created_at, updated_at, repo_name, delivery_token)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         rusqlite::params![
             repo_path_str,
             name,
@@ -371,7 +457,9 @@ pub fn create_pod_with_compose(
             compose_config,
             local_env,
             now,
-            now
+            now,
+            repo_name,
+            crate::pod_metadata::delivery_token(token),
         ],
     )
     .context("failed to insert pod")?;
@@ -403,7 +491,22 @@ fn row_to_pod_record(row: &rusqlite::Row) -> rusqlite::Result<PodRecord> {
             .into(),
         )
     })?;
+    let protocol: String = row.get(20)?;
+    let protocol = PodProtocol::from_str(&protocol).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            20,
+            rusqlite::types::Type::Text,
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("unknown pod protocol '{protocol}'"),
+            )
+            .into(),
+        )
+    })?;
     Ok(PodRecord {
+        protocol,
+        checkout_id: row.get(18)?,
+        store_id: row.get(19)?,
         id: PodId(row.get(0)?),
         repo_path: row.get(1)?,
         name: row.get(2)?,
@@ -418,6 +521,10 @@ fn row_to_pod_record(row: &rusqlite::Row) -> rusqlite::Result<PodRecord> {
         created_at: row.get(11)?,
         updated_at: row.get(12)?,
         agent_processing: row.get(13)?,
+        git_token: row.get(14)?,
+        container_id: row.get(15)?,
+        manifest: row.get(16)?,
+        repo_name: row.get(17)?,
     })
 }
 
@@ -427,7 +534,7 @@ pub fn get_pod(conn: &Connection, repo_path: &Path, name: &str) -> Result<Option
 
     let mut stmt = conn
         .prepare(
-            "SELECT id, repo_path, name, host, status, token, image, devcontainer_json, agent_service, compose_config, local_env, created_at, updated_at, agent_processing
+            "SELECT id, repo_path, name, host, status, token, image, devcontainer_json, agent_service, compose_config, local_env, created_at, updated_at, agent_processing, git_token, container_id, manifest, repo_name, checkout_id, store_id, protocol
              FROM pods WHERE repo_path = ? AND name = ?",
         )
         .context("failed to prepare query")?;
@@ -443,11 +550,10 @@ pub fn get_pod(conn: &Connection, repo_path: &Path, name: &str) -> Result<Option
 }
 
 /// Get a pod by ID.
-#[cfg(test)]
-pub fn get_pod_by_id(conn: &Connection, id: PodId) -> Result<Option<PodRecord>> {
+pub fn get_pod_by_id_internal(conn: &Connection, id: PodId) -> Result<Option<PodRecord>> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, repo_path, name, host, status, token, image, devcontainer_json, agent_service, compose_config, local_env, created_at, updated_at, agent_processing
+            "SELECT id, repo_path, name, host, status, token, image, devcontainer_json, agent_service, compose_config, local_env, created_at, updated_at, agent_processing, git_token, container_id, manifest, repo_name, checkout_id, store_id, protocol
              FROM pods WHERE id = ?",
         )
         .context("failed to prepare query")?;
@@ -464,10 +570,14 @@ pub fn get_pod_by_id(conn: &Connection, id: PodId) -> Result<Option<PodRecord>> 
 
 /// Look up a pod by its token.
 pub fn get_pod_by_token(conn: &Connection, token: &str) -> Result<Option<PodRecord>> {
+    // A creation can have empty capability columns before its binding is saved.
+    if token.is_empty() {
+        return Ok(None);
+    }
     let mut stmt = conn
         .prepare(
-            "SELECT id, repo_path, name, host, status, token, image, devcontainer_json, agent_service, compose_config, local_env, created_at, updated_at, agent_processing
-             FROM pods WHERE token = ?",
+            "SELECT id, repo_path, name, host, status, token, image, devcontainer_json, agent_service, compose_config, local_env, created_at, updated_at, agent_processing, git_token, container_id, manifest, repo_name, checkout_id, store_id, protocol
+             FROM pods WHERE (git_token = ?1 OR delivery_token = ?1 OR (git_token = '' AND token = ?1))",
         )
         .context("failed to prepare query")?;
 
@@ -475,10 +585,11 @@ pub fn get_pod_by_token(conn: &Connection, token: &str) -> Result<Option<PodReco
         .query_map(rusqlite::params![token], row_to_pod_record)
         .context("failed to query pod by token")?;
 
-    match rows.next() {
-        Some(row) => Ok(Some(row.context("failed to read pod")?)),
-        None => Ok(None),
+    let record = rows.next().transpose().context("failed to read pod")?;
+    if rows.next().is_some() {
+        return Err(anyhow::anyhow!("Git credentials match multiple checkout bindings. Run rumpel list --sync from the intended checkout."));
     }
+    Ok(record)
 }
 
 pub fn record_agent_activity(
@@ -502,7 +613,7 @@ pub fn record_agent_activity(
 pub fn list_pods_by_status(conn: &Connection, status: PodStatus) -> Result<Vec<PodRecord>> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, repo_path, name, host, status, token, image, devcontainer_json, agent_service, compose_config, local_env, created_at, updated_at, agent_processing
+            "SELECT id, repo_path, name, host, status, token, image, devcontainer_json, agent_service, compose_config, local_env, created_at, updated_at, agent_processing, git_token, container_id, manifest, repo_name, checkout_id, store_id, protocol
              FROM pods WHERE status = ?
              ORDER BY repo_path ASC, name ASC",
         )
@@ -526,7 +637,7 @@ pub fn list_pods(conn: &Connection, repo_path: &Path) -> Result<Vec<PodRecord>> 
 
     let mut stmt = conn
         .prepare(
-            "SELECT id, repo_path, name, host, status, token, image, devcontainer_json, agent_service, compose_config, local_env, created_at, updated_at, agent_processing
+            "SELECT id, repo_path, name, host, status, token, image, devcontainer_json, agent_service, compose_config, local_env, created_at, updated_at, agent_processing, git_token, container_id, manifest, repo_name, checkout_id, store_id, protocol
              FROM pods WHERE repo_path = ?
              ORDER BY name ASC",
         )
@@ -548,7 +659,7 @@ pub fn list_pods(conn: &Connection, repo_path: &Path) -> Result<Vec<PodRecord>> 
 pub fn list_all_pods(conn: &Connection) -> Result<Vec<PodRecord>> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, repo_path, name, host, status, token, image, devcontainer_json, agent_service, compose_config, local_env, created_at, updated_at, agent_processing
+            "SELECT id, repo_path, name, host, status, token, image, devcontainer_json, agent_service, compose_config, local_env, created_at, updated_at, agent_processing, git_token, container_id, manifest, repo_name, checkout_id, store_id, protocol
              FROM pods
              ORDER BY repo_path ASC, name ASC",
         )
@@ -576,6 +687,44 @@ pub fn delete_pod(conn: &Connection, repo_path: &Path, name: &str) -> Result<boo
         )
         .context("failed to delete pod")?;
     Ok(count > 0)
+}
+
+pub(super) fn forget_pod(conn: &mut Connection, repo: &Path, name: &str) -> Result<()> {
+    let tx = conn.transaction()?;
+    if let Some(pod) = get_pod(&tx, repo, name)? {
+        if pod.protocol == PodProtocol::MultiClient {
+            // Retain the instance identity so a later list cannot undo --forget.
+            tx.execute(
+                "INSERT OR REPLACE INTO forgotten_pods (repo_path, host, name, creation)
+                 VALUES (?, ?, ?, ?)",
+                rusqlite::params![
+                    pod.repo_path,
+                    pod.host,
+                    pod.name,
+                    super::creation::id(&pod.token)
+                ],
+            )?;
+        }
+        delete_pod(&tx, repo, name)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub(super) fn is_forgotten(
+    conn: &Connection,
+    repo: &Path,
+    host: &str,
+    name: &str,
+    creation: &str,
+) -> Result<bool> {
+    let repo = repo.to_string_lossy();
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM forgotten_pods
+         WHERE repo_path = ? AND host = ? AND name = ? AND creation = ?)",
+        rusqlite::params![repo, host, name, creation],
+        |row| row.get(0),
+    )?)
 }
 
 /// Check whether Claude Code config files have been copied into this pod.
@@ -863,7 +1012,7 @@ mod tests {
             &repo_path,
             "test",
             &ssh_host,
-            "test-token",
+            "second-test-token",
             "img:tag",
             "{}",
             "[]",
@@ -900,7 +1049,7 @@ mod tests {
             &repo2,
             "dev",
             &localhost(),
-            "test-token",
+            "second-test-token",
             "img:tag",
             "{}",
             "[]",
@@ -945,49 +1094,6 @@ mod tests {
     }
 
     #[test]
-    fn test_db_versioning_recreation() {
-        let temp_dir = TempDir::with_prefix("rumpelpod-db-test-versioning-").unwrap();
-        let db_path = temp_dir.path().join("test.db");
-
-        // 1. Create fresh DB
-        {
-            let conn = open_db(&db_path).unwrap();
-            // Verify version exists
-            let hash: String = conn
-                .query_row(
-                    "SELECT value FROM db_meta WHERE key = 'schema_version'",
-                    [],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert_eq!(hash, get_schema_hash());
-        }
-
-        // 2. Corrupt DB (remove version)
-        {
-            let conn = Connection::open(&db_path).unwrap();
-            conn.execute("DELETE FROM db_meta WHERE key = 'schema_version'", [])
-                .unwrap();
-        }
-
-        // 3. Open again - should detect missing version and re-create
-        {
-            let conn = open_db(&db_path).unwrap();
-            let hash: String = conn
-                .query_row(
-                    "SELECT value FROM db_meta WHERE key = 'schema_version'",
-                    [],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert_eq!(hash, get_schema_hash());
-
-            // Verify it was re-created (tables should be empty if we had added data,
-            // but here we just check it opened successfully and has version)
-        }
-    }
-
-    #[test]
     fn test_db_versioning_mismatch() {
         let temp_dir = TempDir::with_prefix("rumpelpod-db-test-mismatch-").unwrap();
         let db_path = temp_dir.path().join("test.db");
@@ -1008,6 +1114,6 @@ mod tests {
         assert!(result.is_err());
         let err = result.err().unwrap();
         assert!(err.to_string().contains("database schema mismatch"));
-        assert!(err.to_string().contains("rm "));
+        assert!(err.to_string().contains("was not changed"));
     }
 }

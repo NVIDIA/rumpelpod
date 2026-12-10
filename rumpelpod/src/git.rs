@@ -6,7 +6,7 @@
 //! This module provides utilities for working with git repositories,
 //! particularly for locating the repository root from any subdirectory.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -22,7 +22,6 @@ pub struct GitIdentity {
     pub email: Option<String>,
 }
 
-const ZERO_OID: &str = "0000000000000000000000000000000000000000";
 const LFS_POINTER_MAX_BYTES: u64 = 4096;
 
 /// Discover the git repository root from the current working directory.
@@ -115,65 +114,42 @@ pub fn get_remotes(repo_path: &Path) -> Result<Vec<GitRemote>> {
     Ok(remotes)
 }
 
-/// Prepare a new destination ref for a push that skips Git LFS' pre-push hook.
-///
-/// Git LFS treats a missing destination ref as "upload everything reachable".
-/// Pod refs are often new names for commits already fetched from the host or
-/// another pod, so that full-history scan can fail on old payloads the branch
-/// did not introduce.  When fetched remote-tracking refs are ancestors of the
-/// new head, upload only LFS payloads outside those refs; the caller can then
-/// set GIT_LFS_SKIP_PUSH for the Git ref update.
-pub(crate) fn prepare_lfs_for_new_ref(
-    repo_path: &Path,
-    remote: &str,
-    newvalue: &str,
-) -> Result<bool> {
-    if newvalue == ZERO_OID || !git_lfs_available(repo_path)? {
-        return Ok(false);
+pub(crate) fn configured_git(repo: &Path, config: &[(String, String)]) -> Command {
+    let mut command = Command::new("git");
+    command
+        .current_dir(repo)
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env("GIT_CONFIG_COUNT", config.len().to_string());
+    for (index, (key, value)) in config.iter().enumerate() {
+        command
+            .env(format!("GIT_CONFIG_KEY_{index}"), key)
+            .env(format!("GIT_CONFIG_VALUE_{index}"), value);
     }
-
-    let bases = remote_tracking_ancestors(repo_path, newvalue)?;
-    if bases.is_empty() {
-        return Ok(false);
-    }
-    let oids = lfs_oids_for_ref_update(repo_path, &bases, newvalue)?;
-    upload_lfs_oids(repo_path, remote, &oids)?;
-    Ok(true)
+    command
 }
 
-/// Prepare a wildcard rumpelpod push when it will create destination refs.
-///
-/// A plain `git push rumpelpod` may update existing refs and create new ones in
-/// the same batch.  Return true only when every new destination ref has
-/// fetched bases we can compare against; the caller can then skip Git LFS'
-/// full-history pre-push scan for the batch.
-pub(crate) fn prepare_lfs_for_rumpelpod_push(repo_path: &Path, pod_name: &str) -> Result<bool> {
+/// LFS and Git use the same captured route and store-specific acknowledgments.
+/// Fetched source refs are evidence only while that original store survives.
+pub(crate) fn prepare_lfs_for_rumpelpod_push(
+    repo_path: &Path,
+    remote: &str,
+    heads: &BTreeMap<String, String>,
+    config: &[(String, String)],
+    acknowledgments: &str,
+    source: bool,
+) -> Result<bool> {
     if !git_lfs_available(repo_path)? {
         return Ok(false);
     }
-
-    let primary = primary_branch(repo_path)?;
-    let mut prepared_new_ref = false;
-    for (branch, newvalue, _upstream) in local_branch_heads(repo_path)? {
-        let tracking = format!("refs/remotes/rumpelpod/{branch}@{pod_name}");
-        let shortcut = format!("refs/remotes/rumpelpod/{pod_name}");
-        let new_namespaced_ref = rev_parse_optional(repo_path, &tracking)?.is_none();
-        let new_shortcut_ref =
-            branch == primary && rev_parse_optional(repo_path, &shortcut)?.is_none();
-        if !new_namespaced_ref && !new_shortcut_ref {
-            continue;
-        }
-
-        let bases = remote_tracking_ancestors(repo_path, &newvalue)?;
+    for head in heads.values() {
+        let bases = remote_tracking_ancestors(repo_path, head, acknowledgments, source)?;
         if bases.is_empty() {
             return Ok(false);
         }
-        let oids = lfs_oids_for_ref_update(repo_path, &bases, &newvalue)?;
-        upload_lfs_oids(repo_path, "rumpelpod", &oids)?;
-        prepared_new_ref = true;
+        let oids = lfs_oids_for_ref_update(repo_path, &bases, head)?;
+        upload_lfs_oids(repo_path, remote, &oids, config)?;
     }
-
-    Ok(prepared_new_ref)
+    Ok(!heads.is_empty())
 }
 
 fn git_lfs_available(repo_path: &Path) -> Result<bool> {
@@ -192,6 +168,11 @@ fn git_lfs_available(repo_path: &Path) -> Result<bool> {
     }
 
     Err(anyhow::anyhow!("git lfs version failed: {stderr}"))
+}
+
+/// A portable image snapshot only needs payloads referenced by its Git history.
+pub(crate) fn lfs_oids_in_repository(repo_path: &Path) -> Result<Vec<String>> {
+    lfs_oids_for_ref_update(repo_path, &[], "--all")
 }
 
 fn lfs_oids_for_ref_update(
@@ -373,12 +354,17 @@ fn lfs_oid_from_pointer(content: &[u8]) -> Option<String> {
     None
 }
 
-fn upload_lfs_oids(repo_path: &Path, remote: &str, oids: &[String]) -> Result<()> {
+fn upload_lfs_oids(
+    repo_path: &Path,
+    remote: &str,
+    oids: &[String],
+    config: &[(String, String)],
+) -> Result<()> {
     if oids.is_empty() {
         return Ok(());
     }
 
-    let mut child = Command::new("git")
+    let mut child = configured_git(repo_path, config)
         .args(["lfs", "push", "--object-id", remote, "--stdin"])
         .current_dir(repo_path)
         .stdin(Stdio::piped())
@@ -411,73 +397,18 @@ fn upload_lfs_oids(repo_path: &Path, remote: &str, oids: &[String]) -> Result<()
     ))
 }
 
-fn primary_branch(repo_path: &Path) -> Result<String> {
-    let output = Command::new("git")
-        .args(["config", "--get", "rumpelpod.pod-name"])
-        .current_dir(repo_path)
-        .output()
-        .context("reading rumpelpod.pod-name")?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(anyhow::anyhow!(
-            "git config rumpelpod.pod-name failed: {stderr}"
-        ));
+fn remote_tracking_ancestors(
+    repo_path: &Path,
+    newvalue: &str,
+    acknowledgments: &str,
+    source: bool,
+) -> Result<Vec<String>> {
+    let mut command = Command::new("git");
+    command.args(["for-each-ref", "--format=%(objectname)", acknowledgments]);
+    if source {
+        command.arg("refs/remotes/host/");
     }
-    let primary = String::from_utf8(output.stdout).context("primary branch was not UTF-8")?;
-    let primary = primary.trim();
-    if primary.is_empty() {
-        return Err(anyhow::anyhow!("rumpelpod.pod-name is empty"));
-    }
-    Ok(primary.to_string())
-}
-
-fn local_branch_heads(repo_path: &Path) -> Result<Vec<(String, String, Option<String>)>> {
-    let output = Command::new("git")
-        .args([
-            "for-each-ref",
-            "--format=%(refname:lstrip=2)%09%(objectname)%09%(upstream)",
-            "refs/heads/",
-        ])
-        .current_dir(repo_path)
-        .output()
-        .context("listing local branches")?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(anyhow::anyhow!("git for-each-ref failed: {stderr}"));
-    }
-
-    let listing = String::from_utf8(output.stdout).context("branch listing was not UTF-8")?;
-    let mut branches = Vec::new();
-    for line in listing.lines() {
-        let mut parts = line.splitn(3, '\t');
-        let Some(branch) = parts.next() else {
-            return Err(anyhow::anyhow!(
-                "git for-each-ref returned malformed line: {line}"
-            ));
-        };
-        let Some(sha) = parts.next() else {
-            return Err(anyhow::anyhow!(
-                "git for-each-ref returned malformed line: {line}"
-            ));
-        };
-        let Some(upstream) = parts.next() else {
-            return Err(anyhow::anyhow!(
-                "git for-each-ref returned malformed line: {line}"
-            ));
-        };
-        let upstream = if upstream.is_empty() {
-            None
-        } else {
-            Some(upstream.to_string())
-        };
-        branches.push((branch.to_string(), sha.to_string(), upstream));
-    }
-    Ok(branches)
-}
-
-fn remote_tracking_ancestors(repo_path: &Path, newvalue: &str) -> Result<Vec<String>> {
-    let output = Command::new("git")
-        .args(["for-each-ref", "--format=%(objectname)", "refs/remotes/"])
+    let output = command
         .current_dir(repo_path)
         .output()
         .context("listing remote-tracking refs")?;
@@ -510,25 +441,6 @@ fn is_ancestor(repo_path: &Path, ancestor: &str, descendant: &str) -> Result<boo
         Some(_) | None => {
             let stderr = String::from_utf8_lossy(&output.stderr);
             Err(anyhow::anyhow!("git merge-base failed: {stderr}"))
-        }
-    }
-}
-
-fn rev_parse_optional(repo_path: &Path, refname: &str) -> Result<Option<String>> {
-    let output = Command::new("git")
-        .args(["rev-parse", "--verify", "--quiet", refname])
-        .current_dir(repo_path)
-        .output()
-        .with_context(|| format!("resolving ref {refname}"))?;
-    match output.status.code() {
-        Some(0) => {
-            let sha = String::from_utf8(output.stdout).context("ref sha was not UTF-8")?;
-            Ok(Some(sha.trim().to_string()))
-        }
-        Some(1) => Ok(None),
-        Some(_) | None => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            Err(anyhow::anyhow!("git rev-parse {refname} failed: {stderr}"))
         }
     }
 }

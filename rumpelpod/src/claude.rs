@@ -47,7 +47,7 @@ pub fn claude(cmd: &ClaudeCommand) -> Result<()> {
     if let Some(connection) = client.claude_connection(ConnectPodRequest {
         pod_name: cmd.name.clone(),
         repo_path: repo_root.clone(),
-        client_context: ClientContext::current(),
+        client_context: ClientContext::for_host(cmd.container_config.resolve_host()?),
     })? {
         trace!("attaching Claude through cached pod connection");
         match attach_claude(

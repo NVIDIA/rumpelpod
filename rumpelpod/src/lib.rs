@@ -29,6 +29,7 @@ mod enter;
 mod fork;
 pub mod gateway;
 mod git;
+mod git_http;
 mod git_http_server;
 mod grok;
 mod hook;
@@ -36,12 +37,15 @@ mod hub;
 pub(crate) mod image;
 mod image_cmd;
 mod initialize;
+mod inspect_cmd;
 mod k8s;
 mod list;
 mod llm;
 mod merge;
 mod pi;
 mod pod;
+mod pod_clients;
+pub mod pod_metadata;
 mod port_file;
 mod ports;
 mod prepared_image;
@@ -91,18 +95,6 @@ pub(crate) fn ensure_tui_terminal_env() {
     }
 }
 
-/// Whether an operation should retry indefinitely (user can cancel) or
-/// give up after a sensible limit (no user waiting).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RetryPolicy {
-    /// A user is waiting and can cancel (e.g. Ctrl-C).  Retry
-    /// indefinitely, reporting errors so the user knows what is happening.
-    UserBlocking,
-    /// No user is waiting.  Retry with sensible limits determined by the
-    /// retry logic itself.
-    Background,
-}
-
 /// Apply jitter to a delay so concurrent retriers don't stampede.
 ///
 /// Returns a uniformly random duration in [delay/2, delay].
@@ -123,8 +115,8 @@ pub fn run() -> Result<u8> {
         Command::Daemon => {
             daemon::run_daemon()?;
         }
-        Command::TunnelServer => {
-            tunnel::run_tunnel_server();
+        Command::TunnelServer { client } => {
+            tunnel::run_tunnel_server(client.as_deref().map(serde_json::from_str).transpose()?);
         }
         Command::TcpProxy { port } => {
             tcp_proxy::run_tcp_proxy(port);
@@ -190,6 +182,9 @@ pub fn run() -> Result<u8> {
         Command::Connect(ref cmd) => {
             connect_cmd::connect(cmd)?;
         }
+        Command::Inspect(ref cmd) => {
+            inspect_cmd::inspect(cmd)?;
+        }
         Command::Fork(ref cmd) => {
             fork::fork(cmd)?;
         }
@@ -237,6 +232,9 @@ pub fn run() -> Result<u8> {
         Command::GitHook(ref sub) => match sub {
             GitHookSubcommand::ReferenceTransaction(ref cmd) => {
                 hook::reference_transaction(cmd)?;
+            }
+            GitHookSubcommand::HostBackend => {
+                return hook::host_backend();
             }
             GitHookSubcommand::HostPreReceive => {
                 hook::host_pre_receive()?;

@@ -51,6 +51,7 @@ rand = ">= 0"
 tempfile = ">= 0"
 listenfd = ">= 0"
 url = ">= 0"
+percent-encoding = ">= 0"
 axum = { version = ">= 0", features = ["ws", "http2"] }
 tokio-tungstenite = ">= 0"
 hyper = { version = ">= 0", features = ["server", "http1"] }
@@ -78,6 +79,7 @@ sha2 = ">= 0"
 hex = ">= 0"
 
 [dev-dependencies]
+rumpelpod-release-fixtures = { path = "../tests/fixtures/compatibility" }
 assert_cmd = ">= 0"
 portable-pty = ">= 0"
 vt100 = ">= 0"

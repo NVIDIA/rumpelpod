@@ -1494,8 +1494,7 @@ fn gateway_pod_reset_syncs_to_host_via_force_push() {
 #[test]
 fn gateway_host_head_available_in_pod() {
     // Test that pod can access host/HEAD as a remote-tracking ref.
-    // The HTTP server updates refs/rumpelpod/host-head lazily (on fetch),
-    // and the pod's host remote maps it to refs/remotes/host/HEAD.
+    // Fetching HEAD should work without a symbolic tracking branch.
     let repo = TestRepo::new();
     let home = TestHome::new();
     let executor = ExecutorResources::setup(&home);
@@ -1546,7 +1545,7 @@ fn gateway_host_head_available_in_pod() {
 #[test]
 fn gateway_host_head_updates_on_fetch() {
     // Test that host/HEAD is updated when the pod fetches after a new
-    // host commit.  The HTTP server updates refs/rumpelpod/host-head
+    // host commit. Upload-pack advertises the current HEAD
     // lazily on each request, so the pod sees the new HEAD after fetching.
     let repo = TestRepo::new();
     let home = TestHome::new();
@@ -1591,7 +1590,7 @@ fn gateway_host_head_updates_on_fetch() {
     create_commit(repo.path(), "Test commit for HEAD update");
     let new_commit = get_branch_commit(repo.path(), "HEAD").unwrap();
 
-    // Fetch again - should pick up updated host-head ref
+    // A later fetch must observe the changed checkout HEAD.
     pod_command(&repo, &daemon)
         .args([
             "enter",
@@ -2390,7 +2389,7 @@ fn pod_has_host_remote_refs() {
 #[test]
 fn pod_host_fetch_does_not_include_pod_refs() {
     // git fetch host in a pod should only get refs/heads/* and
-    // refs/rumpelpod/host-head from the host.  It must NOT pick up
+    // HEAD from the host. It must not pick up
     // refs/rumpelpod/<branch>@<pod> or refs/remotes/*.
     let repo = TestRepo::new();
     let home = TestHome::new();
@@ -2543,9 +2542,6 @@ fn pod_rumpelpod_fetch_sees_other_pods() {
         // Each pod also pushes its master branch (from the initial clone).
         "refs/remotes/rumpelpod/master@pod-alpha",
         "refs/remotes/rumpelpod/master@pod-beta",
-        // host-head lands here because the fetch refspec covers all of
-        // refs/rumpelpod/*.
-        "refs/remotes/rumpelpod/host-head",
     ]);
 
     assert_eq!(actual, expected);
@@ -2717,21 +2713,31 @@ fn get_pod_upstream(
     pod_name: &str,
     branch: &str,
 ) -> Option<String> {
-    pod_command(repo, daemon)
+    let output = pod_command(repo, daemon)
         .args([
             "enter",
             "--create",
             pod_name,
             "--",
             "git",
-            "rev-parse",
-            "--abbrev-ref",
-            &format!("{branch}@{{upstream}}"),
+            "for-each-ref",
+            "--format=%(upstream:remotename)%00%(upstream:remoteref)",
+            &format!("refs/heads/{branch}"),
         ])
         .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let output = String::from_utf8(output.stdout).ok()?;
+    let (remote, reference) = output.trim().split_once('\0')?;
+    if remote.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{remote}/{}",
+        reference.strip_prefix("refs/heads/")?
+    ))
 }
 
 #[test]
@@ -3837,7 +3843,10 @@ fn gateway_reconnect_push() {
         .expect("docker exec git commit failed");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "offline commit failed: {stderr}");
-    assert!(stderr.is_empty(), "offline push should be quiet: {stderr}");
+    assert!(
+        stderr.contains("Pod commit delivery failed:"),
+        "offline delivery failure should be reported: {stderr}"
+    );
 
     let rev_output = Command::new("docker")
         .args([
@@ -4071,7 +4080,7 @@ fn gateway_push_after_daemon_restart_refreshes_changed_tunnel_port() {
         while :; do
             hex=$(printf '%04X' "$p")
             if ! grep -qi ":$hex " /proc/net/tcp /proc/net/tcp6 2>/dev/null; then
-                printf '%s\n' "$p" > /opt/rumpelpod/tunnel-port
+                for file in /opt/rumpelpod/tunnel-*; do printf '%s\n' "$p" > "$file"; done
                 printf '%s\n' "$p"
                 exit 0
             fi
@@ -4140,4 +4149,71 @@ fn gateway_push_after_daemon_restart_refreshes_changed_tunnel_port() {
         ])
         .success()
         .expect("gateway refresh must remove credentials for the old tunnel URL");
+}
+
+#[test]
+fn gateway_host_head_comes_from_the_creating_worktree() {
+    let repo = TestRepo::new();
+    let other = tempfile::tempdir().unwrap();
+    let checkout = other.path().join("checkout");
+    Command::new("git")
+        .args(["worktree", "add", "-b", "worktree-head"])
+        .arg(&checkout)
+        .current_dir(repo.path())
+        .success()
+        .unwrap();
+    create_commit(&checkout, "worktree commit");
+    write_test_devcontainer(&repo, "", "");
+    fs::create_dir_all(checkout.join(".devcontainer")).unwrap();
+    for file in ["Dockerfile", "devcontainer.json"] {
+        fs::copy(
+            repo.path().join(".devcontainer").join(file),
+            checkout.join(".devcontainer").join(file),
+        )
+        .unwrap();
+    }
+    // Let the normal build-time clone create the workspace. A copied gitfile
+    // would refer to a private directory on the host, outside the image.
+    let dockerfile = checkout.join(".devcontainer/Dockerfile");
+    let contents = fs::read_to_string(&dockerfile).unwrap();
+    let contents = contents
+        .lines()
+        .filter(|line| !line.starts_with("COPY "))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    fs::write(dockerfile, contents).unwrap();
+    let expected = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&checkout)
+        .success()
+        .unwrap();
+    let home = TestHome::new();
+    let executor = ExecutorResources::setup(&home);
+    let daemon = TestDaemon::start(&home);
+    fs::write(checkout.join(".rumpelpod.json"), &executor.json).unwrap();
+    let actual = pod_command(&repo, &daemon)
+        .current_dir(&checkout)
+        .args([
+            "enter",
+            "--create",
+            "worktree",
+            "--",
+            "git",
+            "rev-parse",
+            "host/HEAD",
+        ])
+        .success()
+        .unwrap();
+    assert_eq!(actual, expected);
+    let refs = Command::new("git")
+        .args([
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/rumpelpod-host-head/",
+        ])
+        .current_dir(repo.path())
+        .success()
+        .unwrap();
+    assert!(refs.is_empty());
 }

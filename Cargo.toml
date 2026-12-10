@@ -4,6 +4,8 @@
 [workspace]
 resolver = "2"
 members = ["rumpelpod", "tools"]
+# Only test builds should select the package that fetches release binaries.
+exclude = ["tests/fixtures/compatibility"]
 
 [workspace.lints.rust]
 warnings = "deny"

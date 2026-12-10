@@ -26,7 +26,9 @@ use tokio_util::task::AbortOnDropHandle;
 
 use crate::async_runtime::block_on;
 use crate::cli::ExecCommand;
-use crate::daemon::protocol::{ClientContext, ConnectPodRequest, Daemon, DaemonClient};
+use crate::daemon::protocol::{
+    local_rpc_headers, ClientContext, ConnectPodRequest, Daemon, DaemonClient,
+};
 use crate::daemon::reconnect::ReconnectEvent;
 use crate::daemon::{self, DaemonServer, ExecConnection};
 use crate::enter::{confirm_pod_creation, launch_pod_with_progress};
@@ -87,7 +89,7 @@ pub(crate) fn exec(command: &ExecCommand) -> Result<u8> {
         .prepared_pod_connection(ConnectPodRequest {
             pod_name: command.name.clone(),
             repo_path: repo_path.clone(),
-            client_context: ClientContext::current(),
+            client_context: ClientContext::for_host(command.container_config.resolve_host()?),
         })?
         .context("pod is no longer connected for exec fallback")?;
     let status = crate::enter::enter_prepared(
@@ -180,7 +182,7 @@ fn streaming_exec(command: &ExecCommand, repo_path: &Path) -> Result<ExecOutcome
             connection: ConnectPodRequest {
                 pod_name: command.name.clone(),
                 repo_path: repo_path.to_path_buf(),
-                client_context: ClientContext::current(),
+                client_context: ClientContext::for_host(command.container_config.resolve_host()?),
             },
             spec: ExecSpec {
                 id: ExecutionId(rand::random()),
@@ -192,6 +194,7 @@ fn streaming_exec(command: &ExecCommand, repo_path: &Path) -> Result<ExecOutcome
         let initial = exec_stream::encode_request(&request)?;
         let client = exec_stream::client_builder()
             .unix_socket(socket.as_path())
+            .default_headers(local_rpc_headers())
             .build()?;
         let (tx, rx) = mpsc::channel::<io::Result<Vec<u8>>>(4);
         tx.send(Ok(initial)).await.context("sending exec request")?;

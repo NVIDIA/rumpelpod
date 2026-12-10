@@ -24,8 +24,8 @@ use retry::OperationResult;
 use rumpelpod::CommandExt;
 
 use crate::common::{
-    pod_command, set_pod_codex_state, write_test_devcontainer, TestDaemon, TestHome, TestRepo,
-    TEST_REPO_PATH,
+    pod_command, set_pod_codex_state, write_test_devcontainer, TestDaemon, TestHome, TestProcess,
+    TestRepo, TEST_REPO_PATH,
 };
 use crate::executor::{
     executor_mode, json_kubernetes_context, skip_test, substitute_namespace, ExecutorMode,
@@ -1677,4 +1677,47 @@ fn k8s_gateway_reconnect_push() {
         );
         std::thread::sleep(Duration::from_millis(250));
     }
+}
+
+#[test]
+fn k8s_creation_database_error_releases_daemon_mutex() {
+    if !has_k8s_executor() {
+        return;
+    }
+    let repo = TestRepo::new();
+    let home = TestHome::new();
+    let executor = k8s_executor(&home);
+    let daemon = TestDaemon::start(&home);
+    write_test_devcontainer(&repo, "", "");
+    fs::write(repo.path().join(".rumpelpod.json"), &executor.json).unwrap();
+    let connection =
+        rusqlite::Connection::open(home.path().join("state/rumpelpod/db.sqlite")).unwrap();
+    connection.execute_batch("CREATE TRIGGER reject_container_identity BEFORE UPDATE OF container_id ON pods BEGIN SELECT RAISE(FAIL, 'injected identity failure'); END;").unwrap();
+    let mut creation = TestProcess::spawn(pod_command(&repo, &daemon).args([
+        "enter",
+        "--create",
+        "database-error",
+        "--",
+        "true",
+    ]));
+    let error = creation.failure(
+        Duration::from_secs(60),
+        "creation error handler held the database mutex",
+    );
+    assert!(error.contains("injected identity failure"), "{error}");
+    let mut list = TestProcess::spawn(pod_command(&repo, &daemon).arg("list"));
+    list.success(
+        Duration::from_secs(5),
+        "daemon database remained locked after creation failed",
+    );
+    let mut delete = TestProcess::spawn(pod_command(&repo, &daemon).args([
+        "delete",
+        "--force",
+        "--wait",
+        "database-error",
+    ]));
+    delete.success(
+        Duration::from_secs(20),
+        "failed creation could not be removed",
+    );
 }
