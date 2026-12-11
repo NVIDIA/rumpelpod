@@ -1,0 +1,5 @@
+Keep introductory documentation focused
+
+Remove the README and guide changes since v0.16.0 because their added
+operational and implementation detail distracts from the introductory
+material. Preserve the dedicated pod API compatibility reference.
