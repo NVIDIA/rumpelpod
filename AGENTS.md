@@ -2,6 +2,11 @@ This is a rust project implementing an isolated LLM agent runner (rumpelpod).
 
 - Comments and commit messages should explain "why", not "what".
   Don't paraphrase code next to the comment.
+- All additions, changes, and removals to public documentation must be explicitly
+  pointed out to the operator and receive their explicit approval. This includes
+  help text and error/info messages printed by the rumpel client tool. Internal
+  daemon and pod server logs do not require this approval unless surfaced in
+  client output.
 - If you write code, you should commit your changes.
 - Every commit must be signed off (`git commit -s`).
 - Always run tests via `cargo pipeline`, not `cargo xtest` directly.
