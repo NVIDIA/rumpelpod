@@ -83,32 +83,15 @@ fails before the exit status arrives, the outcome is unknown. Disconnection
 triggers best-effort termination on the pod, but cannot undo side effects.
 Use `enter` to create, start, or reconnect a pod before using `exec`.
 
-Other useful commands: `rumpel list` shows locally known pods for the current repository, `rumpel delete` removes a pod and its container, and `rumpel prune` deletes all stopped pods for the current repository.
-Use `rumpel list --sync` to connect to the configured host, discover pods, and synchronize refs from already connected pods.
-`rumpel list --host ssh://dev-box --sync` selects another host explicitly.
-Without `--sync`, listing uses local state and does not connect to the host.
+Other useful commands: `rumpel list` shows all pods for the current repository, `rumpel delete` removes a pod and its container, and `rumpel prune` deletes all stopped pods for the current repository.
 
-The unmerged-work warning is a best-effort check of the cached primary branch.
-Deletion does not synchronize branches or start a stopped pod for verification;
-commits that have not reached the cache may be missed by this warning.
-
-A failed deletion remains listed as `deleting` until cleanup succeeds. Run
-`rumpel delete --wait NAME` again to retry and see any error directly. Backend
-removal is idempotent, so retrying also works after the container is already gone.
-Discovery preserves that pending deletion's original identity. Internal ref
-cleanup does not run user Git hooks, and submodule-discovery errors retain the
-record so cleanup can be retried after repairing the checkout. Backend removal
-attempts time out rather than retaining the lifecycle lease indefinitely.
-
-To abandon cleanup, use `rumpel delete --forget NAME [NAME ...]`. It does not
-contact the host. It removes local tracking and attempts Git ref cleanup, but
-prints warnings if refs or ownership records could not be cleaned. Remote
-resources are not removed by `--forget`, and the CLI reports that explicitly.
-Pending creation cleanup must be cancelled before tracking can be forgotten.
-
-`--force` permits discarding unmerged commits; it does not implicitly forget a
-failed deletion. Unmerged commits still require confirmation or `--force` with
-`--forget`. `--forget` cannot be combined with `--wait`.
+If a pod's host or Kubernetes cluster is permanently gone, use
+`rumpel delete --forget NAME [NAME ...]` to remove its local tracking without
+contacting the host. This removes the pod's metadata and Git tracking refs;
+any containers or other resources that still exist on the host are left
+untouched. Pods with unmerged commits still require confirmation, or
+`--force` when running without a terminal. `--forget` cannot be combined
+with `--wait`, which waits for actual container removal.
 
 ## Container configuration
 
@@ -237,8 +220,7 @@ Unless noted below, rumpelpod ignores them with a warning when they appear.
 - `userEnvProbe` is supported but behaves differently: the probe runs once when the pod is first created and the result is cached for the container's lifetime.
   Changes to shell init files do not take effect until the pod is recreated.
 - Bind mounts work fully only when containers run locally.
-  On remote machines and Kubernetes, the source is copied into private container storage once at creation and never synchronized back.
-  Recreating the pod uploads a fresh copy; save edits outside the workspace with `rumpel cp` first.
+  On remote machines and Kubernetes, the source is copied into the pod once at creation and never synchronized back.
   Use `rumpel cp` to move files across the boundary manually.
 
 One further consequence of the git-based workspace is that untracked and gitignored files from the local checkout are not present in the container.
@@ -351,79 +333,8 @@ Secondary branches (any branch whose name differs from the pod name) are availab
 Inside a pod, the local repository's branches are visible as the `host` remote, and other pods' branches are visible as the `rumpelpod` remote under the same naming scheme as on the local machine.
 A pod can fetch another pod's work with `git fetch rumpelpod`.
 
-Synchronization goes through connected client checkouts. Rumpel automatically
-restores their connections when connectivity returns.
-
-### Using a pod from several checkouts
-
-Every pod belongs to a repository namespace on its container engine. The
-namespace defaults to the checkout directory name, so two checkouts named
-`widget` on the same Docker host see the same pods. Set `repoName` to join
-differently named checkouts or distinguish unrelated repos with the same name.
-
-On a new client, run `rumpel list --sync`, then use `enter`, `claude`, or `codex`
-normally. Entering an already connected pod adds no discovery request. Creation
-also skips an existence preflight: if Docker reports that the name is taken,
-rumpel imports the existing pod and asks you to retry the command.
-
-Every attached checkout automatically receives pod branches under the existing
-`rumpelpod/<branch>@<pod>` names. Attachment and reconnection catch up missed
-commits and branch deletions. Local branches and working files are untouched.
-Checkout identities are stored locally, so duplicate hostnames and hostname
-changes need no configuration.
-
-The creating checkout is the pod's primary Git host for its lifetime. `host`
-fetches its branches, and `rumpelpod` fetches its view of other pods. Secondary
-checkouts receive pod commits without exposing their branches. If the primary
-is offline, fetching from `host` fails. Connecting another checkout never changes
-that source. A fork uses its creating checkout as its own primary host. Upstream
-branch names are preserved even if the new primary does not have those branches.
-
-SSH forwarding is independent of Git ownership. The pod's agent socket prefers
-the primary's forwarded agent when it responds and has keys. Otherwise it tries
-other connected checkouts using their `sshAgent` settings. Each agent connection
-stays with the chosen agent until it closes. New connections prefer the primary
-again when it returns. An available key is not necessarily accepted by a given
-SSH server, and failed authentication does not switch agents mid-connection.
-
-Secondary clients can start a stopped pod and use `enter`, `exec`, `cp`, Claude,
-Codex, and `fork` while the primary is offline. Files, saved agent credentials,
-and creation-time environment values remain in the pod. Startup commands that
-need an unavailable external service can still fail.
-
-Delivery failures, including concurrent delivery to the same Git store, are
-reported per checkout. Reconnect or run `rumpel list --sync` to retry. A
-successful commit does not mean every checkout received it. If a submodule was
-not initialized when a checkout connected, initialize it and run
-`rumpel list --sync` to enable its branch delivery.
-
-The pod keeps its creation-time devcontainer configuration. Changes in either
-checkout do not change its workspace path, user, or lifecycle configuration.
-Use `rumpel recreate` to apply current configuration. `rumpel inspect my-pod`
-shows creation metadata, and `rumpel inspect my-pod --config` includes the
-original and resolved configuration plus captured environment values. Clients
-share the pod's workspace and agent state, so use distinct pods for independent
-editing.
-
-### Existing pods and recreation
-
-The daemon migrates 0.16 databases automatically, preserving pod records and
-forwarded ports. Existing pods keep their installed runtime and remain bound to
-their original checkout. Running pods are not restarted by the upgrade.
-Recreation switches a pod to the current runtime and enables shared clients.
-Forking an old runtime requires recreating that source pod first. Unknown
-database schemas are rejected without altering their contents.
-
-Deleting a 0.16 Compose pod removes resources with its creation label. Named
-volumes lack that identity: if any remain, deletion stays retryable and reports
-their names. Inspect and remove only intended leftovers before retrying, or
-use `delete --forget` to retain them and forget the pod. Recreation of such
-pods is rejected before deleting their containers.
-
-Recreation remains best-effort. There is no durable recovery checkpoint, and
-failure after deletion or edits concurrent with recreation can lose work.
-Save important work before recreating a pod. Durable recovery needs a separate
-redesign.
+Synchronization goes through the local machine, so remote pods cannot push or see each other's branches while the local machine is offline.
+Rumpel automatically restores pod connections when connectivity returns.
 
 ### Forking pods
 
@@ -559,17 +470,6 @@ Accepts `"localhost"` (the default) or `"ssh://[user@]host"`.
 The SSH target is passed to OpenSSH. Configure ports and other SSH-specific settings in `~/.ssh/config`.
 Mutually exclusive with `kubernetes`.
 
-### `repoName`
-
-```json
-{ "repoName": "widget" }
-```
-
-`repoName` selects the pod namespace on the configured engine and defaults to
-the checkout directory name. Names compare exactly, including case. Unrelated
-repos with the same name share this namespace. Use distinct names when those
-repos should have separate pods.
-
 ### `containerEngine`
 
 ```json
@@ -596,9 +496,7 @@ Controls the SSH agent relayed into the pod and image builds.
 | `keys` | array of paths | `[]` | loads key files into the isolated per-pod agent through local `ssh-add`, with relative paths starting at the repository root and `~/` expanding to the user's home directory |
 | `ambient` | bool | `false` | forwards the invoking shell's agent |
 
-`keys` and `ambient` are mutually exclusive. Ambient mode remembers the newest
-live agent supplied by commands from this checkout. Other checkouts served by
-the same daemon keep their own ambient agent candidates.
+`keys` and `ambient` are mutually exclusive.
 With neither field configured, keys can still be managed with `rumpel ssh-add`. The command rejects ambient pods.
 
 ### `kubernetes`
